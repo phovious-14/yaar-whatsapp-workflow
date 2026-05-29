@@ -1,0 +1,17 @@
+alembic==1.13.2
+asyncpg==0.29.0
+fastapi==0.112.2
+greenlet==3.0.3
+httpx==0.28.1
+google-genai==1.63.0
+psycopg2-binary==2.9.9
+pydantic==2.12.5
+pydantic-settings==2.4.0
+pytest==8.3.2
+python-multipart==0.0.9
+redis==5.0.8
+rq==1.16.2
+SQLAlchemy==2.0.32
+structlog==24.4.0
+tenacity==9.0.0
+uvicorn[standard]==0.30.6
