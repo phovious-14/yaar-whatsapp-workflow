@@ -14,7 +14,7 @@ def build_supplier_inquiry_message(inquiry: Inquiry) -> str:
         f"Location: {inquiry.location or 'Not specified'}",
         f"Urgency: {inquiry.urgency or 'Normal'}",
         "",
-        f"Reply with: #{short_code} price, stock, ETA, MOQ.",
+        f"Reply with price, stock, ETA, MOQ using #{short_code}.",
     ]
     return "\n".join(parts)
 

@@ -44,13 +44,33 @@ Need one detail to route this correctly: {{clarification_question}}
 ## Buyer Location Request
 
 ```text
-Please share your location so Yaar can match nearby suppliers faster. We do not use it for delivery.
+Got it for #YQ-AB12CD. Please share your location so Yaar can match nearby suppliers faster. We do not use it for delivery.
+```
+
+## Buyer Progress Updates
+
+```text
+Got it for #YQ-AB12CD. Checking matching suppliers now.
+```
+
+```text
+Sent #YQ-AB12CD to 6 matching suppliers. I will share quotes here as they come in.
+```
+
+```text
+I could not find matching suppliers for #YQ-AB12CD yet. Yaar will keep this inquiry open while we improve the match.
+```
+
+## Supplier Quote Acknowledgement
+
+```text
+Quote received for #YQ-AB12CD.
 ```
 
 ## Supplier Inquiry
 
 ```text
-Yaar sourcing request
+Yaar Request #{{short_code}}
 Item: {{product_type}}
 Spec: {{specification}}
 Material: {{material}}
@@ -58,10 +78,21 @@ Qty: {{quantity}} {{unit}}
 Location: {{location}}
 Urgency: {{urgency}}
 
-Reply with price, stock, ETA, and MOQ.
+Reply with price, stock, ETA, and MOQ using #{{short_code}}.
 ```
 
 Suppliers reply to the Yaar WhatsApp account. They do not message the buyer directly.
+
+## Ambiguous Supplier Reply
+
+```text
+Which Yaar request is this quote for?
+
+#YQ-AB12CD: M8 SS bolts qty 500
+#YQ-BC23DE: MS sheets qty 20
+
+Please reply with the request code and quote, e.g. #YQ-AB12CD 5.80/pc ready today.
+```
 
 ## Supplier Follow-Up
 

@@ -11,6 +11,8 @@ Build the admin dashboard around speed and coordination:
 - supplier location coverage
 - failed WhatsApp deliveries
 - quote expiry queue
+- supplier open request queue
+- ambiguous supplier replies needing request-code clarification
 - AI parse confidence review queue
 - duplicate/spam review queue
 
@@ -26,6 +28,8 @@ Build the admin dashboard around speed and coordination:
 - delivery failure rate
 - inquiry clarification rate
 - duplicate inquiry rate
+- ambiguous supplier reply rate
+- supplier open requests per supplier
 - buyer repeat rate
 - supplier win rate
 
@@ -39,6 +43,7 @@ Build the admin dashboard around speed and coordination:
 - Auto-summarize once two valid quotes arrive or when expiry time is reached.
 - Automatically forward structured supplier quote options to buyers from the Yaar WhatsApp account.
 - Keep supplier identity masked in buyer messages until Yaar decides to reveal or connect parties.
+- Send lightweight progress updates instead of fake loading animations: inquiry received, routing started, routed to N suppliers, quote received.
 
 ## Admin Tools
 

@@ -111,3 +111,56 @@ For high-risk workflows, keep AI output as suggestions and validate with determi
 ## Quote Forwarding Rule
 
 MVP behavior is automatic forwarding. Supplier quotes are parsed by Yaar and sent to the buyer as masked options such as `Option 1`, `Option 2`, not as direct supplier chats. This preserves Yaar as the coordination layer.
+
+## Four-Channel Synchronization
+
+Yaar coordinates four separate WhatsApp legs:
+
+```text
+Buyer -> Yaar
+Yaar -> Supplier
+Supplier -> Yaar
+Yaar -> Buyer
+```
+
+The synchronization object is `supplier_deliveries`. Each buyer inquiry gets a short code such as `YQ-AB12CD`. Every supplier fanout creates one delivery row that links:
+
+```text
+inquiry_id + supplier_id + quote_id + short_code + outbound_message_id + status
+```
+
+```mermaid
+sequenceDiagram
+    participant B as Buyer
+    participant Y as Yaar
+    participant DB as PostgreSQL
+    participant S as Supplier
+
+    B->>Y: Need M8 SS bolts 500 pcs
+    Y->>DB: Create inquiry #YQ-AB12CD
+    Y->>DB: Create supplier_deliveries
+    Y->>S: Yaar Request #YQ-AB12CD
+    S->>Y: #YQ-AB12CD 5.80/pc ready today
+    Y->>DB: Attach quote to matching delivery
+    Y->>B: Option 1: Rs 5.80/pc, ready today
+```
+
+Supplier reply routing rules:
+
+- If reply contains `#YQ-AB12CD`, attach it to that exact delivery.
+- If reply has no code and supplier has one open request, attach automatically.
+- If reply has no code and supplier has multiple open requests, ask which request the quote belongs to.
+- Supplier can send `pause`, `resume`, or `status` to control request load.
+- Supplier fanout respects `SUPPLIER_MAX_OPEN_REQUESTS` so one supplier is not overwhelmed.
+
+## AI/Agent Choice
+
+This workflow should not be a fully autonomous agent for the core routing path. It is an operations state machine with AI extraction inside it.
+
+Recommended stack:
+
+- Deterministic workflow/state machine for routing, delivery records, retries, and quote synchronization.
+- Gemini for bounded tasks: inquiry extraction, quote parsing, image understanding, and voice transcription.
+- Later, use a workflow orchestrator such as Temporal, Prefect, or Dramatiq/Celery if Redis Queue becomes too simple.
+
+Avoid giving an LLM control over state transitions such as which buyer receives a quote. Those links should be database-backed and deterministic.

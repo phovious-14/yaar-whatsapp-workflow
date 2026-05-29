@@ -83,7 +83,7 @@ async def _process_inbound_message(message: dict) -> None:
             supplier_queue.enqueue(
                 "app.workers.tasks.request_buyer_location",
                 message.get("from_phone"),
-                "Please share your location so Yaar can match nearby suppliers faster. We do not use it for delivery.",
+                f"Got it for #{inquiry.short_code}. Please share your location so Yaar can match nearby suppliers faster. We do not use it for delivery.",
             )
             return
         if inquiry.status == InquiryStatus.needs_clarification and inquiry.clarification_question:
@@ -92,9 +92,19 @@ async def _process_inbound_message(message: dict) -> None:
             return
 
         # Create quote slots, then send the inquiry to each matched supplier.
+        supplier_queue.enqueue(
+            "app.workers.tasks.send_buyer_message",
+            message.get("from_phone"),
+            f"Got it for #{inquiry.short_code}. Checking matching suppliers now.",
+        )
         quotes = await workflow.create_pending_quotes(session, inquiry)
         for quote in quotes:
             supplier_queue.enqueue("app.workers.tasks.send_supplier_inquiry", quote.id)
+        supplier_queue.enqueue(
+            "app.workers.tasks.send_buyer_message",
+            message.get("from_phone"),
+            _build_routing_status(inquiry, len(quotes)),
+        )
 
 
 async def _process_buyer_location(session, user: User, message: dict) -> None:
@@ -147,10 +157,15 @@ async def _process_buyer_location(session, user: User, message: dict) -> None:
     await _log_inbound_message(session, message, user_id=user.id, conversation_id=conversation.id, inquiry_id=inquiry.id)
     await session.commit()
 
+    supplier_queue.enqueue(
+        "app.workers.tasks.send_buyer_message",
+        user.phone_e164,
+        f"Got it for #{inquiry.short_code}. Checking nearby matching suppliers now.",
+    )
     quotes = await InquiryWorkflowService().create_pending_quotes(session, inquiry)
     for quote in quotes:
         supplier_queue.enqueue("app.workers.tasks.send_supplier_inquiry", quote.id)
-    supplier_queue.enqueue("app.workers.tasks.send_buyer_message", user.phone_e164, "Got it. Routing this to nearby matching suppliers now.")
+    supplier_queue.enqueue("app.workers.tasks.send_buyer_message", user.phone_e164, _build_routing_status(inquiry, len(quotes)))
 
 
 async def _message_already_processed(session, message: dict) -> bool:
@@ -198,6 +213,20 @@ def _same_location(
     if None in {old_lat, old_lon, new_lat, new_lon}:
         return False
     return abs(old_lat - new_lat) < 0.000001 and abs(old_lon - new_lon) < 0.000001
+
+
+def _build_routing_status(inquiry: Inquiry, supplier_count: int) -> str:
+    # Buyer-facing progress update that replaces fake loading animations.
+    if supplier_count <= 0:
+        return (
+            f"I could not find matching suppliers for #{inquiry.short_code} yet. "
+            "Yaar will keep this inquiry open while we improve the match."
+        )
+    supplier_word = "supplier" if supplier_count == 1 else "suppliers"
+    return (
+        f"Sent #{inquiry.short_code} to {supplier_count} matching {supplier_word}. "
+        "I will share quotes here as they come in."
+    )
 
 
 async def _process_supplier_reply(session, user: User, message: dict) -> None:
@@ -253,6 +282,11 @@ async def _process_supplier_reply(session, user: User, message: dict) -> None:
         )
     )
     await session.commit()
+    supplier_queue.enqueue(
+        "app.workers.tasks.send_buyer_message",
+        user.phone_e164,
+        f"Quote received for #{delivery.short_code}.",
+    )
     # Auto-forward a refreshed buyer comparison after each valid supplier quote.
     aggregation_queue.enqueue("app.workers.tasks.aggregate_quotes", inquiry.id)
 
