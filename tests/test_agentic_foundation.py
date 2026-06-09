@@ -126,7 +126,7 @@ def test_runtime_includes_buyer_quote_summary_when_quote_history_exists(monkeypa
     summary = result.observations[0].output_json["buyer_quote_summary"]
     assert summary["product_label"] == "bolts"
     assert summary["cheapest_option_number"] == 1
-    assert summary["fastest_option_number"] == 2
+    assert summary["fastest_option_number"] == 1
     assert "Available supplier options" in summary["summary_text"]
 
 

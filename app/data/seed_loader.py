@@ -53,7 +53,7 @@ def parse_supplier_rows(csv_path: Path = DEFAULT_SUPPLIER_CSV) -> list[dict]:
 
 
 async def load_seed_suppliers(session: AsyncSession, csv_path: Path = DEFAULT_SUPPLIER_CSV) -> int:
-    # Idempotently upsert local demo suppliers by phone number.
+    # Idempotently upsert starter suppliers by phone number.
     count = 0
     for row in parse_supplier_rows(csv_path):
         user = (await session.execute(select(User).where(User.phone == row["phone"]))).scalar_one_or_none()

@@ -9,7 +9,7 @@ from app.core.database import SessionLocal
 from app.core.queue import outbound_queue
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.schemas.interaction import ListRow, ReplyButton
-from app.services.onboarding import WhatsAppOnboardingService
+from app.services.workflow_orchestrator import OutboundMessage, WorkflowOrchestrator, WorkflowResult
 from app.services.whatsapp_client import WhatsAppClient
 
 logger = structlog.get_logger(__name__)
@@ -21,7 +21,7 @@ def process_inbound_message(message: dict) -> None:
 
 
 async def _process_inbound_message(message: dict) -> None:
-    # The cleaned worker only handles WhatsApp shell flows: hi, help, feedback, language.
+    # The worker delegates business decisions to the production workflow orchestrator.
     logger.info(
         "process_inbound_message",
         provider_message_id=message.get("provider_message_id"),
@@ -34,15 +34,17 @@ async def _process_inbound_message(message: dict) -> None:
             logger.info("skip_duplicate_inbound_message", provider_message_id=message.get("provider_message_id"))
             return
 
-        onboarding = await WhatsAppOnboardingService().handle(session, message)
+        workflow = await WorkflowOrchestrator().handle_inbound_message(session, message)
         await _log_inbound_message(session, message)
         await session.commit()
 
-        if not onboarding.handled:
+        if not workflow.handled:
             return
 
-        if onboarding.response_interaction:
-            interaction = onboarding.response_interaction
+        _enqueue_extra_outbound_messages(workflow)
+
+        if workflow.response_interaction:
+            interaction = workflow.response_interaction
             outbound_queue.enqueue(
                 "app.workers.tasks.send_interactive_message",
                 message.get("from_phone"),
@@ -53,12 +55,34 @@ async def _process_inbound_message(message: dict) -> None:
             )
             return
 
-        if onboarding.response_text:
+        if workflow.response_text:
             outbound_queue.enqueue(
                 "app.workers.tasks.send_buyer_message",
                 message.get("from_phone"),
-                onboarding.response_text,
+                workflow.response_text,
             )
+
+
+def _enqueue_extra_outbound_messages(workflow: WorkflowResult) -> None:
+    # Fanout messages let one inbound buyer/supplier event notify the other side.
+    for outbound in workflow.extra_outbound_messages or []:
+        _enqueue_outbound_message(outbound)
+
+
+def _enqueue_outbound_message(outbound: OutboundMessage) -> None:
+    # Use the same outbound workers for buyer and supplier messages.
+    if outbound.interaction:
+        interaction = outbound.interaction
+        outbound_queue.enqueue(
+            "app.workers.tasks.send_interactive_message",
+            outbound.to_phone,
+            interaction.body,
+            [button.__dict__ for button in interaction.buttons or []],
+            [row.__dict__ for row in interaction.rows or []],
+            interaction.list_button_text,
+        )
+        return
+    outbound_queue.enqueue("app.workers.tasks.send_buyer_message", outbound.to_phone, outbound.body)
 
 
 def send_buyer_message(to_phone: str, body: str) -> None:
@@ -177,7 +201,7 @@ async def _message_already_processed(session, message: dict) -> bool:
 
 
 async def _log_inbound_message(session, message: dict) -> None:
-    # Keep inbound auditability even though product routing is disabled.
+    # Keep inbound auditability for replay, support, and compliance review.
     session.add(
         MessageLog(
             direction=MessageDirection.inbound,
@@ -192,14 +216,14 @@ async def _log_inbound_message(session, message: dict) -> None:
 
 
 def _interactive_fallback_text(body: str, buttons: list[ReplyButton], rows: list[ListRow]) -> str:
-    # Plain text fallback keeps the demo usable if interactive controls fail.
+    # Plain text fallback keeps WhatsApp usable if interactive controls fail.
     choices = [_typed_choice(button.id, button.title) for button in buttons]
     choices.extend(_typed_choice(row.id, row.title) for row in rows)
     return body if not choices else f"{body}\n\n" + "\n".join(choices)
 
 
 def _typed_choice(choice_id: str, title: str) -> str:
-    # Use stable words instead of numeric replies because the shell has no deep menu stack.
+    # Use stable words instead of numeric replies so fallback choices remain readable.
     typed_aliases = {
         "main_help": "help",
         "help": "help",
@@ -207,6 +231,8 @@ def _typed_choice(choice_id: str, title: str) -> str:
         "main_feedback": "feedback",
         "main_language": "language",
         "main_menu": "hi",
+        "buyer_start": "buy",
+        "supplier_start": "supply",
         "lang_en": "english",
         "lang_hi": "hindi",
         "lang_gu": "gujarati",

@@ -36,6 +36,10 @@ def test_router_detects_supplier_quote_response() -> None:
     assert classify("Rs 10 per pc ready stock", role="supplier") == MessageIntent.supplier_quote_response
 
 
+def test_router_detects_supplier_eta_response() -> None:
+    assert classify("today", role="supplier") == MessageIntent.supplier_quote_response
+
+
 def test_router_detects_clarification_answer_in_missing_specs_state() -> None:
     assert (
         classify("M8", current_state=InquiryState.missing_specs)

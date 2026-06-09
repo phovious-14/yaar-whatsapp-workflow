@@ -179,7 +179,7 @@ class SupplierQuoteParserAgent:
 
     def _extract_eta(self, normalized: str) -> tuple[str | None, int | None]:
         if "today" in normalized:
-            return "today", 8
+            return "today", 0
         if "tomorrow" in normalized:
             return "tomorrow", 24
         hour_match = re.search(r"(\d{1,3})\s*(?:h|hr|hrs|hour|hours)", normalized)

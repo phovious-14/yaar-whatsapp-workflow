@@ -1,2 +1,1 @@
-"""Seed data and product specification templates for local Yaar demos."""
-
+"""Seed data and product specification templates for Yaar."""

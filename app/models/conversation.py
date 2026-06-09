@@ -16,5 +16,5 @@ class ConversationState(UUIDMixin, TimestampMixin, Base):
     metadata_json: Mapped[dict] = mapped_column(JSONB, default=dict)
 
 
-# Keep the old class name so the simple WhatsApp shell does not need broad imports changed.
+# Keep the old class name while services migrate to ConversationState.
 Conversation = ConversationState

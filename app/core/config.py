@@ -25,11 +25,11 @@ class Settings(BaseSettings):
     whatsapp_business_account_id: str = "replace-me"
     whatsapp_api_version: str = "v20.0"
 
-    # Lightweight local demo defaults.
+    # Local Docker defaults; production values come from environment or Secret Manager.
     default_country_code: str = "91"
     default_buyer_language: str = "en"
 
-    # Agentic workflow is built behind a flag so the simple WhatsApp shell keeps working.
+    # Agentic workflow can be rolled out behind a flag while transport stays stable.
     agentic_workflow_enabled: bool = False
     llm_provider: str = "gemini"
     gemini_api_key: str = "replace-me"

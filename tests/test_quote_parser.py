@@ -24,7 +24,7 @@ def test_quote_parser_extracts_complete_supplier_quote() -> None:
     assert output.availability == QuoteAvailability.in_stock
     assert output.available_quantity == 500
     assert output.eta_text == "today"
-    assert output.eta_hours == 8
+    assert output.eta_hours == 0
     assert output.minimum_order_qty == 100
     assert output.missing_fields == []
     assert output.needs_clarification is False

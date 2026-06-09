@@ -154,6 +154,10 @@ class MessageRouterAgent:
             "available",
             "ready",
             "eta",
+            "today",
+            "tomorrow",
+            "dispatch",
+            "pickup",
             "moq",
             "no stock",
         ]

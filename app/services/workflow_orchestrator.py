@@ -1,0 +1,928 @@
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from hashlib import sha1
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agentic.inquiry_extractor import InquiryExtractionInput, InquiryExtractorAgent, InquiryIntakePlan
+from app.agentic.quote_parser import QuoteResponseType, SupplierQuoteParseInput, SupplierQuoteParserAgent
+from app.agentic.quote_summarizer import (
+    BuyerQuoteSummaryInput,
+    BuyerQuoteSummarizerAgent,
+    parsed_quote_from_dict,
+)
+from app.agentic.router_agent import MessageIntent, MessageRouterAgent, RouterAgentInput
+from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatcher, SupplierMatchInput
+from app.core.config import settings
+from app.models.audit import AuditLog
+from app.models.conversation import Conversation
+from app.models.inquiry import Inquiry, InquiryStatus
+from app.models.quote import Quote
+from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
+from app.models.user import Buyer, Supplier, User, UserRole
+from app.schemas.interaction import ListRow, OutboundInteraction, ReplyButton
+
+
+@dataclass(frozen=True)
+class OutboundMessage:
+    # One workflow step can send messages to buyers and several suppliers.
+    to_phone: str
+    body: str
+    interaction: OutboundInteraction | None = None
+
+
+@dataclass(frozen=True)
+class WorkflowResult:
+    # Workers only need one response shape: text, native WhatsApp controls, or no output.
+    handled: bool
+    response_text: str | None = None
+    response_interaction: OutboundInteraction | None = None
+    extra_outbound_messages: list[OutboundMessage] | None = None
+
+
+class WorkflowOrchestrator:
+    # Production WhatsApp entrypoint for user state, menus, and workflow routing.
+    def __init__(
+        self,
+        router: MessageRouterAgent | None = None,
+        inquiry_extractor: InquiryExtractorAgent | None = None,
+        supplier_matcher: SupplierMatcher | None = None,
+        quote_parser: SupplierQuoteParserAgent | None = None,
+        quote_summarizer: BuyerQuoteSummarizerAgent | None = None,
+    ) -> None:
+        self.router = router or MessageRouterAgent()
+        self.inquiry_extractor = inquiry_extractor or InquiryExtractorAgent()
+        self.supplier_matcher = supplier_matcher or SupplierMatcher()
+        self.quote_parser = quote_parser or SupplierQuoteParserAgent()
+        self.quote_summarizer = quote_summarizer or BuyerQuoteSummarizerAgent()
+
+    async def handle_inbound_message(self, session: AsyncSession, message: dict) -> WorkflowResult:
+        # Every inbound WhatsApp event is normalized before business logic sees it.
+        user = await self._get_or_create_user(session, message)
+        conversation = await self._get_or_create_conversation(session, user)
+        body = self._normalized_body(message)
+
+        # Feedback capture is stateful because the next free-text message is the feedback body.
+        if conversation.current_state == "awaiting_feedback":
+            return await self._save_feedback(session, user, conversation, message)
+
+        # Greetings intentionally reset only temporary flow state, not profiles or history.
+        if self._is_greeting(body):
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_interaction=self._main_menu(user))
+
+        # Interactive replies should work even if WhatsApp delivers only the row/button ID.
+        if body in {"buyer_start", "buy", "buyer", "source", "buy_source", "new_inquiry"}:
+            return await self._register_buyer(session, user, conversation)
+
+        if body in {"supplier_start", "supply", "supplier", "register_supplier"}:
+            return await self._register_supplier(session, user, conversation)
+
+        if body in {"help", "main_help"}:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_interaction=self._help_menu(user))
+
+        if body in {"feedback", "main_feedback"}:
+            conversation.current_state = "awaiting_feedback"
+            return WorkflowResult(
+                handled=True,
+                response_text="Please type your feedback, issue, or suggestion for Yaar. I will save it for review.",
+            )
+
+        if body in {"language", "main_language"}:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_interaction=self._language_menu())
+
+        if body in {"lang_en", "english", "en"}:
+            return self._set_language(user, conversation, "en", "Language updated to English. Type hi for the main menu.")
+
+        if body in {"lang_hi", "hindi", "hi_language"}:
+            return self._set_language(user, conversation, "hi", "Language updated to Hindi. Type hi for the main menu.")
+
+        if body in {"lang_gu", "gujarati", "gu"}:
+            return self._set_language(user, conversation, "gu", "Language updated to Gujarati. Type hi for the main menu.")
+
+        if body in {"about", "help_about"}:
+            return WorkflowResult(handled=True, response_text=self._about_text(user))
+
+        if body in {"back", "main_menu"}:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_interaction=self._main_menu(user))
+
+        if body in {"cancel", "cancel_inquiry"}:
+            return await self._cancel_active_inquiry(session, user, conversation)
+
+        if self._is_supplier_quick_reply(body):
+            return await self._handle_supplier_reply(session, user, conversation, message)
+
+        # The router keeps production behavior extensible without hard-coding every phrase.
+        routed = self.router.classify(
+            RouterAgentInput(
+                message_text=message.get("body_text"),
+                interactive_id=message.get("interactive_id"),
+                interactive_title=message.get("interactive_title"),
+                message_type=message.get("message_type") or "text",
+                role=user.role.value if hasattr(user.role, "value") else str(user.role),
+                current_state=conversation.current_state,
+                language=user.language,
+                metadata=conversation.metadata_json or {},
+            )
+        )
+        conversation.last_intent = routed.intent.value
+
+        if routed.intent == MessageIntent.help:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_interaction=self._help_menu(user))
+
+        if routed.intent == MessageIntent.feedback:
+            conversation.current_state = "awaiting_feedback"
+            return WorkflowResult(
+                handled=True,
+                response_text="Please type your feedback, issue, or suggestion for Yaar. I will save it for review.",
+            )
+
+        if routed.intent == MessageIntent.switch_role:
+            return WorkflowResult(handled=True, response_interaction=self._main_menu(user))
+
+        if routed.intent == MessageIntent.cancel:
+            return await self._cancel_active_inquiry(session, user, conversation)
+
+        if self._is_supplier_context(user, conversation, routed):
+            return await self._handle_supplier_reply(session, user, conversation, message)
+
+        if self._is_buyer_context(user, conversation, routed):
+            return await self._handle_buyer_inquiry(session, user, conversation, message)
+
+        return self._unknown_message_response(user)
+
+    async def _get_or_create_user(self, session: AsyncSession, message: dict) -> User:
+        # WhatsApp phone is the stable identity across buyer and supplier journeys.
+        phone = message.get("from_phone")
+        user = (await session.execute(select(User).where(User.phone_e164 == phone))).scalar_one_or_none()
+        if user:
+            if message.get("display_name") and not user.display_name:
+                user.display_name = message["display_name"]
+            return user
+
+        user = User(
+            phone_e164=phone,
+            display_name=message.get("display_name"),
+            role=UserRole.unknown,
+            preferred_language="en",
+        )
+        session.add(user)
+        await session.flush()
+        return user
+
+    async def _get_or_create_conversation(self, session: AsyncSession, user: User) -> Conversation:
+        # A single latest conversation row stores temporary WhatsApp flow state.
+        conversation = (
+            await session.execute(
+                select(Conversation)
+                .where(Conversation.user_id == user.id)
+                .order_by(Conversation.created_at.desc())
+            )
+        ).scalar_one_or_none()
+        if conversation:
+            return conversation
+
+        conversation = Conversation(user_id=user.id, current_state="registered", metadata_json={})
+        session.add(conversation)
+        await session.flush()
+        return conversation
+
+    async def _register_buyer(self, session: AsyncSession, user: User, conversation: Conversation) -> WorkflowResult:
+        # Buyer profile creation is idempotent so users can tap the option repeatedly.
+        self._set_role_value(user, UserRole.buyer)
+        buyer = (await session.execute(select(Buyer).where(Buyer.user_id == user.id))).scalar_one_or_none()
+        if not buyer:
+            session.add(Buyer(user_id=user.id, metadata_json={}))
+        self._reset_conversation(conversation)
+        return WorkflowResult(
+            handled=True,
+            response_text=(
+                "You are registered as a buyer.\n\n"
+                "Send a sourcing requirement like:\n"
+                "Need M8 x 40 SS bolts, 500 pcs, near Odhav.\n\n"
+                "Type help anytime for options."
+            ),
+        )
+
+    async def _register_supplier(self, session: AsyncSession, user: User, conversation: Conversation) -> WorkflowResult:
+        # Supplier profile can start partial; deeper onboarding will fill categories and location.
+        self._set_role_value(user, UserRole.supplier)
+        supplier = (await session.execute(select(Supplier).where(Supplier.user_id == user.id))).scalar_one_or_none()
+        if not supplier:
+            session.add(
+                Supplier(
+                    user_id=user.id,
+                    shop_name=user.display_name or f"Supplier {user.phone_e164}",
+                    categories=[],
+                    products=[],
+                    materials=[],
+                    cities_served=[],
+                    metadata_json={},
+                )
+            )
+        self._reset_conversation(conversation)
+        return WorkflowResult(
+            handled=True,
+            response_text=(
+                "You are registered as a supplier.\n\n"
+                "Yaar can now route matching buyer inquiries to this WhatsApp number. "
+                "Type help anytime to update supplier details or share feedback."
+            ),
+        )
+
+    async def _handle_buyer_inquiry(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        message: dict,
+    ) -> WorkflowResult:
+        # A buyer inquiry is collected one product-specific field at a time.
+        buyer = await self._ensure_buyer(session, user)
+        text = (message.get("body_text") or "").strip()
+        if not text:
+            return WorkflowResult(
+                handled=True,
+                response_text="Please type the item you want to source, or send hi for the main menu.",
+            )
+
+        inquiry = await self._get_active_inquiry(session, conversation)
+        if inquiry and conversation.current_state == InquiryStatus.missing_specs.value:
+            return await self._apply_missing_spec_answer(
+                session,
+                user,
+                buyer,
+                conversation,
+                inquiry,
+                self._answer_text(message),
+            )
+
+        intake_plan = self.inquiry_extractor.build_intake_plan(InquiryExtractionInput(raw_message=text, language=user.language))
+        short_code = self._make_short_code(user.phone_e164, text)
+        inquiry = Inquiry(
+            buyer_id=buyer.id,
+            raw_message=text,
+            structured_json=intake_plan.extraction.structured_json,
+            status=InquiryStatus.ready_to_route if intake_plan.ready_to_route else InquiryStatus.missing_specs,
+            missing_fields=intake_plan.missing_spec_plan.missing_fields if intake_plan.missing_spec_plan else [],
+            location=intake_plan.extraction.structured_json.get("location"),
+            urgency=intake_plan.extraction.structured_json.get("urgency"),
+            expires_at=self._expiry_for(intake_plan.extraction.structured_json.get("urgency")),
+            metadata_json={
+                "short_code": short_code,
+                "product_category": intake_plan.extraction.product_category,
+                "product_key": intake_plan.extraction.product_key,
+                "product_name": intake_plan.extraction.product_name,
+                "raw_intake_plan": intake_plan.model_dump(mode="json"),
+            },
+        )
+        session.add(inquiry)
+        await session.flush()
+        conversation.active_inquiry_id = inquiry.id
+        conversation.current_state = inquiry.status.value
+        conversation.metadata_json = self._conversation_metadata_from_plan(intake_plan)
+
+        if not intake_plan.ready_to_route:
+            return self._missing_spec_response(intake_plan)
+
+        return await self._route_ready_inquiry(session, user, conversation, inquiry)
+
+    async def _apply_missing_spec_answer(
+        self,
+        session: AsyncSession,
+        user: User,
+        buyer: Buyer,
+        conversation: Conversation,
+        inquiry: Inquiry,
+        answer: str,
+    ) -> WorkflowResult:
+        # Store the answer against the last requested spec and re-run missing-field planning.
+        metadata = conversation.metadata_json or {}
+        field_key = metadata.get("next_field")
+        if not field_key:
+            inquiry.status = InquiryStatus.human_review
+            conversation.current_state = InquiryStatus.human_review.value
+            return WorkflowResult(
+                handled=True,
+                response_text="I need a team review for this inquiry before routing it. Type hi for other options.",
+            )
+
+        structured = dict(inquiry.structured_json or {})
+        structured[field_key] = answer.strip()
+        combined_text = f"{inquiry.raw_message} {field_key}: {answer.strip()}"
+        intake_plan = self.inquiry_extractor.build_intake_plan(
+            InquiryExtractionInput(raw_message=combined_text, language=user.language)
+        )
+        structured.update({key: value for key, value in intake_plan.extraction.structured_json.items() if value not in (None, "", [], {})})
+        inquiry.structured_json = structured
+        inquiry.location = structured.get("location") or buyer.location
+        inquiry.urgency = structured.get("urgency") or inquiry.urgency
+
+        product_key = inquiry.metadata_json.get("product_key") or intake_plan.extraction.product_key
+        template = self.inquiry_extractor.catalog.first_template(product_key) if product_key else None
+        missing_plan = self.inquiry_extractor.catalog.plan_missing_specs(template, structured) if template else None
+        inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
+
+        if missing_plan and not missing_plan.ready:
+            inquiry.status = InquiryStatus.missing_specs
+            conversation.current_state = InquiryStatus.missing_specs.value
+            conversation.metadata_json = {
+                **metadata,
+                "next_field": missing_plan.next_field,
+                "next_label": missing_plan.next_label,
+                "question": missing_plan.question,
+                "options": missing_plan.options,
+            }
+            return self._missing_spec_response_from_plan(missing_plan.question, missing_plan.next_label, missing_plan.options)
+
+        inquiry.status = InquiryStatus.ready_to_route
+        conversation.current_state = InquiryStatus.ready_to_route.value
+        conversation.metadata_json = {}
+        return await self._route_ready_inquiry(session, user, conversation, inquiry)
+
+    async def _route_ready_inquiry(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        inquiry: Inquiry,
+    ) -> WorkflowResult:
+        # Supplier fanout creates a route row per supplier before outbound WhatsApp is queued.
+        suppliers = await self._load_supplier_candidates(session)
+        product_key = inquiry.metadata_json.get("product_key")
+        product_category = inquiry.metadata_json.get("product_category")
+        match_result = self.supplier_matcher.find_matches(
+            SupplierMatchInput(
+                product_category=product_category,
+                product_key=product_key,
+                structured_json=inquiry.structured_json or {},
+                location=inquiry.location or (inquiry.structured_json or {}).get("location"),
+                limit=settings.max_suppliers_per_inquiry,
+            ),
+            suppliers,
+        )
+        if not match_result.matches:
+            inquiry.status = InquiryStatus.human_review
+            conversation.current_state = InquiryStatus.human_review.value
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    f"I could not find matching suppliers for {self._inquiry_code(inquiry)} yet. "
+                    "Yaar will keep this inquiry open for review."
+                ),
+            )
+
+        inquiry.status = InquiryStatus.waiting_for_quotes
+        conversation.current_state = InquiryStatus.waiting_for_quotes.value
+        route_messages: list[OutboundMessage] = []
+        supplier_by_id = {candidate.supplier_id: candidate for candidate in suppliers}
+        for match in match_result.matches:
+            supplier_candidate = supplier_by_id.get(match.supplier_id)
+            if not supplier_candidate or not supplier_candidate.phone:
+                continue
+            route = InquirySupplierRoute(
+                inquiry_id=inquiry.id,
+                supplier_id=match.supplier_id,
+                status=InquirySupplierRouteStatus.sent,
+                sent_at=datetime.now(UTC),
+                metadata_json={
+                    "short_code": self._inquiry_code(inquiry),
+                    "score": match.score,
+                    "reasons": match.reasons,
+                },
+            )
+            session.add(route)
+            route_messages.append(
+                OutboundMessage(
+                    to_phone=supplier_candidate.phone,
+                    body=self._supplier_inquiry_text(inquiry),
+                    interaction=OutboundInteraction(
+                        body=self._supplier_inquiry_text(inquiry),
+                        buttons=[
+                            ReplyButton(id=f"quote_{self._inquiry_code(inquiry)}", title="Quote"),
+                            ReplyButton(id=f"reject_{self._inquiry_code(inquiry)}", title="Reject"),
+                            ReplyButton(id=f"nostock_{self._inquiry_code(inquiry)}", title="No Stock"),
+                        ],
+                    ),
+                )
+            )
+
+        return WorkflowResult(
+            handled=True,
+            response_text=(
+                f"Confirmed {self._inquiry_code(inquiry)}. "
+                f"Sent to {len(route_messages)} matching supplier{'s' if len(route_messages) != 1 else ''}. "
+                "I will share quotes here as they come in."
+            ),
+            extra_outbound_messages=route_messages,
+        )
+
+    async def _handle_supplier_reply(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        message: dict,
+    ) -> WorkflowResult:
+        # Supplier replies are linked by YQ code first, then by latest active route.
+        supplier = await self._ensure_supplier(session, user)
+        raw_reply = self._supplier_reply_text(message)
+        route_lookup_text = " ".join(
+            str(value or "")
+            for value in [message.get("body_text"), message.get("interactive_id"), message.get("interactive_title")]
+        )
+        route = await self._find_supplier_route_for_reply(session, supplier, route_lookup_text)
+        if not route:
+            return WorkflowResult(
+                handled=True,
+                response_text="I could not match this reply to an active Yaar request. Please reply from the inquiry message or include the YQ code.",
+            )
+
+        inquiry = await session.get(Inquiry, route.inquiry_id)
+        if not inquiry:
+            return WorkflowResult(handled=True, response_text="This Yaar request is no longer available.")
+
+        if raw_reply.strip().lower() == "quote":
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    f"Please send your quote for {self._inquiry_code(inquiry)} like:\n"
+                    f"{self._inquiry_code(inquiry)} Rs 10 per pc, ready stock, ETA today, MOQ 500 pcs."
+                ),
+            )
+
+        parsed = self.quote_parser.parse(
+            SupplierQuoteParseInput(
+                inquiry_id=self._inquiry_code(inquiry),
+                supplier_id=supplier.id,
+                raw_reply=raw_reply,
+                inquiry_context=inquiry.structured_json or {},
+                language=user.language,
+            )
+        )
+        route.replied_at = datetime.now(UTC)
+        route.status = self._route_status_from_quote(parsed.response_type)
+
+        if parsed.response_type in {QuoteResponseType.reject, QuoteResponseType.no_stock}:
+            await self._update_inquiry_after_supplier_reply(session, inquiry)
+            return WorkflowResult(
+                handled=True,
+                response_text=f"Thanks. I marked {self._inquiry_code(inquiry)} as {parsed.response_type.value.replace('_', ' ')}.",
+            )
+
+        quote = Quote(
+            inquiry_id=inquiry.id,
+            supplier_id=supplier.id,
+            raw_reply=raw_reply,
+            structured_json=parsed.model_dump(mode="json"),
+            price=parsed.price,
+            currency=parsed.currency,
+            unit=parsed.unit,
+            availability=parsed.availability.value,
+            delivery_time=parsed.eta_text,
+            minimum_order_qty=parsed.minimum_order_qty,
+            notes=parsed.notes,
+        )
+        session.add(quote)
+        await session.flush()
+        inquiry.status = InquiryStatus.quotes_ready
+
+        buyer_phone = await self._buyer_phone_for_inquiry(session, inquiry)
+        summary_text = await self._buyer_quote_summary(session, inquiry)
+        buyer_message = OutboundMessage(to_phone=buyer_phone, body=summary_text) if buyer_phone else None
+
+        return WorkflowResult(
+            handled=True,
+            response_text=f"Thanks. I saved your quote for {self._inquiry_code(inquiry)}.",
+            extra_outbound_messages=[buyer_message] if buyer_message else [],
+        )
+
+    async def _ensure_buyer(self, session: AsyncSession, user: User) -> Buyer:
+        # Buyer profile is created lazily so text inquiries can work after role selection.
+        self._set_role_value(user, UserRole.buyer)
+        buyer = (await session.execute(select(Buyer).where(Buyer.user_id == user.id))).scalar_one_or_none()
+        if buyer:
+            return buyer
+        buyer = Buyer(user_id=user.id, metadata_json={})
+        session.add(buyer)
+        await session.flush()
+        return buyer
+
+    async def _ensure_supplier(self, session: AsyncSession, user: User) -> Supplier:
+        # Supplier profile is created lazily so first supplier replies are not dropped.
+        self._set_role_value(user, UserRole.supplier)
+        supplier = (await session.execute(select(Supplier).where(Supplier.user_id == user.id))).scalar_one_or_none()
+        if supplier:
+            return supplier
+        supplier = Supplier(
+            user_id=user.id,
+            shop_name=user.display_name or f"Supplier {user.phone_e164}",
+            categories=["all"],
+            products=["all"],
+            materials=["all"],
+            cities_served=[],
+            metadata_json={},
+        )
+        session.add(supplier)
+        await session.flush()
+        return supplier
+
+    async def _get_active_inquiry(self, session: AsyncSession, conversation: Conversation) -> Inquiry | None:
+        # Conversation state points to the inquiry currently collecting specs or quotes.
+        if not conversation.active_inquiry_id:
+            return None
+        return await session.get(Inquiry, conversation.active_inquiry_id)
+
+    async def _load_supplier_candidates(self, session: AsyncSession) -> list[SupplierCandidate]:
+        # Convert database suppliers into the pure matcher input shape.
+        rows = (
+            await session.execute(
+                select(Supplier, User)
+                .join(User, User.id == Supplier.user_id)
+                .where(Supplier.is_active.is_(True))
+            )
+        ).all()
+        candidates: list[SupplierCandidate] = []
+        for supplier, user in rows:
+            candidates.append(
+                SupplierCandidate(
+                    supplier_id=supplier.id,
+                    shop_name=supplier.shop_name,
+                    phone=user.phone_e164,
+                    location=supplier.location,
+                    categories=supplier.categories or ["all"],
+                    products=supplier.products or ["all"],
+                    materials=supplier.materials or ["all"],
+                    cities_served=supplier.cities_served or [],
+                    minimum_order_qty=supplier.minimum_order_qty,
+                    response_score=supplier.response_score,
+                    quote_quality_score=supplier.quote_quality_score,
+                    conversion_score=supplier.conversion_score,
+                    is_active=supplier.is_active,
+                )
+            )
+        return candidates
+
+    async def _find_supplier_route_for_reply(
+        self,
+        session: AsyncSession,
+        supplier: Supplier,
+        raw_reply: str,
+    ) -> InquirySupplierRoute | None:
+        # Prefer explicit YQ code so busy suppliers can reply to many active requests.
+        code = self._extract_inquiry_code(raw_reply)
+        query = select(InquirySupplierRoute).where(InquirySupplierRoute.supplier_id == supplier.id)
+        if code:
+            routes = (
+                await session.execute(
+                    query.order_by(InquirySupplierRoute.created_at.desc())
+                )
+            ).scalars().all()
+            for route in routes:
+                if (route.metadata_json or {}).get("short_code") == code:
+                    return route
+            return None
+
+        return (
+            await session.execute(
+                query.where(
+                    InquirySupplierRoute.status.in_(
+                        [
+                            InquirySupplierRouteStatus.sent,
+                            InquirySupplierRouteStatus.failed,
+                            InquirySupplierRouteStatus.no_response,
+                        ]
+                    )
+                ).order_by(InquirySupplierRoute.created_at.desc())
+            )
+        ).scalars().first()
+
+    async def _buyer_phone_for_inquiry(self, session: AsyncSession, inquiry: Inquiry) -> str | None:
+        # Buyer summaries need the original buyer WhatsApp number.
+        row = (
+            await session.execute(
+                select(User.phone)
+                .join(Buyer, Buyer.user_id == User.id)
+                .where(Buyer.id == inquiry.buyer_id)
+            )
+        ).scalar_one_or_none()
+        return row
+
+    async def _buyer_quote_summary(self, session: AsyncSession, inquiry: Inquiry) -> str:
+        # Summarize all quotes collected so far for one buyer-facing update.
+        quote_rows = (
+            await session.execute(
+                select(Quote, Supplier)
+                .join(Supplier, Supplier.id == Quote.supplier_id)
+                .where(Quote.inquiry_id == inquiry.id)
+                .order_by(Quote.created_at.asc())
+            )
+        ).all()
+        parsed_quotes = [
+            parsed_quote_from_dict(
+                quote.structured_json or {},
+                quote_id=quote.id,
+                supplier_id=supplier.id,
+                supplier_label=supplier.shop_name,
+            )
+            for quote, supplier in quote_rows
+        ]
+        summary = self.quote_summarizer.summarize(
+            BuyerQuoteSummaryInput(
+                inquiry_id=self._inquiry_code(inquiry),
+                product_label=inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key"),
+                quotes=parsed_quotes,
+                include_supplier_identity=False,
+            )
+        )
+        return summary.summary_text
+
+    async def _update_inquiry_after_supplier_reply(self, session: AsyncSession, inquiry: Inquiry) -> None:
+        # If every route has replied negatively, keep the inquiry open for human/backup routing.
+        routes = (
+            await session.execute(select(InquirySupplierRoute).where(InquirySupplierRoute.inquiry_id == inquiry.id))
+        ).scalars().all()
+        if routes and all(route.status in {InquirySupplierRouteStatus.declined, InquirySupplierRouteStatus.replied} for route in routes):
+            inquiry.status = InquiryStatus.human_review
+
+    async def _cancel_active_inquiry(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+    ) -> WorkflowResult:
+        # Cancel only the active inquiry draft/routing loop for this conversation.
+        inquiry = await self._get_active_inquiry(session, conversation)
+        if inquiry:
+            inquiry.status = InquiryStatus.cancelled
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_text=f"Cancelled {self._inquiry_code(inquiry)}.")
+        self._reset_conversation(conversation)
+        return WorkflowResult(handled=True, response_text="No active inquiry to cancel. Type hi for the main menu.")
+
+    def _conversation_metadata_from_plan(self, intake_plan: InquiryIntakePlan) -> dict:
+        # Store exactly what the next buyer answer should fill.
+        plan = intake_plan.missing_spec_plan
+        if not plan:
+            return {}
+        return {
+            "product_key": plan.product_key,
+            "next_field": plan.next_field,
+            "next_label": plan.next_label,
+            "question": plan.question,
+            "options": plan.options,
+        }
+
+    def _missing_spec_response(self, intake_plan: InquiryIntakePlan) -> WorkflowResult:
+        # Buyer sees one product-specific question at a time.
+        plan = intake_plan.missing_spec_plan
+        if not plan:
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "I need one more product detail before routing this. "
+                    "Please describe the item, size/spec, material, quantity, and location."
+                ),
+            )
+        return self._missing_spec_response_from_plan(plan.question, plan.next_label, plan.options)
+
+    def _missing_spec_response_from_plan(
+        self,
+        question: str | None,
+        label: str | None,
+        options: list[str],
+    ) -> WorkflowResult:
+        # Options become WhatsApp list rows; open-ended specs remain text prompts.
+        body = f"I can route this faster if I know one more detail.\n\n{question or 'Please share the missing specification.'}"
+        if options:
+            rows = [
+                ListRow(id=f"spec_answer_{index}", title=option[:24], description=label)
+                for index, option in enumerate(options[:10], start=1)
+            ]
+            return WorkflowResult(
+                handled=True,
+                response_interaction=OutboundInteraction(body=body, rows=rows, list_button_text=(label or "Choose")[:20]),
+            )
+        return WorkflowResult(handled=True, response_text=body)
+
+    def _supplier_inquiry_text(self, inquiry: Inquiry) -> str:
+        # Supplier prompt includes the inquiry code because replies must map back cleanly.
+        structured = inquiry.structured_json or {}
+        lines = [f"Yaar Request {self._inquiry_code(inquiry)}"]
+        product = inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key") or "hardware item"
+        lines.append(f"Item: {product}")
+        for key, label in [
+            ("diameter", "Diameter"),
+            ("size", "Size"),
+            ("length", "Length"),
+            ("material", "Material"),
+            ("quantity", "Qty"),
+            ("location", "Location"),
+            ("urgency", "Urgency"),
+        ]:
+            value = structured.get(key) or getattr(inquiry, key, None)
+            if value:
+                lines.append(f"{label}: {value}")
+        lines.append("")
+        lines.append(f"Can you quote {self._inquiry_code(inquiry)}?")
+        lines.append("Reply with price, stock, ETA, and MOQ.")
+        return "\n".join(lines)
+
+    def _supplier_reply_text(self, message: dict) -> str:
+        # Button titles are more useful than opaque IDs for quote parsing.
+        text = message.get("interactive_title") or message.get("body_text") or ""
+        return str(text).strip()
+
+    def _route_status_from_quote(self, response_type: QuoteResponseType) -> InquirySupplierRouteStatus:
+        # Route status tracks supplier participation, not quote completeness.
+        if response_type in {QuoteResponseType.reject, QuoteResponseType.no_stock}:
+            return InquirySupplierRouteStatus.declined
+        return InquirySupplierRouteStatus.replied
+
+    def _is_buyer_context(self, user: User, conversation: Conversation, routed) -> bool:
+        # Buyer inquiries include new requests and answers to missing spec questions.
+        if conversation.current_state in {InquiryStatus.missing_specs.value, InquiryStatus.draft_inquiry.value}:
+            return True
+        if user.role in {UserRole.buyer, UserRole.both} and routed.intent in {
+            MessageIntent.new_inquiry,
+            MessageIntent.clarification_answer,
+        }:
+            return True
+        return False
+
+    def _is_supplier_context(self, user: User, conversation: Conversation, routed) -> bool:
+        # Supplier replies can be normal text quotes or quick button acknowledgements.
+        if user.role in {UserRole.supplier, UserRole.both} and routed.intent == MessageIntent.supplier_quote_response:
+            return True
+        if user.role in {UserRole.supplier, UserRole.both} and conversation.current_state == InquiryStatus.waiting_for_quotes.value:
+            return True
+        return False
+
+    def _is_supplier_quick_reply(self, body: str) -> bool:
+        # Supplier interactive button IDs are prefixed by action and include the YQ code.
+        return body.startswith("quote_yq-") or body.startswith("reject_yq-") or body.startswith("nostock_yq-")
+
+    def _answer_text(self, message: dict) -> str:
+        # For interactive spec options, WhatsApp title is the human answer.
+        return str(message.get("interactive_title") or message.get("body_text") or "").strip()
+
+    def _make_short_code(self, phone: str, text: str) -> str:
+        # Stable-enough WhatsApp-facing code without exposing internal UUIDs.
+        digest = sha1(f"{phone}:{text}:{datetime.now(UTC).isoformat()}".encode("utf-8")).hexdigest()[:6].upper()
+        return f"YQ-{digest}"
+
+    def _inquiry_code(self, inquiry: Inquiry) -> str:
+        # All user-facing messages should use YQ code instead of internal UUIDs.
+        return (inquiry.metadata_json or {}).get("short_code") or f"YQ-{inquiry.id[:6].upper()}"
+
+    def _extract_inquiry_code(self, text: str) -> str | None:
+        # Suppliers may include the code manually when several inquiries are active.
+        import re
+
+        match = re.search(r"YQ-[A-Z0-9]{6}", text.upper())
+        return match.group(0) if match else None
+
+    def _expiry_for(self, urgency: str | None) -> datetime:
+        # Urgent inquiries expire faster; normal ones stay open for longer quote collection.
+        minutes = settings.urgent_inquiry_timeout_minutes if urgency == "today" else settings.normal_inquiry_timeout_minutes
+        return datetime.now(UTC) + timedelta(minutes=minutes)
+
+    async def _save_feedback(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        message: dict,
+    ) -> WorkflowResult:
+        # Feedback is persisted as an audit event so admins can review it later.
+        text = (message.get("body_text") or "").strip()
+        if not text:
+            return WorkflowResult(handled=True, response_text="Please type the feedback text, or type hi to cancel.")
+
+        session.add(
+            AuditLog(
+                actor_user_id=user.id,
+                entity_type="feedback",
+                entity_id=user.id,
+                event_name="whatsapp_feedback_received",
+                description=text,
+                metadata_json={"phone": user.phone_e164, "message": message.get("raw") or {}},
+            )
+        )
+        self._reset_conversation(conversation)
+        return WorkflowResult(
+            handled=True,
+            response_text="Thanks. I saved your feedback for the Yaar team. Type hi anytime for the menu.",
+        )
+
+    def _set_language(self, user: User, conversation: Conversation, language: str, response: str) -> WorkflowResult:
+        # Language selection affects future Yaar-authored WhatsApp messages.
+        user.preferred_language = language
+        self._reset_conversation(conversation)
+        return WorkflowResult(handled=True, response_text=response)
+
+    def _set_role_value(self, user: User, role: UserRole) -> None:
+        # A phone number can be both buyer and supplier without losing prior profile data.
+        if user.role in {UserRole.buyer, UserRole.supplier} and user.role != role:
+            user.role = UserRole.both
+        elif user.role == UserRole.unknown:
+            user.role = role
+        elif user.role == UserRole.both:
+            user.role = UserRole.both
+        else:
+            user.role = role
+
+    def _reset_conversation(self, conversation: Conversation) -> None:
+        # Reset only temporary state; persistent profiles, inquiries, and logs remain.
+        conversation.current_state = "registered"
+        conversation.active_inquiry_id = None
+        conversation.last_intent = None
+        conversation.metadata_json = {}
+
+    def _main_menu(self, user: User) -> OutboundInteraction:
+        # WhatsApp list rows support four first-step options in one compact menu.
+        greeting = "Welcome to Yaar."
+        if user.role != UserRole.unknown:
+            greeting = "Welcome back to Yaar."
+        return OutboundInteraction(
+            body=f"{greeting}\n\nWhat would you like to do?",
+            rows=[
+                ListRow(id="buyer_start", title="Buy / Source", description="Source hardware through Yaar"),
+                ListRow(id="supplier_start", title="Supply", description="Register or update supplier profile"),
+                ListRow(id="main_help", title="Help", description="See options and about Yaar"),
+                ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
+            ],
+            list_button_text="Choose",
+        )
+
+    def _help_menu(self, user: User) -> OutboundInteraction:
+        # Help remains mode-aware while keeping the first screen simple.
+        rows = [
+            ListRow(id="help_about", title="About Yaar", description="What Yaar does for your current mode"),
+            ListRow(id="main_language", title="Language", description="English, Hindi, or Gujarati"),
+            ListRow(id="main_feedback", title="Feedback", description="Share a problem or suggestion"),
+        ]
+        if user.role in {UserRole.buyer, UserRole.both}:
+            rows.insert(0, ListRow(id="buyer_start", title="New Inquiry", description="Start a sourcing request"))
+        if user.role in {UserRole.supplier, UserRole.both}:
+            rows.insert(0, ListRow(id="supplier_start", title="Supplier Profile", description="Update supplier details"))
+        rows.append(ListRow(id="main_menu", title="Main Menu", description="Back to first options"))
+        return OutboundInteraction(body="Yaar help\n\nChoose an option below.", rows=rows[:10], list_button_text="Help")
+
+    def _language_menu(self) -> OutboundInteraction:
+        # Reply buttons behave like radio options for one language choice.
+        return OutboundInteraction(
+            body="Choose conversation language.",
+            buttons=[
+                ReplyButton(id="lang_en", title="English"),
+                ReplyButton(id="lang_hi", title="Hindi"),
+                ReplyButton(id="lang_gu", title="Gujarati"),
+            ],
+        )
+
+    def _about_text(self, user: User) -> str:
+        # About copy changes by current role so buyers and suppliers see relevant value.
+        if user.role in {UserRole.supplier, UserRole.both}:
+            return (
+                "Yaar helps industrial suppliers receive structured, high-intent WhatsApp inquiries, "
+                "reply with quotes, and keep buyer conversations coordinated through Yaar."
+            )
+        return (
+            "Yaar helps workshops and businesses source industrial hardware faster on WhatsApp. "
+            "Send one requirement, Yaar structures it, routes it to relevant suppliers, and brings quotes back to you."
+        )
+
+    def _unknown_message_response(self, user: User) -> WorkflowResult:
+        # Unknown messages are guided back into the correct mode instead of dead-ending.
+        if user.role in {UserRole.buyer, UserRole.both}:
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "Send your sourcing requirement with item, specification, quantity, and location.\n\n"
+                    "Example: Need M8 x 40 SS bolts, 500 pcs, near Odhav.\n\n"
+                    "Type help for more options."
+                ),
+            )
+        if user.role == UserRole.supplier:
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "You are in supplier mode. Type help to update your supplier profile, change language, "
+                    "or send feedback."
+                ),
+            )
+        return WorkflowResult(handled=True, response_interaction=self._main_menu(user))
+
+    def _is_greeting(self, body: str) -> bool:
+        # Treat greeting as a safe fresh entry point into the product.
+        return body in {"hi", "hello", "hey", "menu", "start", "restart", "reset"}
+
+    def _normalized_body(self, message: dict) -> str:
+        # Prefer interactive IDs; fall back to typed text.
+        text = message.get("interactive_id") or message.get("body_text") or ""
+        return str(text).strip().lower()
