@@ -1,9 +1,9 @@
 from rq import Worker
 
-from app.core.queue import aggregation_queue, inbound_queue, maintenance_queue, redis_conn, supplier_queue
+from app.core.queue import inbound_queue, outbound_queue, redis_conn
 
 
 if __name__ == "__main__":
-    worker = Worker([inbound_queue, supplier_queue, aggregation_queue, maintenance_queue], connection=redis_conn)
+    # The cleaned shell only needs inbound processing and outbound WhatsApp replies.
+    worker = Worker([inbound_queue, outbound_queue], connection=redis_conn)
     worker.work(with_scheduler=True)
-

@@ -1,0 +1,241 @@
+{
+  "version": 1,
+  "source_notes": {
+    "screws": "Derived from C:/Users/HP/Downloads/screw_master_list.xlsx. Other categories are conservative starter templates and should be refined with supplier feedback."
+  },
+  "categories": {
+    "fasteners": {
+      "label": "Fasteners",
+      "products": {
+        "screws": {
+          "label": "Screws",
+          "aliases": ["screw", "screws", "fastener screw"],
+          "required_fields": ["subcategory", "diameter", "length", "material", "quantity"],
+          "optional_fields": ["head_type", "drive_type", "finish", "thread_type", "standard", "application", "packing_qty", "brand"],
+          "fields": [
+            {
+              "key": "subcategory",
+              "label": "Screw Type",
+              "question": "What type of screw do you need?",
+              "options": ["Wood Screw", "Machine Screw", "Self Tapping Screw", "Self Drilling Screw", "Drywall Screw", "Chipboard Screw", "Concrete Screw", "Roofing Screw", "Lag Screw", "Security Screw", "Sheet Metal Screw", "Set Screw"]
+            },
+            {
+              "key": "diameter",
+              "label": "Diameter / Size",
+              "question": "What screw diameter or size do you need?",
+              "options": ["M1", "M1.2", "M1.6", "M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "6", "8", "10", "12", "14"]
+            },
+            {
+              "key": "length",
+              "label": "Length",
+              "question": "What screw length do you need?",
+              "options": ["4mm", "6mm", "8mm", "10mm", "12mm", "16mm", "20mm", "25mm", "30mm", "40mm", "50mm", "60mm", "75mm", "100mm", "150mm", "200mm"]
+            },
+            {
+              "key": "material",
+              "label": "Material",
+              "question": "Which screw material do you need?",
+              "options": ["Mild Steel", "Carbon Steel", "SS201", "SS304", "SS316", "Brass", "Copper", "Aluminum", "Titanium", "Nylon"]
+            },
+            {
+              "key": "head_type",
+              "label": "Head Type",
+              "question": "Which head type should suppliers quote?",
+              "options": ["Flat Head", "Pan Head", "Round Head", "Hex Head", "Button Head", "Truss Head", "Oval Head", "Socket Cap Head", "Countersunk", "Bugle Head", "Wafer Head", "Flange Head"]
+            },
+            {
+              "key": "drive_type",
+              "label": "Drive Type",
+              "question": "Which drive type do you need?",
+              "options": ["Phillips", "Slotted", "Pozidriv", "Torx", "Allen", "Square", "Tri-Wing", "Security Torx"]
+            },
+            {
+              "key": "finish",
+              "label": "Finish / Coating",
+              "question": "What finish or coating do you need?",
+              "options": ["Zinc Plated", "Hot Dip Galvanized", "Black Oxide", "Nickel Plated", "Chrome Plated", "Phosphate Coated", "Ruspert Coated", "Plain Finish"]
+            },
+            {
+              "key": "thread_type",
+              "label": "Thread Type",
+              "question": "Which thread type do you need?",
+              "options": ["Fully Threaded", "Partially Threaded", "Fine Thread", "Coarse Thread", "Twin Thread", "High-Low Thread"]
+            },
+            {
+              "key": "quantity",
+              "label": "Quantity",
+              "question": "How many pieces do you need?",
+              "options": []
+            }
+          ],
+          "examples": [
+            {
+              "raw": "Need M6 x 25 SS304 allen cap machine screws 500 pcs",
+              "structured_json": {
+                "subcategory": "Machine Screw",
+                "diameter": "M6",
+                "length": "25mm",
+                "material": "SS304",
+                "head_type": "Allen Cap",
+                "drive_type": "Allen",
+                "quantity": 500
+              }
+            }
+          ]
+        },
+        "bolts": {
+          "label": "Bolts",
+          "aliases": ["bolt", "bolts", "hex bolt", "foundation bolt", "anchor bolt"],
+          "required_fields": ["diameter", "length", "material", "quantity"],
+          "optional_fields": ["grade", "thread_type", "head_type", "finish", "standard"],
+          "fields": [
+            {"key": "diameter", "label": "Diameter / Size", "question": "What bolt diameter do you need?", "options": ["M6", "M8", "M10", "M12", "M16", "M20", "M24"]},
+            {"key": "length", "label": "Length", "question": "What bolt length do you need?", "options": ["20mm", "25mm", "30mm", "40mm", "50mm", "65mm", "75mm", "100mm", "150mm"]},
+            {"key": "material", "label": "Material", "question": "Which bolt material do you need?", "options": ["MS", "SS304", "SS316", "GI", "Brass", "High Tensile"]},
+            {"key": "grade", "label": "Grade", "question": "What bolt grade do you need?", "options": ["4.6", "5.6", "8.8", "10.9", "12.9", "A2-70", "A4-80"]},
+            {"key": "thread_type", "label": "Thread Type", "question": "Which thread type should suppliers quote?", "options": ["Full Thread", "Half Thread", "Fine Thread", "Coarse Thread"]},
+            {"key": "head_type", "label": "Head Type", "question": "Which bolt head type do you need?", "options": ["Hex Head", "Allen Cap", "Button Head", "Countersunk", "Flange"]},
+            {"key": "quantity", "label": "Quantity", "question": "How many pieces do you need?", "options": []}
+          ]
+        },
+        "nuts": {
+          "label": "Nuts",
+          "aliases": ["nut", "nuts", "hex nut", "lock nut"],
+          "required_fields": ["size", "material", "quantity"],
+          "optional_fields": ["grade", "thread", "finish", "type"],
+          "fields": [
+            {"key": "size", "label": "Size", "question": "What nut size do you need?", "options": ["M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"]},
+            {"key": "material", "label": "Material", "question": "Which nut material do you need?", "options": ["MS", "SS304", "SS316", "GI", "Brass"]},
+            {"key": "type", "label": "Nut Type", "question": "Which nut type do you need?", "options": ["Hex Nut", "Lock Nut", "Nylock Nut", "Flange Nut", "Dome Nut", "Wing Nut"]},
+            {"key": "grade", "label": "Grade", "question": "What nut grade do you need?", "options": ["4", "5", "8", "10", "A2", "A4"]},
+            {"key": "quantity", "label": "Quantity", "question": "How many pieces do you need?", "options": []}
+          ]
+        },
+        "washers": {
+          "label": "Washers",
+          "aliases": ["washer", "washers", "spring washer", "plain washer"],
+          "required_fields": ["inner_diameter", "material", "quantity"],
+          "optional_fields": ["outer_diameter", "thickness", "type", "finish"],
+          "fields": [
+            {"key": "type", "label": "Washer Type", "question": "Which washer type do you need?", "options": ["Plain Washer", "Spring Washer", "Flat Washer", "Fender Washer", "Lock Washer"]},
+            {"key": "inner_diameter", "label": "Inner Diameter", "question": "What inner diameter or matching bolt size do you need?", "options": ["M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"]},
+            {"key": "outer_diameter", "label": "Outer Diameter", "question": "What outer diameter do you need, if fixed?", "options": []},
+            {"key": "thickness", "label": "Thickness", "question": "What washer thickness do you need?", "options": []},
+            {"key": "material", "label": "Material", "question": "Which washer material do you need?", "options": ["MS", "SS304", "SS316", "GI", "Brass"]},
+            {"key": "quantity", "label": "Quantity", "question": "How many pieces do you need?", "options": []}
+          ]
+        }
+      }
+    },
+    "bearings": {
+      "label": "Bearings",
+      "products": {
+        "bearings": {
+          "label": "Bearings",
+          "aliases": ["bearing", "bearings", "ball bearing", "roller bearing"],
+          "required_fields": ["type", "bearing_number", "quantity"],
+          "optional_fields": ["brand", "inner_diameter", "outer_diameter", "width", "seal_type"],
+          "fields": [
+            {"key": "type", "label": "Bearing Type", "question": "Which bearing type do you need?", "options": ["Deep Groove Ball Bearing", "Taper Roller Bearing", "Needle Bearing", "Pillow Block", "Thrust Bearing"]},
+            {"key": "bearing_number", "label": "Bearing Number", "question": "What bearing number do you need?", "options": []},
+            {"key": "brand", "label": "Brand", "question": "Any preferred bearing brand?", "options": ["SKF", "FAG", "NSK", "NTN", "NBC", "Any"]},
+            {"key": "quantity", "label": "Quantity", "question": "How many pieces do you need?", "options": []}
+          ]
+        }
+      }
+    },
+    "tools": {
+      "label": "Tools",
+      "products": {
+        "tools": {
+          "label": "Tools",
+          "aliases": ["tool", "tools", "drill bit", "tap", "cutter"],
+          "required_fields": ["tool_type", "size", "quantity"],
+          "optional_fields": ["material_grade", "brand", "application"],
+          "fields": [
+            {"key": "tool_type", "label": "Tool Type", "question": "Which tool type do you need?", "options": ["Drill Bit", "Tap", "Die", "End Mill", "Cutting Wheel", "Spanner", "Allen Key"]},
+            {"key": "size", "label": "Size", "question": "What size do you need?", "options": []},
+            {"key": "material_grade", "label": "Material / Grade", "question": "What material or grade should suppliers quote?", "options": ["HSS", "Carbide", "Cobalt", "Any"]},
+            {"key": "quantity", "label": "Quantity", "question": "How many pieces do you need?", "options": []}
+          ]
+        }
+      }
+    },
+    "pipes_and_fittings": {
+      "label": "Pipes and Fittings",
+      "products": {
+        "pipes": {
+          "label": "Pipes",
+          "aliases": ["pipe", "pipes", "tube", "tubes"],
+          "required_fields": ["material", "diameter", "quantity"],
+          "optional_fields": ["thickness", "length", "grade", "finish"],
+          "fields": [
+            {"key": "material", "label": "Material", "question": "Which pipe material do you need?", "options": ["MS", "SS304", "SS316", "GI", "PVC", "Copper"]},
+            {"key": "diameter", "label": "Diameter", "question": "What pipe diameter do you need?", "options": []},
+            {"key": "thickness", "label": "Thickness", "question": "What wall thickness or schedule do you need?", "options": []},
+            {"key": "length", "label": "Length", "question": "What length do you need?", "options": []},
+            {"key": "quantity", "label": "Quantity", "question": "How many pieces or meters do you need?", "options": []}
+          ]
+        },
+        "fittings": {
+          "label": "Fittings",
+          "aliases": ["fitting", "fittings", "elbow", "tee", "coupling"],
+          "required_fields": ["fitting_type", "material", "size", "quantity"],
+          "optional_fields": ["thread_type", "pressure_rating"],
+          "fields": [
+            {"key": "fitting_type", "label": "Fitting Type", "question": "Which fitting type do you need?", "options": ["Elbow", "Tee", "Coupling", "Reducer", "Union", "Nipple", "Flange"]},
+            {"key": "material", "label": "Material", "question": "Which fitting material do you need?", "options": ["MS", "SS304", "SS316", "GI", "Brass", "PVC"]},
+            {"key": "size", "label": "Size", "question": "What fitting size do you need?", "options": []},
+            {"key": "quantity", "label": "Quantity", "question": "How many pieces do you need?", "options": []}
+          ]
+        }
+      }
+    },
+    "electrical": {
+      "label": "Electrical",
+      "products": {
+        "electrical_items": {
+          "label": "Electrical Items",
+          "aliases": ["electrical", "cable", "switchgear", "mcb", "panel item", "led strip"],
+          "required_fields": ["item_type", "rating_or_size", "quantity"],
+          "optional_fields": ["brand", "color", "voltage", "application"],
+          "fields": [
+            {"key": "item_type", "label": "Item Type", "question": "Which electrical item do you need?", "options": ["Cable", "MCB", "Contactor", "Relay", "LED Strip", "Connector", "Panel Accessory"]},
+            {"key": "rating_or_size", "label": "Rating / Size", "question": "What rating, size, or specification do you need?", "options": []},
+            {"key": "brand", "label": "Brand", "question": "Any preferred brand?", "options": ["Schneider", "Siemens", "L&T", "ABB", "Havells", "Any"]},
+            {"key": "quantity", "label": "Quantity", "question": "How many pieces or meters do you need?", "options": []}
+          ]
+        }
+      }
+    },
+    "raw_materials": {
+      "label": "Raw Materials",
+      "products": {
+        "sheets": {
+          "label": "Sheets",
+          "aliases": ["sheet", "sheets", "ms sheet", "ss sheet", "gi sheet"],
+          "required_fields": ["material", "thickness", "size_or_dimensions", "quantity"],
+          "optional_fields": ["grade", "finish"],
+          "fields": [
+            {"key": "material", "label": "Material", "question": "Which sheet material do you need?", "options": ["MS", "SS304", "SS316", "GI", "Aluminum", "CRCA"]},
+            {"key": "thickness", "label": "Thickness", "question": "What sheet thickness do you need?", "options": ["0.8mm", "1mm", "1.2mm", "1.6mm", "2mm", "3mm", "5mm"]},
+            {"key": "size_or_dimensions", "label": "Size / Dimensions", "question": "What sheet size or dimensions do you need?", "options": ["8x4 ft", "10x5 ft", "Custom"]},
+            {"key": "quantity", "label": "Quantity", "question": "How many sheets or kg do you need?", "options": []}
+          ]
+        },
+        "bars_rods": {
+          "label": "Bars and Rods",
+          "aliases": ["bar", "rod", "round bar", "flat bar", "angle", "channel"],
+          "required_fields": ["material", "shape", "size", "quantity"],
+          "optional_fields": ["grade", "length"],
+          "fields": [
+            {"key": "material", "label": "Material", "question": "Which material do you need?", "options": ["MS", "EN8", "EN19", "SS304", "SS316", "Aluminum", "Brass"]},
+            {"key": "shape", "label": "Shape", "question": "Which shape do you need?", "options": ["Round Bar", "Flat Bar", "Square Bar", "Angle", "Channel", "Rod"]},
+            {"key": "size", "label": "Size", "question": "What size do you need?", "options": []},
+            {"key": "quantity", "label": "Quantity", "question": "How many pieces, meters, or kg do you need?", "options": []}
+          ]
+        }
+      }
+    }
+  }
+}

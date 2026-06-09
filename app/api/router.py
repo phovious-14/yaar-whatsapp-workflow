@@ -1,11 +1,8 @@
 from fastapi import APIRouter
 
-from app.api.routes import admin, inquiries, suppliers, webhooks
+from app.api.routes import webhooks
 
 api_router = APIRouter()
 
-# Versioned route groups keep webhook, supplier, inquiry, and admin surfaces separate.
+# The cleaned local demo only exposes WhatsApp webhook endpoints.
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
-api_router.include_router(inquiries.router, prefix="/inquiries", tags=["inquiries"])
-api_router.include_router(suppliers.router, prefix="/suppliers", tags=["suppliers"])
-api_router.include_router(admin.router, prefix="/admin", tags=["admin"])

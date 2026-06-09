@@ -9,11 +9,21 @@ class ReplyButton:
 
 
 @dataclass(frozen=True)
+class ListRow:
+    # WhatsApp list rows are best for radio-style menus with more than three options.
+    id: str
+    title: str
+    description: str | None = None
+
+
+@dataclass(frozen=True)
 class OutboundInteraction:
     # Small abstraction so workflows can return text or buttons without knowing the API client.
     body: str
     buttons: list[ReplyButton] | None = None
+    rows: list[ListRow] | None = None
+    list_button_text: str = "Choose"
 
     @property
     def is_interactive(self) -> bool:
-        return bool(self.buttons)
+        return bool(self.buttons or self.rows)

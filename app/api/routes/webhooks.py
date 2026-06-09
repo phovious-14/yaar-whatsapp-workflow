@@ -60,7 +60,7 @@ async def receive_whatsapp_webhook(request: Request, session: AsyncSession = Dep
 async def _update_message_status(session: AsyncSession, status: dict) -> None:
     from sqlalchemy import select
 
-    # Match Meta status callbacks to the original outbound message.
+    # Match Meta status callbacks to the original outbound message log.
     message_log = (
         await session.execute(
             select(MessageLog).where(MessageLog.provider_message_id == status.get("provider_message_id"))

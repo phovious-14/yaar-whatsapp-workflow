@@ -18,12 +18,6 @@ class Settings(BaseSettings):
     sync_database_url: str = "postgresql://yaar:yaar@localhost:5432/yaar_whatsapp"
     redis_url: str = "redis://localhost:6379/0"
 
-    # Gemini is the AI provider for extraction, quote parsing, image, and audio workflows.
-    gemini_api_key: str = "replace-me"
-    gemini_model: str = "gemini-2.5-flash"
-    gemini_vision_model: str = "gemini-2.5-flash"
-    gemini_audio_model: str = "gemini-2.5-flash"
-
     # WhatsApp Business Cloud API credentials from Meta.
     whatsapp_verify_token: str = "replace-me"
     whatsapp_access_token: str = "replace-me"
@@ -31,16 +25,22 @@ class Settings(BaseSettings):
     whatsapp_business_account_id: str = "replace-me"
     whatsapp_api_version: str = "v20.0"
 
-    # Product and operations behavior knobs.
+    # Lightweight local demo defaults.
     default_country_code: str = "91"
     default_buyer_language: str = "en"
-    quote_expiry_minutes: int = 180
-    supplier_fanout_limit: int = 8
-    supplier_delivery_max_retries: int = 3
-    supplier_max_open_requests: int = 3
-    duplicate_inquiry_window_minutes: int = 30
-    quote_forwarding_mode: str = "automatic"
-    supplier_identity_mode: str = "masked"
+
+    # Agentic workflow is built behind a flag so the simple WhatsApp shell keeps working.
+    agentic_workflow_enabled: bool = False
+    llm_provider: str = "gemini"
+    gemini_api_key: str = "replace-me"
+    gemini_model: str = "gemini-2.5-flash"
+
+    # Agent loop guardrails keep one WhatsApp message from running forever.
+    max_steps_per_message: int = 5
+    max_supplier_followups: int = 2
+    max_suppliers_per_inquiry: int = 8
+    urgent_inquiry_timeout_minutes: int = 30
+    normal_inquiry_timeout_minutes: int = 180
 
 
 @lru_cache

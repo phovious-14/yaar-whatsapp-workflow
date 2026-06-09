@@ -2,7 +2,7 @@ import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.core.config import settings
-from app.schemas.interaction import ReplyButton
+from app.schemas.interaction import ListRow, ReplyButton
 
 
 class WhatsAppClient:
@@ -45,6 +45,44 @@ class WhatsAppClient:
                         {"type": "reply", "reply": {"id": button.id, "title": button.title}}
                         for button in buttons[:3]
                     ]
+                },
+            },
+        }
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(
+                f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
+                headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
+                json=payload,
+            )
+            response.raise_for_status()
+            return response.json()
+
+    @retry(wait=wait_exponential(min=1, max=20), stop=stop_after_attempt(3))
+    async def send_list(self, to_phone: str, body: str, button_text: str, rows: list[ListRow]) -> dict:
+        # List messages behave like radio menus and support up to 10 visible choices.
+        payload = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": to_phone,
+            "type": "interactive",
+            "interactive": {
+                "type": "list",
+                "body": {"text": body},
+                "action": {
+                    "button": button_text[:20],
+                    "sections": [
+                        {
+                            "title": "Options",
+                            "rows": [
+                                {
+                                    "id": row.id,
+                                    "title": row.title[:24],
+                                    **({"description": row.description[:72]} if row.description else {}),
+                                }
+                                for row in rows[:10]
+                            ],
+                        }
+                    ],
                 },
             },
         }
@@ -101,3 +139,14 @@ class WhatsAppClient:
             )
             response.raise_for_status()
             return response.json()
+
+    async def download_media(self, media_id: str) -> tuple[bytes, str | None, str | None]:
+        # Meta media download is two-step: resolve media URL, then download the bytes.
+        headers = {"Authorization": f"Bearer {settings.whatsapp_access_token}"}
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+            metadata_response = await client.get(f"{self.base_url}/{media_id}", headers=headers)
+            metadata_response.raise_for_status()
+            metadata = metadata_response.json()
+            media_response = await client.get(metadata["url"], headers=headers)
+            media_response.raise_for_status()
+            return media_response.content, metadata.get("mime_type"), metadata.get("filename")

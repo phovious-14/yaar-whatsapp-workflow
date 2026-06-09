@@ -19,20 +19,41 @@ def parse_whatsapp_messages(payload: dict) -> list[dict]:
                     or list_reply.get("id")
                 )
                 location = message.get("location")
+                media = _extract_media(message)
                 messages.append(
                     {
                         "provider_message_id": message.get("id"),
                         "from_phone": phone,
                         "display_name": contacts_by_wa_id.get(phone),
                         "message_type": message.get("type", "unknown"),
-                        "body_text": text,
+                        "body_text": text or (media or {}).get("caption"),
                         "interactive_id": button_reply.get("id") or list_reply.get("id"),
                         "interactive_title": button_reply.get("title") or list_reply.get("title"),
                         "location": location,
+                        "media": media,
                         "raw": message,
                     }
                 )
     return messages
+
+
+def _extract_media(message: dict) -> dict | None:
+    # WhatsApp sends media metadata inside a field named after the message type.
+    message_type = message.get("type")
+    if message_type not in {"image", "document", "audio", "voice"}:
+        return None
+    media_payload = message.get(message_type) or message.get("audio") or {}
+    media_id = media_payload.get("id")
+    if not media_id:
+        return None
+    return {
+        "id": media_id,
+        "type": message_type,
+        "mime_type": media_payload.get("mime_type"),
+        "filename": media_payload.get("filename"),
+        "caption": media_payload.get("caption"),
+        "sha256": media_payload.get("sha256"),
+    }
 
 
 def parse_status_updates(payload: dict) -> list[dict]:

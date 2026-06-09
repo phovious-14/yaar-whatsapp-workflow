@@ -69,6 +69,8 @@ Quote received for #YQ-AB12CD.
 
 ## Supplier Inquiry
 
+Free-form supplier inquiry, used when the supplier has messaged Yaar within the last 24 hours:
+
 ```text
 Yaar Request #{{short_code}}
 Item: {{product_type}}
@@ -82,6 +84,58 @@ Reply with price, stock, ETA, and MOQ using #{{short_code}}.
 ```
 
 Suppliers reply to the Yaar WhatsApp account. They do not message the buyer directly.
+
+## Supplier Inquiry Template
+
+Approved Meta template required when the supplier's 24-hour service window is closed.
+
+Template name:
+
+```text
+yaar_supplier_inquiry
+```
+
+Language:
+
+```text
+en_US
+```
+
+Category:
+
+```text
+Utility
+```
+
+Body:
+
+```text
+New Yaar sourcing request #{{1}}
+
+Item: {{2}}
+Spec: {{3}}
+Qty: {{4}}
+Location: {{5}}
+
+Reply here with price, stock, ETA, and MOQ.
+```
+
+Parameter order used by code:
+
+```text
+{{1}} short_code
+{{2}} product_type
+{{3}} specification
+{{4}} quantity + unit
+{{5}} location
+```
+
+Environment variables:
+
+```env
+SUPPLIER_INQUIRY_TEMPLATE_NAME=yaar_supplier_inquiry
+SUPPLIER_INQUIRY_TEMPLATE_LANGUAGE=en_US
+```
 
 ## Ambiguous Supplier Reply
 

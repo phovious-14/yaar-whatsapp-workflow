@@ -97,3 +97,37 @@ def test_parse_interactive_button_reply() -> None:
     assert messages[0]["message_type"] == "interactive"
     assert messages[0]["body_text"] == "buyer_start"
     assert messages[0]["interactive_title"] == "Buy / Source"
+
+
+def test_parse_image_media_message() -> None:
+    payload = {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {
+                                    "id": "wamid.image",
+                                    "from": "919999999999",
+                                    "type": "image",
+                                    "image": {
+                                        "id": "media-id-1",
+                                        "mime_type": "image/jpeg",
+                                        "caption": "Need this bolt 500 pcs",
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+
+    messages = parse_whatsapp_messages(payload)
+
+    assert messages[0]["message_type"] == "image"
+    assert messages[0]["body_text"] == "Need this bolt 500 pcs"
+    assert messages[0]["media"]["id"] == "media-id-1"
+    assert messages[0]["media"]["mime_type"] == "image/jpeg"
