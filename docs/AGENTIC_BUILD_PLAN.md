@@ -45,11 +45,11 @@ When the flag is `false`, inbound WhatsApp messages only use the simple hi/help/
 3. Database reset/migrations. Done with fresh baseline `alembic/versions/20260609_0001_agentic_initial.py`.
 4. Seed data and product spec templates. Done in `app/data/product_spec_templates.json`, `app/data/seed_suppliers.csv`, and `app/data/seed_loader.py`.
 5. Google ADK router agent. Done in `app/agentic/router_agent.py` with deterministic fallback and lazy ADK factory.
-6. Inquiry extraction and missing-spec flow.
-7. Supplier onboarding and matching.
-8. Supplier quote parsing.
-9. Buyer quote summary.
-10. Recovery workers.
+6. Inquiry extraction and missing-spec flow. Done in `app/agentic/inquiry_extractor.py` and `app/agentic/spec_templates.py`, with one-question-at-a-time prompt planning.
+7. Supplier onboarding and matching. Done with `app/agentic/supplier_matcher.py`, all-scope supplier support, and seed-backed runtime match observations.
+8. Supplier quote parsing. Done with `app/agentic/quote_parser.py`, deterministic quote/reject/no-stock parsing, missing-field detection, and runtime observations.
+9. Buyer quote summary. Done with `app/agentic/quote_summarizer.py`, cheapest/fastest ranking, masked supplier options, and runtime summary observations.
+10. Recovery workers. Done with `app/agentic/recovery.py`, expiry/follow-up/retry decision policy, and runtime recovery observations.
 11. Admin panel.
 
 ## Local Reset Required For Fresh Schema

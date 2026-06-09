@@ -38,6 +38,7 @@ class MissingSpecPlan(BaseModel):
     product_key: str
     missing_fields: list[str]
     next_field: str | None = None
+    next_label: str | None = None
     question: str | None = None
     options: list[str] = Field(default_factory=list)
     ready: bool
@@ -73,6 +74,7 @@ class ProductSpecCatalog:
             product_key=template.product_key,
             missing_fields=missing,
             next_field=next_field,
+            next_label=field.label if field else None,
             question=field.question if field else None,
             options=field.options[:10] if field else [],
             ready=not missing,

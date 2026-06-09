@@ -1,0 +1,52 @@
+substitutions:
+  _REGION: asia-south1
+  _REPOSITORY: yaar
+  _SERVICE: yaar-backend
+  _RUN_SERVICE_ACCOUNT: yaar-runtime@${PROJECT_ID}.iam.gserviceaccount.com
+  _CLOUD_SQL_INSTANCE: ${PROJECT_ID}:asia-south1:yaar-postgres
+
+steps:
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - artifacts
+      - repositories
+      - create
+      - ${_REPOSITORY}
+      - --repository-format=docker
+      - --location=${_REGION}
+      - --description=Yaar container images
+    allowFailure: true
+
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${COMMIT_SHA}
+      - .
+
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${COMMIT_SHA}
+
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${COMMIT_SHA}
+      - --region=${_REGION}
+      - --platform=managed
+      - --allow-unauthenticated
+      - --service-account=${_RUN_SERVICE_ACCOUNT}
+      - --add-cloudsql-instances=${_CLOUD_SQL_INSTANCE}
+      - --set-env-vars=APP_ENV=production,GCP_PROJECT_ID=${PROJECT_ID},GCP_REGION=${_REGION},USE_PUBSUB=true,USE_CLOUD_TASKS=true,USE_VERTEX_AI=true
+      - --update-secrets=WHATSAPP_ACCESS_TOKEN=WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_VERIFY_TOKEN=WHATSAPP_VERIFY_TOKEN:latest,WHATSAPP_PHONE_NUMBER_ID=WHATSAPP_PHONE_NUMBER_ID:latest,DATABASE_URL=DATABASE_URL:latest,SYNC_DATABASE_URL=SYNC_DATABASE_URL:latest,REDIS_URL=REDIS_URL:latest
+
+images:
+  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${COMMIT_SHA}
+
+options:
+  logging: CLOUD_LOGGING_ONLY

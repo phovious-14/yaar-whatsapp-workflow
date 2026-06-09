@@ -3,6 +3,7 @@ from pydantic import ValidationError
 from app.agentic.actions import AgentAction, InquiryState
 from app.agentic.tools.contracts import (
     AskMissingSpecInput,
+    CreateSupplierProfileInput,
     FindRelevantSuppliersInput,
     TOOL_INPUT_MODELS,
 )
@@ -21,6 +22,22 @@ def test_find_relevant_suppliers_limit_is_capped() -> None:
         assert "less than or equal to 8" in str(exc)
     else:
         raise AssertionError("Expected validation error for supplier limit")
+
+
+def test_supplier_profile_contract_normalizes_all_scope() -> None:
+    payload = CreateSupplierProfileInput.model_validate(
+        {
+            "user_id": "user-1",
+            "shop_name": "Universal Supply",
+            "categories": ["ALL"],
+            "products": ["*"],
+            "materials": ["Any"],
+        }
+    )
+
+    assert payload.categories == ["all"]
+    assert payload.products == ["all"]
+    assert payload.materials == ["all"]
 
 
 def test_missing_spec_contract_allows_only_small_question_batches() -> None:

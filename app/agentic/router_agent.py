@@ -3,8 +3,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from app.agentic.adk_adapter import load_google_adk_agent_class
 from app.agentic.actions import InquiryState
+from app.agentic.adk_adapter import load_google_adk_agent_class
 from app.core.config import settings
 
 
@@ -142,7 +142,21 @@ class MessageRouterAgent:
         } or any(token in normalized for token in ["become supplier", "become buyer", "supplier mode", "buyer mode"])
 
     def _looks_like_supplier_quote(self, normalized: str, request: RouterAgentInput) -> bool:
-        quote_terms = ["rs", "₹", "price", "per pc", "/pc", "stock", "available", "ready", "eta", "moq", "no stock"]
+        quote_terms = [
+            "rs",
+            "inr",
+            "rupee",
+            "rupees",
+            "price",
+            "per pc",
+            "/pc",
+            "stock",
+            "available",
+            "ready",
+            "eta",
+            "moq",
+            "no stock",
+        ]
         if request.role == "supplier" and any(term in normalized for term in quote_terms):
             return True
         if request.current_state in {InquiryState.waiting_for_quotes, InquiryState.quote_incomplete}:

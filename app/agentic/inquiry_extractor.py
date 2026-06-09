@@ -24,10 +24,16 @@ class InquiryExtractionOutput(BaseModel):
     reason: str
 
 
+class MissingSpecPrompt(BaseModel):
+    body: str
+    button_text: str
+
+
 class InquiryIntakePlan(BaseModel):
     extraction: InquiryExtractionOutput
     missing_spec_plan: MissingSpecPlan | None = None
     ready_to_route: bool
+    next_prompt: MissingSpecPrompt | None = None
 
 
 INQUIRY_EXTRACTOR_INSTRUCTION = """You are Yaar's industrial hardware inquiry extractor.
@@ -62,6 +68,7 @@ class InquiryExtractorAgent:
             extraction=extraction,
             missing_spec_plan=missing_plan,
             ready_to_route=bool(missing_plan and missing_plan.ready),
+            next_prompt=self._build_missing_spec_prompt(missing_plan),
         )
 
     def extract(self, request: InquiryExtractionInput) -> InquiryExtractionOutput:
@@ -165,19 +172,23 @@ class InquiryExtractorAgent:
         )
 
     def _extract_quantity(self, raw: str) -> int | None:
-        match = re.search(r"\b(\d{1,7})\s*(pcs|pieces|pc|qty|nos|number)?\b", raw, flags=re.IGNORECASE)
-        if not match:
-            return None
-        value = int(match.group(1))
-        # Avoid treating common sizes like M8 x 25 as quantity when no quantity word exists.
-        suffix = (match.group(2) or "").lower()
-        if suffix or value >= 50:
-            return value
+        matches = list(re.finditer(r"\b(\d{1,7})\s*(pcs|pieces|piece|pc|qty|nos|number)?\b", raw, flags=re.IGNORECASE))
+        for match in matches:
+            if match.group(2):
+                return int(match.group(1))
+        for match in matches:
+            value = int(match.group(1))
+            # Avoid treating common sizes like M8 x 25 as quantity when no quantity word exists.
+            if value >= 50:
+                return value
         return None
 
     def _extract_location(self, raw: str) -> str | None:
         match = re.search(r"\bnear\s+([A-Za-z][A-Za-z ]{1,40})", raw, flags=re.IGNORECASE)
-        return match.group(1).strip().rstrip(".") if match else None
+        if not match:
+            return None
+        location = match.group(1).strip().rstrip(".")
+        return re.sub(r"\b(urgent|today|tomorrow|asap)\b.*$", "", location, flags=re.IGNORECASE).strip()
 
     def _extract_urgency(self, raw: str) -> str | None:
         normalized = raw.lower()
@@ -186,3 +197,12 @@ class InquiryExtractorAgent:
         if "tomorrow" in normalized:
             return "tomorrow"
         return None
+
+    def _build_missing_spec_prompt(self, missing_plan: MissingSpecPlan | None) -> MissingSpecPrompt | None:
+        if not missing_plan or missing_plan.ready or not missing_plan.question:
+            return None
+        label = missing_plan.next_label or missing_plan.next_field or "Detail"
+        return MissingSpecPrompt(
+            body=f"I can route this faster if I know one more detail.\n\n{missing_plan.question}",
+            button_text=label,
+        )

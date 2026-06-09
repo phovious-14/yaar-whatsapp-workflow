@@ -113,6 +113,17 @@ class CreateSupplierProfileInput(UserRefInput):
     products: list[str] = Field(default_factory=list, max_length=50)
     materials: list[str] = Field(default_factory=list, max_length=50)
 
+    @field_validator("categories", "products", "materials")
+    @classmethod
+    def clean_supplier_scope(cls, value: list[str]) -> list[str]:
+        # Suppliers can choose "all" in WhatsApp onboarding to receive broad inquiry matches.
+        cleaned = []
+        for item in value:
+            normalized = item.strip().lower()
+            if normalized:
+                cleaned.append("all" if normalized in {"all", "any", "*"} else item.strip())
+        return cleaned
+
 
 class UpdateSupplierProfileInput(SupplierRefInput):
     fields: dict[str, Any] = Field(min_length=1)
@@ -122,6 +133,7 @@ class FindRelevantSuppliersInput(InquiryRefInput):
     category: str | None = Field(default=None, max_length=120)
     product: str | None = Field(default=None, max_length=160)
     location: str | None = Field(default=None, max_length=180)
+    structured_json: dict[str, Any] = Field(default_factory=dict)
     limit: int = Field(default=8, ge=1, le=8)
 
 

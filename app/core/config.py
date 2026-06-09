@@ -42,6 +42,25 @@ class Settings(BaseSettings):
     urgent_inquiry_timeout_minutes: int = 30
     normal_inquiry_timeout_minutes: int = 180
 
+    # Google Cloud deployment settings. Local defaults keep wrappers in no-op mode.
+    gcp_project_id: str = ""
+    gcp_region: str = "asia-south1"
+    cloud_run_service_name: str = "yaar-backend"
+    cloud_run_base_url: str = ""
+    use_pubsub: bool = False
+    use_cloud_tasks: bool = False
+    use_vertex_ai: bool = False
+    pubsub_whatsapp_inbound_topic: str = "whatsapp-inbound-events"
+    pubsub_agent_workflow_topic: str = "agent-workflow-events"
+    pubsub_supplier_reply_topic: str = "supplier-reply-events"
+    cloud_tasks_location: str = "asia-south1"
+    supplier_followup_queue: str = "supplier-followup-queue"
+    inquiry_expiry_queue: str = "inquiry-expiry-queue"
+    cloud_tasks_oidc_service_account: str = ""
+    cloud_storage_bucket: str = ""
+    vertex_ai_location: str = "asia-south1"
+    cloud_sql_instance_connection_name: str = ""
+
 
 @lru_cache
 def get_settings() -> Settings:
