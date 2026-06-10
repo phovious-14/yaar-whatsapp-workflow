@@ -141,6 +141,15 @@ class WorkflowOrchestrator:
         if body.startswith("confirm_quote_"):
             return await self._confirm_quote_selection(session, user, body)
 
+        if body.startswith("inbox_inquiry_"):
+            return await self._handle_inbox_inquiry_selection(session, user, conversation, body)
+
+        if body.startswith("opt_"):
+            return await self._handle_supplier_quote_option_selection(session, user, conversation, body)
+
+        if conversation.current_state.startswith("quoting_price_") or conversation.current_state.startswith("quoting_custom_"):
+            return await self._handle_supplier_quote_input(session, user, conversation, message)
+
         if conversation.current_state == "editing_inquiry":
             return await self._edit_active_inquiry(session, user, conversation, message)
 
@@ -179,13 +188,11 @@ class WorkflowOrchestrator:
         if routed.intent == MessageIntent.cancel:
             return await self._cancel_active_inquiry(session, user, conversation)
 
-        if routed.intent == MessageIntent.unknown and self._looks_like_out_of_scope_request(body):
+        if self._looks_like_out_of_scope_request(body):
+            item = self._extract_out_of_scope_item(body) or "milk"
             return WorkflowResult(
                 handled=True,
-                response_text=(
-                    "Yaar currently handles industrial hardware, tools, fabrication materials, electrical parts, "
-                    "and related sourcing requests only."
-                ),
+                response_text=f"Please request only industrial hardware and tools. Items like '{item}' are not in our scope.",
             )
 
         if self._is_supplier_context(user, conversation, routed):
@@ -391,13 +398,29 @@ class WorkflowOrchestrator:
         # A buyer inquiry is collected one product-specific field at a time.
         buyer = await self._ensure_buyer(session, user)
         text = (message.get("body_text") or "").strip()
-        if not text:
+        if self._looks_like_out_of_scope_request(text):
+            item = self._extract_out_of_scope_item(text) or "milk"
             return WorkflowResult(
                 handled=True,
-                response_text="Please type the item you want to source, or send hi for the main menu.",
+                response_text=f"Please request only industrial hardware and tools. Items like '{item}' are not in our scope.",
             )
 
         inquiry = await self._get_active_inquiry(session, conversation)
+        if inquiry and conversation.current_state == InquiryStatus.ready_to_route.value:
+            spec = self._parse_formatted_spec(text)
+            if spec:
+                key, val = spec
+                structured = dict(inquiry.structured_json or {})
+                structured[key] = val
+                inquiry.structured_json = structured
+                product_key = inquiry.metadata_json.get("product_key")
+                if product_key:
+                    from app.agentic.research_agent import HardwareResearchAgent
+                    research = HardwareResearchAgent()
+                    await research.adjust_specification_for_inquiry(session, product_key, list(structured.keys()))
+                await session.flush()
+                return self._confirmation_response(conversation, inquiry)
+
         if inquiry and conversation.current_state == InquiryStatus.missing_specs.value:
             return await self._apply_missing_spec_answer(
                 session,
@@ -408,7 +431,9 @@ class WorkflowOrchestrator:
                 self._answer_text(message),
             )
 
-        intake_plan = self.inquiry_extractor.build_intake_plan(InquiryExtractionInput(raw_message=text, language=user.language))
+        intake_plan = await self.inquiry_extractor.build_intake_plan(
+            InquiryExtractionInput(raw_message=text, language=user.language), session=session
+        )
         short_code = self._make_short_code(user.phone_e164, text)
         inquiry = Inquiry(
             buyer_id=buyer.id,
@@ -461,8 +486,8 @@ class WorkflowOrchestrator:
         structured = dict(inquiry.structured_json or {})
         structured[field_key] = answer.strip()
         combined_text = f"{inquiry.raw_message} {field_key}: {answer.strip()}"
-        intake_plan = self.inquiry_extractor.build_intake_plan(
-            InquiryExtractionInput(raw_message=combined_text, language=user.language)
+        intake_plan = await self.inquiry_extractor.build_intake_plan(
+            InquiryExtractionInput(raw_message=combined_text, language=user.language), session=session
         )
         structured.update({key: value for key, value in intake_plan.extraction.structured_json.items() if value not in (None, "", [], {})})
         inquiry.structured_json = structured
@@ -475,6 +500,21 @@ class WorkflowOrchestrator:
         inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
 
         if missing_plan and not missing_plan.ready:
+            attempts = 0
+            if metadata.get("next_field") == missing_plan.next_field:
+                attempts = metadata.get("attempts", 0) + 1
+                if attempts >= 3:
+                    inquiry.status = InquiryStatus.human_review
+                    conversation.current_state = InquiryStatus.human_review.value
+                    conversation.metadata_json = {}
+                    return WorkflowResult(
+                        handled=True,
+                        response_text=(
+                            "I'm having trouble understanding this detail. I have escalated this request to the "
+                            "Yaar admin team for review. We will contact you soon."
+                        ),
+                    )
+
             inquiry.status = InquiryStatus.missing_specs
             conversation.current_state = InquiryStatus.missing_specs.value
             conversation.metadata_json = {
@@ -483,6 +523,7 @@ class WorkflowOrchestrator:
                 "next_label": missing_plan.next_label,
                 "question": missing_plan.question,
                 "options": missing_plan.options,
+                "attempts": attempts,
             }
             return self._missing_spec_response_from_plan(missing_plan.question, missing_plan.next_label, missing_plan.options)
 
@@ -507,7 +548,9 @@ class WorkflowOrchestrator:
         if not text:
             return WorkflowResult(handled=True, response_text="Please send the corrected inquiry details as text.")
 
-        intake_plan = self.inquiry_extractor.build_intake_plan(InquiryExtractionInput(raw_message=text, language=user.language))
+        intake_plan = await self.inquiry_extractor.build_intake_plan(
+            InquiryExtractionInput(raw_message=text, language=user.language), session=session
+        )
         inquiry.raw_message = text
         inquiry.structured_json = intake_plan.extraction.structured_json
         inquiry.status = InquiryStatus.ready_to_route if intake_plan.ready_to_route else InquiryStatus.missing_specs
@@ -630,13 +673,7 @@ class WorkflowOrchestrator:
             return WorkflowResult(handled=True, response_text="This Yaar request is no longer available.")
 
         if raw_reply.strip().lower() in {"quote", "we have"}:
-            return WorkflowResult(
-                handled=True,
-                response_text=(
-                    f"Please send your quote for {self._inquiry_code(inquiry)} like:\n"
-                    f"{self._inquiry_code(inquiry)} Rs 10 per pc, ready stock, ETA today, MOQ 500 pcs."
-                ),
-            )
+            return await self._send_supplier_quote_options(session, user, conversation, inquiry)
 
         parsed = self.quote_parser.parse(
             SupplierQuoteParseInput(
@@ -850,9 +887,15 @@ class WorkflowOrchestrator:
                 include_supplier_identity=False,
             )
         )
-        recommendation = summary.cheapest_option_number or summary.fastest_option_number
-        if recommendation:
-            return f"{summary.summary_text}\n\nRecommended: Option {recommendation} based on price/availability signals."
+        recs = []
+        if summary.cheapest_option_number:
+            recs.append(f"Option {summary.cheapest_option_number} (Cheapest)")
+        if summary.fastest_option_number:
+            if summary.fastest_option_number != summary.cheapest_option_number:
+                recs.append(f"Option {summary.fastest_option_number} (Fastest)")
+        if recs:
+            recommendation_line = "Recommended: " + ", ".join(recs) + " based on price/availability signals."
+            return f"{summary.summary_text}\n\n{recommendation_line}"
         return summary.summary_text
 
     async def _buyer_quote_outbound_messages(
@@ -904,7 +947,10 @@ class WorkflowOrchestrator:
         if not inquiry:
             return WorkflowResult(handled=True, response_text="This inquiry is no longer available.")
         if inquiry.status == InquiryStatus.closed:
-            return WorkflowResult(handled=True, response_text=f"{self._inquiry_code(inquiry)} is already closed.")
+            return WorkflowResult(
+                handled=True,
+                response_text=f"This inquiry {self._inquiry_code(inquiry)} is already closed. Other quote confirmation buttons are disabled.",
+            )
 
         supplier = await session.get(Supplier, quote.supplier_id)
         supplier_user = await session.get(User, supplier.user_id) if supplier else None
@@ -915,8 +961,8 @@ class WorkflowOrchestrator:
             response_text=(
                 f"Confirmed quote for {self._inquiry_code(inquiry)}.\n\n"
                 f"Supplier: {(supplier.shop_name if supplier else 'Supplier')}\n"
-                f"Phone: {(supplier_user.phone_e164 if supplier_user else 'not available')}\n\n"
-                "This inquiry is now closed."
+                f"Mobile Number: {(supplier_user.phone_e164 if supplier_user else 'not available')}\n\n"
+                "You can contact the supplier directly via their mobile number. This inquiry is now closed."
             ),
         )
 
@@ -943,13 +989,28 @@ class WorkflowOrchestrator:
         ).all()
         if not routes:
             return WorkflowResult(handled=True, response_text="No active Yaar inquiries in your supplier inbox right now.")
-        lines = ["Active Yaar inquiries:"]
+
+        rows = []
         for route, inquiry in routes[:10]:
             product = inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key") or "hardware item"
-            lines.append(f"{self._inquiry_code(inquiry)} - {product} - {inquiry.location or 'location TBD'}")
-        lines.append("")
-        lines.append("Reply with the YQ code and quote details, or tap buttons from the original inquiry message.")
-        return WorkflowResult(handled=True, response_text="\n".join(lines))
+            code = self._inquiry_code(inquiry)
+            rows.append(
+                ListRow(
+                    id=f"inbox_inquiry_{code}",
+                    title=code,
+                    description=f"{product} - {inquiry.location or 'location TBD'}"[:72]
+                )
+            )
+
+        body = "Active Yaar inquiries. Select an inquiry to view details and send your quote."
+        return WorkflowResult(
+            handled=True,
+            response_interaction=OutboundInteraction(
+                body=body,
+                rows=rows,
+                list_button_text="Select Inquiry"
+            )
+        )
 
     async def _update_inquiry_after_supplier_reply(self, session: AsyncSession, inquiry: Inquiry) -> None:
         # If every route has replied negatively, keep the inquiry open for human/backup routing.
@@ -995,18 +1056,34 @@ class WorkflowOrchestrator:
         lines = [f"Please confirm before I send this to suppliers.", "", f"I understood request {self._inquiry_code(inquiry)}:"]
         product = inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key") or "not sure"
         lines.append(f"Item: {product}")
-        for key, label in [
-            ("diameter", "Diameter"),
-            ("size", "Size"),
-            ("length", "Length"),
-            ("material", "Material"),
-            ("quantity", "Quantity"),
-            ("location", "Location"),
-            ("urgency", "Urgency"),
-        ]:
+        
+        standard_labels = {
+            "subcategory": "Type",
+            "diameter": "Diameter",
+            "size": "Size",
+            "length": "Length",
+            "material": "Material",
+            "quantity": "Quantity",
+            "location": "Location",
+            "urgency": "Urgency",
+        }
+        
+        # Display all keys in structured dynamically (except location/urgency which we put at the bottom)
+        for key, value in structured.items():
+            if key in {"location", "urgency"}:
+                continue
+            if value:
+                label = standard_labels.get(key) or key.replace("_", " ").title()
+                lines.append(f"{label}: {value}")
+                
+        for key in ["location", "urgency"]:
             value = structured.get(key) or getattr(inquiry, key, None)
             if value:
+                label = standard_labels.get(key) or key.replace("_", " ").title()
                 lines.append(f"{label}: {value}")
+                
+        lines.append("")
+        lines.append("If any specs is remaining according to you while in inquiry add in formatted manner (e.g. key: value)")
         lines.append("")
         lines.append("Is this correct?")
         return WorkflowResult(
@@ -1020,6 +1097,16 @@ class WorkflowOrchestrator:
                 ],
             ),
         )
+
+    def _parse_formatted_spec(self, text: str) -> tuple[str, str] | None:
+        import re
+        match = re.match(r"^([a-zA-Z0-9_\s\-]+)\s*[:=]\s*(.+)$", text.strip())
+        if match:
+            key = match.group(1).strip().lower().replace(" ", "_")
+            val = match.group(2).strip()
+            if len(key) < 20 and re.match(r"^[a-z0-9_]+$", key):
+                return key, val
+        return None
 
     def _missing_spec_response(self, intake_plan: InquiryIntakePlan) -> WorkflowResult:
         # Buyer sees one product-specific question at a time.
@@ -1140,7 +1227,10 @@ class WorkflowOrchestrator:
         # Deterministic scope guard avoids wasting agent calls on obvious non-Yaar requests.
         request_words = {"need", "want", "buy", "source", "looking for", "require", "chahiye", "joiye"}
         blocked_goods = {"milk", "food", "tea", "coffee", "pizza", "medicine", "clothes", "shoes", "grocery"}
-        return any(word in body for word in request_words) and any(item in body for item in blocked_goods)
+        normalized = body.lower()
+        has_request = any(word in normalized for word in request_words)
+        has_blocked = any(item in normalized for item in blocked_goods)
+        return has_blocked and (has_request or normalized.strip() in blocked_goods)
 
     def _answer_text(self, message: dict) -> str:
         # For interactive spec options, WhatsApp title is the human answer.
@@ -1302,3 +1392,254 @@ class WorkflowOrchestrator:
         # Prefer interactive IDs; fall back to typed text.
         text = message.get("interactive_id") or message.get("body_text") or ""
         return str(text).strip().lower()
+
+    def _extract_out_of_scope_item(self, body: str) -> str | None:
+        blocked_goods = {"milk", "food", "tea", "coffee", "pizza", "medicine", "clothes", "shoes", "grocery"}
+        for item in blocked_goods:
+            if item in body.lower():
+                return item
+        return None
+
+    async def _handle_inbox_inquiry_selection(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        body: str,
+    ) -> WorkflowResult:
+        supplier = await self._ensure_supplier(session, user)
+        code = body.replace("inbox_inquiry_", "", 1).upper()
+        # Find the route for this supplier and inquiry
+        routes = (
+            await session.execute(
+                select(InquirySupplierRoute, Inquiry)
+                .join(Inquiry, Inquiry.id == InquirySupplierRoute.inquiry_id)
+                .where(
+                    InquirySupplierRoute.supplier_id == supplier.id,
+                )
+            )
+        ).all()
+        route_match = None
+        inquiry_match = None
+        for route, inquiry in routes:
+            if self._inquiry_code(inquiry) == code:
+                route_match = route
+                inquiry_match = inquiry
+                break
+
+        if not route_match or not inquiry_match:
+            return WorkflowResult(handled=True, response_text="I could not find that inquiry in your inbox.")
+
+        return await self._send_supplier_quote_options(session, user, conversation, inquiry_match)
+
+    async def _send_supplier_quote_options(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        inquiry: Inquiry,
+    ) -> WorkflowResult:
+        code = self._inquiry_code(inquiry)
+        details = self._supplier_inquiry_text(inquiry)
+        body = f"Here are the details for inquiry {code}:\n\n{details}\n\nSelect a quick response option to send your quote:"
+        rows = [
+            ListRow(id=f"opt_ready_{code}", title="We Have (Ready Stock)", description="Confirm you have ready stock"),
+            ListRow(id=f"opt_eta12_{code}", title="We Have (ETA 1-2 Days)", description="Can dispatch in 1-2 days"),
+            ListRow(id=f"opt_eta35_{code}", title="We Have (ETA 3-5 Days)", description="Can dispatch in 3-5 days"),
+            ListRow(id=f"opt_nostock_{code}", title="No Stock", description="You don't have this item in stock"),
+            ListRow(id=f"opt_reject_{code}", title="Reject / Pass", description="Decline to quote for this request"),
+            ListRow(id=f"opt_custom_{code}", title="Custom Text Quote", description="Reply with a custom text message"),
+        ]
+        return WorkflowResult(
+            handled=True,
+            response_interaction=OutboundInteraction(
+                body=body,
+                rows=rows,
+                list_button_text="Quote Options"
+            )
+        )
+
+    async def _handle_supplier_quote_option_selection(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        body: str,
+    ) -> WorkflowResult:
+        supplier = await self._ensure_supplier(session, user)
+        # Parse action and code
+        # opt_ready_YQ-XXXXXX
+        parts = body.split("_")
+        action = parts[1]
+        code = "_".join(parts[2:]).upper()
+
+        route = await self._find_supplier_route_for_reply(session, supplier, code)
+        if not route:
+            return WorkflowResult(handled=True, response_text="Active route not found for this inquiry.")
+
+        inquiry = await session.get(Inquiry, route.inquiry_id)
+        if not inquiry:
+            return WorkflowResult(handled=True, response_text="This Yaar request is no longer available.")
+
+        if action == "nostock":
+            parsed = self.quote_parser.parse(
+                SupplierQuoteParseInput(
+                    inquiry_id=code,
+                    supplier_id=supplier.id,
+                    raw_reply="No Stock",
+                    inquiry_context=inquiry.structured_json or {},
+                    language=user.language,
+                )
+            )
+            route.replied_at = datetime.now(UTC)
+            route.status = InquirySupplierRouteStatus.declined
+            await self._update_inquiry_after_supplier_reply(session, inquiry)
+            return WorkflowResult(
+                handled=True,
+                response_text=f"Thanks. I marked {code} as no stock.",
+            )
+
+        if action == "reject":
+            parsed = self.quote_parser.parse(
+                SupplierQuoteParseInput(
+                    inquiry_id=code,
+                    supplier_id=supplier.id,
+                    raw_reply="Reject",
+                    inquiry_context=inquiry.structured_json or {},
+                    language=user.language,
+                )
+            )
+            route.replied_at = datetime.now(UTC)
+            route.status = InquirySupplierRouteStatus.declined
+            await self._update_inquiry_after_supplier_reply(session, inquiry)
+            return WorkflowResult(
+                handled=True,
+                response_text=f"Thanks. I marked {code} as rejected.",
+            )
+
+        # For quoting, we need to prompt the user for price or custom text
+        conversation.metadata_json = {
+            **(conversation.metadata_json or {}),
+            "quoting_code": code,
+            "quoting_action": action,
+        }
+
+        if action == "custom":
+            conversation.current_state = f"quoting_custom_{code}"
+            return WorkflowResult(
+                handled=True,
+                response_text=f"Please reply with your custom text quote for {code} (e.g. Rs 10 per pc, ready stock).",
+            )
+
+        conversation.current_state = f"quoting_price_{code}"
+        return WorkflowResult(
+            handled=True,
+            response_text=f"Please reply with the price/total money for {code} (e.g. Rs 500 or 15 per pc).",
+        )
+
+    async def _handle_supplier_quote_input(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        message: dict,
+    ) -> WorkflowResult:
+        supplier = await self._ensure_supplier(session, user)
+        text = (message.get("body_text") or "").strip()
+        if not text:
+            return WorkflowResult(handled=True, response_text="Please send your reply as text.")
+
+        metadata = conversation.metadata_json or {}
+        code = metadata.get("quoting_code")
+        action = metadata.get("quoting_action")
+
+        if not code or not action:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_text="Quoting session expired. Please view your inbox again.")
+
+        route = await self._find_supplier_route_for_reply(session, supplier, code)
+        if not route:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_text="Active route not found for this inquiry.")
+
+        inquiry = await session.get(Inquiry, route.inquiry_id)
+        if not inquiry:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_text="This Yaar request is no longer available.")
+
+        # Synthesize raw reply
+        if action == "custom":
+            raw_reply = f"{code} {text}"
+        elif action == "ready":
+            raw_reply = f"{code} Rs {text} ready stock ETA today"
+        elif action == "eta12":
+            raw_reply = f"{code} Rs {text} ETA 1-2 days"
+        elif action == "eta35":
+            raw_reply = f"{code} Rs {text} ETA 3-5 days"
+        else:
+            raw_reply = f"{code} Rs {text}"
+
+        parsed = self.quote_parser.parse(
+            SupplierQuoteParseInput(
+                inquiry_id=code,
+                supplier_id=supplier.id,
+                raw_reply=raw_reply,
+                inquiry_context=inquiry.structured_json or {},
+                language=user.language,
+            )
+        )
+
+        if parsed.response_type == QuoteResponseType.unknown or (parsed.response_type == QuoteResponseType.quote and parsed.price is None):
+            attempts = metadata.get("attempts", 0) + 1
+            if attempts >= 3:
+                self._reset_conversation(conversation)
+                return WorkflowResult(
+                    handled=True,
+                    response_text="I couldn't understand your quote price. I've cancelled this quoting attempt. Type inbox to see pending requests.",
+                )
+            metadata["attempts"] = attempts
+            conversation.metadata_json = metadata
+            await session.flush()
+            return WorkflowResult(
+                handled=True,
+                response_text=f"I couldn't find a valid price in your response. Please reply with a valid number/price (e.g. Rs 500 or 15 per pc). (Attempt {attempts}/3)",
+            )
+
+        route.replied_at = datetime.now(UTC)
+        route.status = self._route_status_from_quote(parsed.response_type)
+
+        if parsed.response_type in {QuoteResponseType.reject, QuoteResponseType.no_stock}:
+            await self._update_inquiry_after_supplier_reply(session, inquiry)
+            self._reset_conversation(conversation)
+            return WorkflowResult(
+                handled=True,
+                response_text=f"Thanks. I marked {code} as {parsed.response_type.value.replace('_', ' ')}.",
+            )
+
+        quote = Quote(
+            inquiry_id=inquiry.id,
+            supplier_id=supplier.id,
+            raw_reply=raw_reply,
+            structured_json=parsed.model_dump(mode="json"),
+            price=parsed.price,
+            currency=parsed.currency,
+            unit=parsed.unit,
+            availability=parsed.availability.value,
+            delivery_time=parsed.eta_text,
+            minimum_order_qty=parsed.minimum_order_qty,
+            notes=parsed.notes,
+        )
+        session.add(quote)
+        await session.flush()
+        inquiry.status = InquiryStatus.quotes_ready
+
+        self._reset_conversation(conversation)
+
+        buyer_phone = await self._buyer_phone_for_inquiry(session, inquiry)
+        buyer_messages = await self._buyer_quote_outbound_messages(session, inquiry, buyer_phone) if buyer_phone else []
+
+        return WorkflowResult(
+            handled=True,
+            response_text=f"Thanks. I saved your quote for {code}.",
+            extra_outbound_messages=buyer_messages,
+        )

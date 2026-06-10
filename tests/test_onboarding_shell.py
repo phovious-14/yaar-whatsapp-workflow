@@ -1,6 +1,7 @@
 from app.models.user import User, UserRole
 from app.models.conversation import Conversation
-from app.models.inquiry import Inquiry
+from app.models.inquiry import Inquiry, InquiryStatus
+from app.models.quote import Quote
 from app.schemas.interaction import OutboundInteraction, ReplyButton
 from app.services.workflow_orchestrator import OutboundMessage, WorkflowOrchestrator, WorkflowResult
 from app.workers import tasks
@@ -161,3 +162,79 @@ def test_location_distance_uses_50km_radius_inputs() -> None:
 
     assert near < 50
     assert far > 50
+
+
+def test_out_of_scope_item_extraction() -> None:
+    service = WorkflowOrchestrator()
+    assert service._extract_out_of_scope_item("i want milk") == "milk"
+    assert service._extract_out_of_scope_item("need tea") == "tea"
+    assert service._extract_out_of_scope_item("looking for MCB") is None
+    assert service._looks_like_out_of_scope_request("milk") is True
+    assert service._looks_like_out_of_scope_request("i want milk") is True
+    assert service._looks_like_out_of_scope_request("need food") is True
+
+
+from unittest.mock import AsyncMock
+import asyncio
+
+def test_confirm_quote_selection_closed_check() -> None:
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    
+    mock_inquiry = Inquiry(id="inq-12345", status=InquiryStatus.closed, metadata_json={"short_code": "YQ-ABC123"})
+    mock_quote = Quote(id="quote-123", inquiry_id="inq-12345")
+    
+    session.get.side_effect = [mock_quote, mock_inquiry]
+    
+    user = User(phone="919999999999")
+    result = asyncio.run(service._confirm_quote_selection(session, user, "confirm_quote_quote-123"))
+    
+    assert result.handled is True
+    assert "already closed. Other quote confirmation buttons are disabled" in result.response_text
+
+
+def test_confirm_quote_selection_returns_mobile_number() -> None:
+    from app.models.user import UserRole, User, Supplier
+    
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    
+    mock_inquiry = Inquiry(id="inq-123", status=InquiryStatus.waiting_for_quotes, metadata_json={"short_code": "YQ-ABC123"})
+    mock_quote = Quote(id="quote-123", inquiry_id="inq-123", supplier_id="sup-1")
+    
+    mock_supplier_user = User(phone="919876543210")
+    mock_supplier = Supplier(id="sup-1", user_id="user-1", shop_name="Test Shop")
+    
+    session.get.side_effect = [mock_quote, mock_inquiry, mock_supplier, mock_supplier_user]
+    
+    user = User(phone="919999999999")
+    result = asyncio.run(service._confirm_quote_selection(session, user, "confirm_quote_quote-123"))
+    
+    assert result.handled is True
+    assert "Mobile Number: 919876543210" in result.response_text
+    assert "Test Shop" in result.response_text
+    assert "directly via their mobile number" in result.response_text
+
+
+def test_send_supplier_quote_options_returns_interaction() -> None:
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    user = User(phone="919999999999")
+    conversation = Conversation(user_id="user-1")
+    inquiry = Inquiry(id="inq-123", metadata_json={"short_code": "YQ-ABC123"})
+    
+    result = asyncio.run(service._send_supplier_quote_options(session, user, conversation, inquiry))
+    
+    assert result.handled is True
+    assert result.response_interaction is not None
+    assert "Select a quick response option" in result.response_interaction.body
+    assert [row.title for row in result.response_interaction.rows] == [
+        "We Have (Ready Stock)",
+        "We Have (ETA 1-2 Days)",
+        "We Have (ETA 3-5 Days)",
+        "No Stock",
+        "Reject / Pass",
+        "Custom Text Quote"
+    ]
+
+

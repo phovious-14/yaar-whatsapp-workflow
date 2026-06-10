@@ -72,7 +72,7 @@ class AgenticWorkflowRuntime:
             )
             observation.output_json["recovery"] = recovery_output.model_dump(mode="json")
         if message_text and routed.intent in {MessageIntent.new_inquiry, MessageIntent.clarification_answer}:
-            intake_plan = self.inquiry_extractor.build_intake_plan(
+            intake_plan = await self.inquiry_extractor.build_intake_plan(
                 InquiryExtractionInput(raw_message=message_text, language=context.language)
             )
             observation.output_json["inquiry_intake"] = intake_plan.model_dump(mode="json")

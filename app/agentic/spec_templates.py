@@ -50,6 +50,12 @@ class ProductSpecCatalog:
         self.data = data
         self._templates = self._load_templates(data)
 
+    @classmethod
+    def from_templates(cls, templates: list[ProductTemplate]) -> "ProductSpecCatalog":
+        catalog = cls({"categories": {}})
+        catalog._templates = templates
+        return catalog
+
     def identify(self, text: str | None, product_hint: str | None = None) -> ProductTemplate | None:
         haystack = f"{product_hint or ''} {text or ''}".lower()
         if not haystack.strip():

@@ -11,6 +11,7 @@ def test_agentic_schema_tables_are_clean() -> None:
         "inquiries",
         "inquiry_supplier_routes",
         "message_logs",
+        "product_specifications",
         "quotes",
         "scheduled_jobs",
         "suppliers",

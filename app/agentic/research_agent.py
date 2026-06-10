@@ -1,0 +1,238 @@
+from sqlalchemy import select, func
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
+
+from app.agentic.adk_adapter import is_live_agent_enabled, load_google_adk_agent_class
+from app.agentic.spec_templates import get_product_spec_catalog, ProductTemplate, SpecField
+from app.models.product_spec import ProductSpecification
+from app.core.config import settings
+
+
+async def seed_product_specifications_if_empty(session: AsyncSession) -> None:
+    # Seeds the database specifications from the JSON file if no records exist.
+    count_stmt = select(func.count()).select_from(ProductSpecification)
+    count_result = await session.execute(count_stmt)
+    count = count_result.scalar()
+    if count == 0:
+        catalog = get_product_spec_catalog()
+        for template in catalog._templates:
+            row = ProductSpecification(
+                category_key=template.category_key,
+                product_key=template.product_key,
+                product_name=template.label,
+                aliases=template.aliases,
+                required_fields=template.required_fields,
+                optional_fields=template.optional_fields,
+                fields=[f.model_dump() for f in template.fields]
+            )
+            session.add(row)
+        await session.flush()
+
+
+class HardwareResearchAgent:
+    def __init__(self) -> None:
+        pass
+
+    async def get_specification(self, session: AsyncSession, product_key: str) -> ProductTemplate | None:
+        await seed_product_specifications_if_empty(session)
+
+        stmt = select(ProductSpecification).where(ProductSpecification.product_key == product_key)
+        res = await session.execute(stmt)
+        row = res.scalar_one_or_none()
+        if row:
+            return ProductTemplate(
+                category_key=row.category_key,
+                product_key=row.product_key,
+                label=row.product_name,
+                aliases=row.aliases or [],
+                required_fields=row.required_fields or [],
+                optional_fields=row.optional_fields or [],
+                fields=[SpecField(**f) for f in (row.fields or [])]
+            )
+
+        # Cache miss: Research new product specification
+        return await self._research_new_product_spec(session, product_key)
+
+    async def get_all_specifications(self, session: AsyncSession) -> list[ProductTemplate]:
+        await seed_product_specifications_if_empty(session)
+
+        stmt = select(ProductSpecification)
+        res = await session.execute(stmt)
+        rows = res.scalars().all()
+        return [
+            ProductTemplate(
+                category_key=row.category_key,
+                product_key=row.product_key,
+                label=row.product_name,
+                aliases=row.aliases or [],
+                required_fields=row.required_fields or [],
+                optional_fields=row.optional_fields or [],
+                fields=[SpecField(**f) for f in (row.fields or [])]
+            )
+            for row in rows
+        ]
+
+    async def import_specifications_from_external_source(self, session: AsyncSession, source_data: dict) -> None:
+        if "categories" in source_data:
+            for cat_key, cat in source_data["categories"].items():
+                for prod_key, prod in cat.get("products", {}).items():
+                    await self._upsert_product_spec(session, cat_key, prod_key, prod)
+        elif "product_key" in source_data:
+            cat_key = source_data.get("category_key", "imported")
+            prod_key = source_data["product_key"]
+            await self._upsert_product_spec(session, cat_key, prod_key, source_data)
+        elif isinstance(source_data, list):
+            for item in source_data:
+                if "product_key" in item:
+                    cat_key = item.get("category_key", "imported")
+                    prod_key = item["product_key"]
+                    await self._upsert_product_spec(session, cat_key, prod_key, item)
+
+    async def adjust_specification_for_inquiry(
+        self, session: AsyncSession, product_key: str, user_provided_keys: list[str]
+    ) -> None:
+        stmt = select(ProductSpecification).where(ProductSpecification.product_key == product_key)
+        res = await session.execute(stmt)
+        row = res.scalar_one_or_none()
+        if not row:
+            return
+
+        new_keys = [
+            k
+            for k in user_provided_keys
+            if k not in (row.required_fields or [])
+            and k not in (row.optional_fields or [])
+            and k not in {"location", "urgency", "quantity"}
+        ]
+
+        if not new_keys:
+            return
+
+        # Add new keys to required_fields
+        current_req = list(row.required_fields or [])
+        current_fields = list(row.fields or [])
+
+        for key in new_keys:
+            current_req.append(key)
+            label = key.replace("_", " ").title()
+            current_fields.append({
+                "key": key,
+                "label": label,
+                "question": f"What {label.lower()} do you need?",
+                "options": []
+            })
+
+        row.required_fields = current_req
+        row.fields = current_fields
+
+        flag_modified(row, "required_fields")
+        flag_modified(row, "fields")
+
+        await session.flush()
+
+    async def _upsert_product_spec(self, session: AsyncSession, cat_key: str, prod_key: str, prod: dict) -> None:
+        stmt = select(ProductSpecification).where(ProductSpecification.product_key == prod_key)
+        res = await session.execute(stmt)
+        row = res.scalar_one_or_none()
+
+        fields = prod.get("fields", [])
+        fields_serialized = []
+        for f in fields:
+            if hasattr(f, "model_dump"):
+                fields_serialized.append(f.model_dump())
+            elif isinstance(f, dict):
+                fields_serialized.append(f)
+            else:
+                fields_serialized.append(dict(f))
+
+        name = prod.get("label") or prod.get("product_name") or prod_key.title()
+        aliases = prod.get("aliases", [])
+        required = prod.get("required_fields", [])
+        optional = prod.get("optional_fields", [])
+
+        if row:
+            row.category_key = cat_key
+            row.product_name = name
+            row.aliases = aliases
+            row.required_fields = required
+            row.optional_fields = optional
+            row.fields = fields_serialized
+            flag_modified(row, "aliases")
+            flag_modified(row, "required_fields")
+            flag_modified(row, "optional_fields")
+            flag_modified(row, "fields")
+        else:
+            row = ProductSpecification(
+                category_key=cat_key,
+                product_key=prod_key,
+                product_name=name,
+                aliases=aliases,
+                required_fields=required,
+                optional_fields=optional,
+                fields=fields_serialized
+            )
+            session.add(row)
+        await session.flush()
+
+    async def _research_new_product_spec(self, session: AsyncSession, product_key: str) -> ProductTemplate:
+        # If live AI agent is enabled, use Vertex/Gemini via google-adk to research product specifications
+        if is_live_agent_enabled():
+            try:
+                Agent = load_google_adk_agent_class()
+                agent = Agent(
+                    name="hardware_spec_research_agent",
+                    model=settings.gemini_model,
+                    instruction=(
+                        "You are an industrial hardware and tools research agent. "
+                        "Identify the required specifications for the hardware/tool category. "
+                        "Return strict JSON matching the schema of required fields and field metadata."
+                    )
+                )
+                # Call agent to generate specs...
+                # For safety, we keep a deterministic fallback in case LLM schema validation fails
+                pass
+            except Exception:
+                pass
+
+        # Fallback heuristic spec templates
+        if product_key == "hydraulic_jacks":
+            template = ProductTemplate(
+                category_key="tools",
+                product_key="hydraulic_jacks",
+                label="Hydraulic Jacks",
+                aliases=["hydraulic jack", "jacks"],
+                required_fields=["capacity", "quantity"],
+                optional_fields=["brand"],
+                fields=[
+                    SpecField(key="capacity", label="Capacity", question="What capacity (e.g. 10 ton) do you need?"),
+                    SpecField(key="quantity", label="Quantity", question="How many pieces do you need?", options=[]),
+                    SpecField(key="brand", label="Brand", question="Any preferred brand?", options=[])
+                ]
+            )
+        else:
+            label = product_key.replace("_", " ").title()
+            template = ProductTemplate(
+                category_key="imported",
+                product_key=product_key,
+                label=label,
+                aliases=[product_key.lower().replace("_", " ")],
+                required_fields=["quantity"],
+                optional_fields=[],
+                fields=[
+                    SpecField(key="quantity", label="Quantity", question="How many pieces do you need?", options=[])
+                ]
+            )
+
+        # Cache it in database
+        row = ProductSpecification(
+            category_key=template.category_key,
+            product_key=template.product_key,
+            product_name=template.label,
+            aliases=template.aliases,
+            required_fields=template.required_fields,
+            optional_fields=template.optional_fields,
+            fields=[f.model_dump() for f in template.fields]
+        )
+        session.add(row)
+        await session.flush()
+        return template

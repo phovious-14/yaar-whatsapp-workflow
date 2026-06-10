@@ -2,9 +2,10 @@ import re
 from typing import Any
 
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agentic.adk_adapter import load_google_adk_agent_class
-from app.agentic.spec_templates import MissingSpecPlan, ProductTemplate, get_product_spec_catalog
+from app.agentic.spec_templates import MissingSpecPlan, ProductTemplate, get_product_spec_catalog, ProductSpecCatalog
 from app.core.config import settings
 
 
@@ -60,10 +61,19 @@ class InquiryExtractorAgent:
     def __init__(self) -> None:
         self.catalog = get_product_spec_catalog()
 
-    def build_intake_plan(self, request: InquiryExtractionInput) -> InquiryIntakePlan:
-        extraction = self.extract(request)
-        template = self.catalog.identify(request.raw_message, extraction.product_key or extraction.product_name)
-        missing_plan = self.catalog.plan_missing_specs(template, extraction.structured_json) if template else None
+    async def _get_catalog(self, session: AsyncSession | None = None) -> ProductSpecCatalog:
+        if session:
+            from app.agentic.research_agent import HardwareResearchAgent
+            research = HardwareResearchAgent()
+            templates = await research.get_all_specifications(session)
+            return ProductSpecCatalog.from_templates(templates)
+        return self.catalog
+
+    async def build_intake_plan(self, request: InquiryExtractionInput, session: AsyncSession | None = None) -> InquiryIntakePlan:
+        catalog = await self._get_catalog(session)
+        extraction = await self.extract(request, session)
+        template = catalog.identify(request.raw_message, extraction.product_key or extraction.product_name)
+        missing_plan = catalog.plan_missing_specs(template, extraction.structured_json) if template else None
         return InquiryIntakePlan(
             extraction=extraction,
             missing_spec_plan=missing_plan,
@@ -71,9 +81,10 @@ class InquiryExtractorAgent:
             next_prompt=self._build_missing_spec_prompt(missing_plan),
         )
 
-    def extract(self, request: InquiryExtractionInput) -> InquiryExtractionOutput:
+    async def extract(self, request: InquiryExtractionInput, session: AsyncSession | None = None) -> InquiryExtractionOutput:
         raw = request.raw_message.strip()
-        template = self.catalog.identify(raw)
+        catalog = await self._get_catalog(session)
+        template = catalog.identify(raw)
         structured: dict[str, Any] = {}
         if template:
             structured.update(self._extract_template_fields(raw, template))

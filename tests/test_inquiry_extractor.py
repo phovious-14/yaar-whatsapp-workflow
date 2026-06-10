@@ -1,5 +1,6 @@
 from app.agentic.inquiry_extractor import InquiryExtractionInput, InquiryExtractorAgent
 from app.agentic.spec_templates import get_product_spec_catalog
+import asyncio
 
 
 def test_catalog_identifies_screw_template_from_sheet_terms() -> None:
@@ -15,9 +16,9 @@ def test_catalog_identifies_screw_template_from_sheet_terms() -> None:
 def test_extractor_parses_complete_screw_example() -> None:
     agent = InquiryExtractorAgent()
 
-    plan = agent.build_intake_plan(
+    plan = asyncio.run(agent.build_intake_plan(
         InquiryExtractionInput(raw_message="Need M6 x 25 SS304 allen machine screws 500 pcs near Odhav urgent")
-    )
+    ))
 
     assert plan.ready_to_route is True
     assert plan.next_prompt is None
@@ -33,7 +34,7 @@ def test_extractor_parses_complete_screw_example() -> None:
 def test_extractor_asks_one_bolt_spec_at_a_time() -> None:
     agent = InquiryExtractorAgent()
 
-    plan = agent.build_intake_plan(InquiryExtractionInput(raw_message="Need bolts"))
+    plan = asyncio.run(agent.build_intake_plan(InquiryExtractionInput(raw_message="Need bolts")))
 
     assert plan.ready_to_route is False
     assert plan.missing_spec_plan is not None
@@ -48,7 +49,7 @@ def test_extractor_asks_one_bolt_spec_at_a_time() -> None:
 def test_extractor_keeps_inquiry_missing_until_required_length_is_known() -> None:
     agent = InquiryExtractorAgent()
 
-    plan = agent.build_intake_plan(InquiryExtractionInput(raw_message="Need M8 SS304 bolts 500 pcs near Odhav"))
+    plan = asyncio.run(agent.build_intake_plan(InquiryExtractionInput(raw_message="Need M8 SS304 bolts 500 pcs near Odhav")))
 
     assert plan.ready_to_route is False
     assert plan.missing_spec_plan is not None
@@ -60,7 +61,7 @@ def test_extractor_keeps_inquiry_missing_until_required_length_is_known() -> Non
 def test_extractor_marks_unknown_product_for_review() -> None:
     agent = InquiryExtractorAgent()
 
-    plan = agent.build_intake_plan(InquiryExtractionInput(raw_message="Need something for a custom machine"))
+    plan = asyncio.run(agent.build_intake_plan(InquiryExtractionInput(raw_message="Need something for a custom machine")))
 
     assert plan.ready_to_route is False
     assert plan.missing_spec_plan is None
