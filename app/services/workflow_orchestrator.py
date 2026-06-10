@@ -199,7 +199,7 @@ class WorkflowOrchestrator:
             return await self._handle_supplier_reply(session, user, conversation, message)
 
         if self._is_buyer_context(user, conversation, routed):
-            return await self._handle_buyer_inquiry(session, user, conversation, message)
+            return await self._handle_buyer_inquiry(session, user, conversation, message, routed)
 
         return self._unknown_message_response(user)
 
@@ -394,6 +394,7 @@ class WorkflowOrchestrator:
         user: User,
         conversation: Conversation,
         message: dict,
+        routed = None,
     ) -> WorkflowResult:
         # A buyer inquiry is collected one product-specific field at a time.
         buyer = await self._ensure_buyer(session, user)
@@ -420,6 +421,17 @@ class WorkflowOrchestrator:
                     await research.adjust_specification_for_inquiry(session, product_key, list(structured.keys()))
                 await session.flush()
                 return self._confirmation_response(conversation, inquiry)
+            else:
+                # If they typed a brand new inquiry description, start a new inquiry flow
+                if routed and routed.intent == MessageIntent.new_inquiry:
+                    pass
+                else:
+                    # Otherwise, prompt the user with a format warning and re-render the confirmation screen
+                    return self._confirmation_response(
+                        conversation,
+                        inquiry,
+                        prefix_text="⚠️ I didn't understand that format. To add/update a specification, use key: value (e.g. head_type: rounded)."
+                    )
 
         if inquiry and conversation.current_state == InquiryStatus.missing_specs.value:
             return await self._apply_missing_spec_answer(
@@ -548,6 +560,43 @@ class WorkflowOrchestrator:
         if not text:
             return WorkflowResult(handled=True, response_text="Please send the corrected inquiry details as text.")
 
+        spec = self._parse_formatted_spec(text)
+        if spec:
+            key, val = spec
+            structured = dict(inquiry.structured_json or {})
+            structured[key] = val
+            combined_text = f"{inquiry.raw_message} {key}: {val}"
+            intake_plan = await self.inquiry_extractor.build_intake_plan(
+                InquiryExtractionInput(raw_message=combined_text, language=user.language), session=session
+            )
+            structured.update({k: v for k, v in intake_plan.extraction.structured_json.items() if v not in (None, "", [], {})})
+            inquiry.raw_message = combined_text
+            inquiry.structured_json = structured
+            inquiry.location = structured.get("location") or inquiry.location
+            inquiry.urgency = structured.get("urgency") or inquiry.urgency
+
+            product_key = inquiry.metadata_json.get("product_key") or intake_plan.extraction.product_key
+            if product_key:
+                from app.agentic.research_agent import HardwareResearchAgent
+                research = HardwareResearchAgent()
+                await research.adjust_specification_for_inquiry(session, product_key, list(structured.keys()))
+            await session.flush()
+
+            template = self.inquiry_extractor.catalog.first_template(product_key) if product_key else None
+            missing_plan = self.inquiry_extractor.catalog.plan_missing_specs(template, structured) if template else None
+            inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
+
+            if missing_plan and not missing_plan.ready:
+                inquiry.status = InquiryStatus.missing_specs
+                conversation.current_state = InquiryStatus.missing_specs.value
+                conversation.metadata_json = self._conversation_metadata_from_plan(intake_plan)
+                return self._missing_spec_response_from_plan(missing_plan.question, missing_plan.next_label, missing_plan.options)
+
+            inquiry.status = InquiryStatus.ready_to_route
+            conversation.current_state = InquiryStatus.ready_to_route.value
+            conversation.metadata_json = {}
+            return self._confirmation_response(conversation, inquiry)
+
         intake_plan = await self.inquiry_extractor.build_intake_plan(
             InquiryExtractionInput(raw_message=text, language=user.language), session=session
         )
@@ -568,6 +617,7 @@ class WorkflowOrchestrator:
         conversation.metadata_json = self._conversation_metadata_from_plan(intake_plan)
         if not intake_plan.ready_to_route:
             return self._missing_spec_response(intake_plan)
+
         return self._confirmation_response(conversation, inquiry)
 
     async def _route_ready_inquiry(
@@ -1048,12 +1098,21 @@ class WorkflowOrchestrator:
             "options": plan.options,
         }
 
-    def _confirmation_response(self, conversation: Conversation, inquiry: Inquiry) -> WorkflowResult:
+    def _confirmation_response(
+        self,
+        conversation: Conversation,
+        inquiry: Inquiry,
+        prefix_text: str | None = None,
+    ) -> WorkflowResult:
         # Buyer must confirm, edit, or cancel before Yaar fans out to suppliers.
         conversation.current_state = InquiryStatus.ready_to_route.value
         conversation.active_inquiry_id = inquiry.id
         structured = inquiry.structured_json or {}
-        lines = [f"Please confirm before I send this to suppliers.", "", f"I understood request {self._inquiry_code(inquiry)}:"]
+        lines = []
+        if prefix_text:
+            lines.append(prefix_text)
+            lines.append("")
+        lines.extend([f"Please confirm before I send this to suppliers.", "", f"I understood request {self._inquiry_code(inquiry)}:"])
         product = inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key") or "not sure"
         lines.append(f"Item: {product}")
         
@@ -1202,7 +1261,11 @@ class WorkflowOrchestrator:
 
     def _is_buyer_context(self, user: User, conversation: Conversation, routed) -> bool:
         # Buyer inquiries include new requests and answers to missing spec questions.
-        if conversation.current_state in {InquiryStatus.missing_specs.value, InquiryStatus.draft_inquiry.value}:
+        if conversation.current_state in {
+            InquiryStatus.missing_specs.value,
+            InquiryStatus.draft_inquiry.value,
+            InquiryStatus.ready_to_route.value,
+        }:
             return True
         if user.role in {UserRole.buyer, UserRole.both} and routed.intent in {
             MessageIntent.new_inquiry,

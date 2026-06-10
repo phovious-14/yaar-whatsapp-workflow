@@ -399,4 +399,77 @@ def test_orchestrator_supplier_quote_invalid_input_loop_guard() -> None:
     assert "cancelled this quoting attempt" in result.response_text
 
 
+def test_orchestrator_ready_to_route_invalid_spec_warning() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.workflow_orchestrator import WorkflowOrchestrator
+    from app.models.user import User, Buyer
+    from app.models.conversation import Conversation
+    from app.models.inquiry import Inquiry, InquiryStatus
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+
+    user = User(phone="919999999999")
+    user.language = "en"
+    buyer = Buyer(id="buyer-1", user_id="user-1")
+    conversation = Conversation(user_id="user-1", current_state=InquiryStatus.ready_to_route.value)
+    inquiry = Inquiry(
+        id="inq-123",
+        status=InquiryStatus.ready_to_route,
+        structured_json={"diameter": "M8", "quantity": 100},
+        metadata_json={"product_key": "bolts", "product_name": "Bolts"}
+    )
+
+    service._ensure_buyer = AsyncMock(return_value=buyer)
+    service._get_active_inquiry = AsyncMock(return_value=inquiry)
+
+    message = {"body_text": "finish black oxide", "from_phone": "919999999999"}
+
+    result = asyncio.run(service._handle_buyer_inquiry(session, user, conversation, message))
+
+    assert result.handled is True
+    assert "I didn't understand that format" in result.response_interaction.body
+
+
+def test_orchestrator_edit_inquiry_formatted_spec() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.workflow_orchestrator import WorkflowOrchestrator
+    from app.models.user import User
+    from app.models.conversation import Conversation
+    from app.models.inquiry import Inquiry, InquiryStatus
+    from app.models.product_spec import ProductSpecification
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+
+    user = User(phone="919999999999")
+    user.language = "en"
+    conversation = Conversation(user_id="user-1", current_state="editing_inquiry")
+    inquiry = Inquiry(
+        id="inq-123",
+        status=InquiryStatus.missing_specs,
+        structured_json={"diameter": "M8", "length": "30mm", "material": "SS304", "quantity": 100},
+        metadata_json={"product_key": "bolts", "product_name": "Bolts"}
+    )
+
+    service._get_active_inquiry = AsyncMock(return_value=inquiry)
+
+    mock_row = ProductSpecification(
+        category_key="fasteners",
+        product_key="bolts",
+        product_name="Bolts",
+        required_fields=["diameter"],
+        fields=[{"key": "diameter", "label": "Diameter", "question": "What size?"}]
+    )
+    session.execute.return_value = MagicMock(scalar_one_or_none=lambda: mock_row)
+
+    message = {"body_text": "finish: zinc plated", "from_phone": "919999999999"}
+
+    result = asyncio.run(service._edit_active_inquiry(session, user, conversation, message))
+
+    assert inquiry.structured_json["finish"] == "zinc plated"
+    assert conversation.current_state == InquiryStatus.ready_to_route.value
+    assert "Finish: zinc plated" in result.response_interaction.body
+
+
 
