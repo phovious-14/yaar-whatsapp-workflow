@@ -1,8 +1,21 @@
 from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatcher, SupplierMatchInput
 
 
-def test_seed_matcher_ranks_near_fastener_supplier_for_bolt_inquiry() -> None:
+def test_matcher_ranks_near_fastener_supplier_for_bolt_inquiry() -> None:
     matcher = SupplierMatcher()
+    supplier = SupplierCandidate(
+        supplier_id="sup-fasteners",
+        shop_name="Verified Fastener Supplier",
+        location="Odhav",
+        categories=["fasteners"],
+        products=["bolts", "screws"],
+        materials=["SS304"],
+        cities_served=["Ahmedabad"],
+        minimum_order_qty=100,
+        response_score=0.9,
+        quote_quality_score=0.9,
+        conversion_score=0.8,
+    )
 
     result = matcher.find_matches(
         SupplierMatchInput(
@@ -10,11 +23,11 @@ def test_seed_matcher_ranks_near_fastener_supplier_for_bolt_inquiry() -> None:
             product_key="bolts",
             structured_json={"material": "SS304", "quantity": 500, "location": "Odhav"},
         ),
-        matcher.seed_candidates(),
+        [supplier],
     )
 
     assert result.matches
-    assert result.matches[0].shop_name == "Jay Ambe Fasteners"
+    assert result.matches[0].shop_name == "Verified Fastener Supplier"
     assert "product match" in result.matches[0].reasons
     assert "near buyer location" in result.matches[0].reasons
 

@@ -2,8 +2,6 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.data.seed_loader import parse_supplier_rows
-
 
 ALL_TOKENS = {"all", "any", "*", "everything", "all_products", "all_categories"}
 
@@ -63,28 +61,6 @@ class SupplierMatcher:
             total_candidates=len(active_suppliers),
             unmatched_reason=None if matches else "No active supplier matched category/product constraints.",
         )
-
-    def seed_candidates(self) -> list[SupplierCandidate]:
-        candidates: list[SupplierCandidate] = []
-        for index, row in enumerate(parse_supplier_rows(), start=1):
-            candidates.append(
-                SupplierCandidate(
-                    supplier_id=row.get("phone") or f"seed-{index}",
-                    shop_name=row["shop_name"],
-                    phone=row.get("phone"),
-                    location=row.get("location"),
-                    categories=row.get("categories", []),
-                    products=row.get("products", []),
-                    materials=row.get("materials", []),
-                    cities_served=row.get("cities_served", []),
-                    minimum_order_qty=row.get("minimum_order_qty"),
-                    response_score=row.get("response_score", 0.0),
-                    quote_quality_score=row.get("quote_quality_score", 0.0),
-                    conversion_score=row.get("conversion_score", 0.0),
-                    is_active=row.get("is_active", True),
-                )
-            )
-        return candidates
 
     def _score_supplier(self, request: SupplierMatchInput, supplier: SupplierCandidate) -> SupplierMatch | None:
         score = 0.0

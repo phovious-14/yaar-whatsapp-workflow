@@ -59,7 +59,7 @@ def test_runtime_includes_router_observation_when_enabled(monkeypatch) -> None:
     assert "supplier_matches" not in result.observations[0].output_json
 
 
-def test_runtime_includes_supplier_matches_for_ready_inquiry(monkeypatch) -> None:
+def test_runtime_marks_supplier_matching_as_db_required_for_ready_inquiry(monkeypatch) -> None:
     monkeypatch.setattr(settings, "agentic_workflow_enabled", True)
     runtime = AgenticWorkflowRuntime()
     context = AgentContext(phone_e164="919999999999", current_state=InquiryState.registered)
@@ -67,9 +67,9 @@ def test_runtime_includes_supplier_matches_for_ready_inquiry(monkeypatch) -> Non
     result = asyncio.run(runtime.run(context, "Need M8 x 40 SS304 bolts 500 pcs near Odhav"))
 
     assert result.handled is True
-    match_result = result.observations[0].output_json["supplier_matches"]
-    assert match_result["matches"]
-    assert match_result["matches"][0]["shop_name"] == "Jay Ambe Fasteners"
+    supplier_matching = result.observations[0].output_json["supplier_matching"]
+    assert supplier_matching["status"] == "db_required"
+    assert "verified supplier rows" in supplier_matching["reason"]
 
 
 def test_runtime_includes_supplier_quote_parse_for_supplier_reply(monkeypatch) -> None:

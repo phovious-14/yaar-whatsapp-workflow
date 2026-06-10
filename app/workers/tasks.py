@@ -55,6 +55,14 @@ async def _process_inbound_message(message: dict) -> None:
             )
             return
 
+        if workflow.response_location_request:
+            outbound_queue.enqueue(
+                "app.workers.tasks.send_location_request",
+                message.get("from_phone"),
+                workflow.response_location_request,
+            )
+            return
+
         if workflow.response_text:
             outbound_queue.enqueue(
                 "app.workers.tasks.send_buyer_message",
@@ -71,6 +79,9 @@ def _enqueue_extra_outbound_messages(workflow: WorkflowResult) -> None:
 
 def _enqueue_outbound_message(outbound: OutboundMessage) -> None:
     # Use the same outbound workers for buyer and supplier messages.
+    if outbound.location_request:
+        outbound_queue.enqueue("app.workers.tasks.send_location_request", outbound.to_phone, outbound.body)
+        return
     if outbound.interaction:
         interaction = outbound.interaction
         outbound_queue.enqueue(
@@ -83,6 +94,51 @@ def _enqueue_outbound_message(outbound: OutboundMessage) -> None:
         )
         return
     outbound_queue.enqueue("app.workers.tasks.send_buyer_message", outbound.to_phone, outbound.body)
+
+
+def send_location_request(to_phone: str, body: str) -> None:
+    # RQ entrypoint for WhatsApp current-location requests.
+    asyncio.run(_send_location_request(to_phone, body))
+
+
+async def _send_location_request(to_phone: str, body: str) -> None:
+    # Fall back to text if Meta rejects native location request messages.
+    logger.info("send_location_request", to_phone=to_phone, body_preview=body[:80])
+    try:
+        response = await WhatsAppClient().request_location(to_phone, body)
+        provider_status = MessageProviderStatus.sent
+        provider_message_id = response.get("messages", [{}])[0].get("id")
+        error_message = None
+        message_type = "location_request"
+    except RetryError as exc:
+        error_message = _describe_http_failure(exc)
+        fallback = f"{body}\n\nHow to send it:\n1. Tap attach/paperclip or +\n2. Tap Location\n3. Tap Send your current location"
+        try:
+            response = await WhatsAppClient().send_text(to_phone, fallback)
+            provider_status = MessageProviderStatus.sent
+            provider_message_id = response.get("messages", [{}])[0].get("id")
+            message_type = "text"
+        except RetryError as fallback_exc:
+            response = {"error": _describe_http_failure(fallback_exc), "location_request_error": error_message}
+            provider_status = MessageProviderStatus.failed
+            provider_message_id = None
+            error_message = response["error"]
+            message_type = "text"
+
+    async with SessionLocal() as session:
+        session.add(
+            MessageLog(
+                direction=MessageDirection.outbound,
+                provider_message_id=provider_message_id,
+                provider_status=provider_status,
+                to_phone=to_phone,
+                body_text=body,
+                message_type=message_type,
+                payload_json=response,
+                error_message=error_message,
+            )
+        )
+        await session.commit()
 
 
 def send_buyer_message(to_phone: str, body: str) -> None:
@@ -233,6 +289,10 @@ def _typed_choice(choice_id: str, title: str) -> str:
         "main_menu": "hi",
         "buyer_start": "buy",
         "supplier_start": "supply",
+        "supplier_pending": "inbox",
+        "confirm_inquiry": "confirm",
+        "edit_inquiry": "edit",
+        "cancel_inquiry": "cancel",
         "lang_en": "english",
         "lang_hi": "hindi",
         "lang_gu": "gujarati",

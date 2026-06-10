@@ -12,7 +12,7 @@ from app.agentic.recovery import RecoveryPolicy, RecoveryPolicyInput
 from app.agentic.router_agent import MessageIntent, MessageRouterAgent, RouterAgentInput
 from app.agentic.schemas import AgentContext, AgentDecision, StateTransitionRequest, ToolObservation
 from app.agentic.state_machine import YaarStateMachine
-from app.agentic.supplier_matcher import SupplierMatcher, SupplierMatchInput
+from app.agentic.supplier_matcher import SupplierMatcher
 from app.core.config import settings
 
 
@@ -77,16 +77,10 @@ class AgenticWorkflowRuntime:
             )
             observation.output_json["inquiry_intake"] = intake_plan.model_dump(mode="json")
             if intake_plan.ready_to_route:
-                match_result = self.supplier_matcher.find_matches(
-                    SupplierMatchInput(
-                        product_category=intake_plan.extraction.product_category,
-                        product_key=intake_plan.extraction.product_key,
-                        structured_json=intake_plan.extraction.structured_json,
-                        location=intake_plan.extraction.structured_json.get("location"),
-                    ),
-                    self.supplier_matcher.seed_candidates(),
-                )
-                observation.output_json["supplier_matches"] = match_result.model_dump(mode="json")
+                observation.output_json["supplier_matching"] = {
+                    "status": "db_required",
+                    "reason": "Live supplier matching uses verified supplier rows, GPS radius, and load limits in WorkflowOrchestrator.",
+                }
         if message_text and routed.intent == MessageIntent.supplier_quote_response:
             quote_parse = self.quote_parser.parse(
                 SupplierQuoteParseInput(

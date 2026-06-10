@@ -1,7 +1,5 @@
 import json
 
-from app.data.seed_loader import DEFAULT_SUPPLIER_CSV, parse_supplier_rows
-
 
 def test_product_spec_templates_include_sheet_derived_screws() -> None:
     path = "app/data/product_spec_templates.json"
@@ -31,12 +29,14 @@ def test_product_spec_templates_include_starter_categories() -> None:
     assert "sheets" in data["categories"]["raw_materials"]["products"]
 
 
-def test_seed_supplier_csv_parses_list_fields() -> None:
-    rows = parse_supplier_rows(DEFAULT_SUPPLIER_CSV)
+def test_required_template_fields_have_questions() -> None:
+    path = "app/data/product_spec_templates.json"
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
 
-    assert len(rows) >= 8
-    assert rows[0]["phone"].startswith("91")
-    assert "fasteners" in rows[0]["categories"]
-    assert "screws" in rows[0]["products"]
-    assert rows[0]["minimum_order_qty"] == 100
-    assert rows[0]["is_active"] is True
+    for category in data["categories"].values():
+        for product in category["products"].values():
+            fields = {field["key"]: field for field in product["fields"]}
+            for required_field in product["required_fields"]:
+                assert required_field in fields
+                assert fields[required_field]["question"]

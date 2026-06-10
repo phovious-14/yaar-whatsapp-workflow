@@ -1,9 +1,0 @@
-phone,name,shop_name,location,categories,products,materials,minimum_order_qty,delivery_available,cities_served,response_score,quote_quality_score,conversion_score,is_active,notes
-919276818825,Siddhivinayak Hardware,Siddhivinayak Hardware,Naroda,fasteners|tools,screws|bolts|nuts|washers,Mild Steel|SS304|GI,100,false,Ahmedabad|Naroda|Odhav,0.65,0.60,0.40,true,General fasteners supplier for local testing
-919824001111,Jay Ambe Fasteners,Jay Ambe Fasteners,Odhav,fasteners,screws|bolts|nuts|washers,MS|SS304|SS316|GI,50,false,Ahmedabad|Odhav|Vatva,0.80,0.75,0.55,true,Strong for urgent bolt and screw quotes
-919824002222,Shree Ram Industrial Supply,Shree Ram Industrial Supply,Vatva,fasteners|raw_materials,bolts|washers|sheets|bars_rods,MS|GI|SS304,100,false,Ahmedabad|Vatva|Narol,0.72,0.70,0.50,true,Fasteners plus sheet metal material
-919824003333,Gujarat Bearing Traders,Gujarat Bearing Traders,Rakhial,bearings,bearings,SKF|FAG|NSK|NBC,1,false,Ahmedabad|Rakhial|Odhav,0.70,0.68,0.45,true,Bearings and pillow block supply
-919824004444,Prima Tools Mart,Prima Tools Mart,Relief Road,tools,tools,HSS|Carbide|Cobalt,1,false,Ahmedabad|Relief Road|Naroda,0.62,0.66,0.35,true,Cutting tools and workshop consumables
-919824005555,Micro Pipe Fittings,Micro Pipe Fittings,Narol,pipes_and_fittings,pipes|fittings,MS|SS304|GI|PVC|Brass,10,false,Ahmedabad|Narol|Vatva,0.58,0.64,0.30,true,Pipes fittings and flanges
-919824006666,Horizon Electrical Hardware,Horizon Electrical Hardware,Changodar,electrical,electrical_items,Schneider|Siemens|ABB|Copper,1,false,Ahmedabad|Changodar|Sarkhej,0.64,0.62,0.42,true,Electrical panel accessories and cables
-919824007777,Steel Raw Material Depot,Steel Raw Material Depot,Odhav,raw_materials,sheets|bars_rods,MS|SS304|SS316|Aluminum,50,false,Ahmedabad|Odhav|Vatva|Naroda,0.69,0.67,0.48,true,Sheets bars rods and fabrication material
