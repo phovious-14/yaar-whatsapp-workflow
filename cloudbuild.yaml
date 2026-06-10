@@ -16,7 +16,7 @@ steps:
       - --repository-format=docker
       - --location=${_REGION}
       - --description=Yaar container images
-    allowFailure: true
+    allow_failure: true
 
   - name: gcr.io/cloud-builders/docker
     args:
