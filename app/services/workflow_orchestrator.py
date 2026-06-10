@@ -368,13 +368,65 @@ class WorkflowOrchestrator:
                     response_location_request="Please share your current shop location from WhatsApp."
                 )
             supplier.location = self._location_label(location)
-            supplier.is_active = False
             supplier.metadata_json = {
                 **(supplier.metadata_json or {}),
                 "gps": location,
                 "match_radius_km": 50,
                 "verification_status": "in_review",
             }
+            conversation.current_state = "supplier_onboarding_categories"
+            return WorkflowResult(
+                handled=True,
+                response_interaction=OutboundInteraction(
+                    body=(
+                        "Please select the categories of hardware and tools you deal in.\n\n"
+                        "Reply with the numbers of your categories (e.g., 1, 3, 5) or type 'all':\n\n"
+                        "1. Fasteners (Screws, Bolts, Nuts, Washers)\n"
+                        "2. Bearings\n"
+                        "3. Tools (Drill bits, Taps, Spanners)\n"
+                        "4. Pipes and Fittings\n"
+                        "5. Electrical (MCBs, Cables, LEDs)\n"
+                        "6. Raw Materials (Sheets, Bars, Rods)"
+                    )
+                )
+            )
+
+        if conversation.current_state == "supplier_onboarding_categories":
+            text = (message.get("body_text") or "").strip().lower()
+            category_map = {
+                "1": "fasteners",
+                "2": "bearings",
+                "3": "tools",
+                "4": "pipes_and_fittings",
+                "5": "electrical",
+                "6": "raw_materials",
+            }
+            selected = []
+            if text == "all":
+                selected = list(category_map.values())
+            else:
+                import re
+                nums = re.findall(r"\b[1-6]\b", text)
+                selected = [category_map[n] for n in nums]
+
+            if not selected:
+                return WorkflowResult(
+                    handled=True,
+                    response_interaction=OutboundInteraction(
+                        body=(
+                            "Please reply with the numbers of the categories you supply (e.g. 1, 3, 5) or type 'all':\n\n"
+                            "1. Fasteners (Screws, Bolts, Nuts, Washers)\n"
+                            "2. Bearings\n"
+                            "3. Tools (Drill bits, Taps, Spanners)\n"
+                            "4. Pipes and Fittings\n"
+                            "5. Electrical (MCBs, Cables, LEDs)\n"
+                            "6. Raw Materials (Sheets, Bars, Rods)"
+                        )
+                    )
+                )
+
+            supplier.categories = selected
+            supplier.is_active = False
             self._reset_conversation(conversation)
             return WorkflowResult(
                 handled=True,

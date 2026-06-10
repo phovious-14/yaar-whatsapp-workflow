@@ -258,3 +258,45 @@ def test_send_supplier_quote_options_returns_interaction() -> None:
     ]
 
 
+def test_supplier_onboarding_flow_with_categories() -> None:
+    from unittest.mock import AsyncMock
+    import asyncio
+    from app.services.workflow_orchestrator import WorkflowOrchestrator
+    from app.models.user import User, Supplier
+    from app.models.conversation import Conversation
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+
+    user = User(phone="919999999999")
+    supplier = Supplier(id="sup-1", user_id="user-1")
+    service._ensure_supplier = AsyncMock(return_value=supplier)
+
+    # 1. State: location -> transitions to categories
+    conversation = Conversation(user_id="user-1", current_state="supplier_onboarding_location")
+    message = {"location": {"latitude": 23.0, "longitude": 72.0}}
+    result = asyncio.run(service._handle_supplier_onboarding(session, user, conversation, message))
+
+    assert conversation.current_state == "supplier_onboarding_categories"
+    assert "categories of hardware and tools" in result.response_interaction.body
+    assert "1. Fasteners" in result.response_interaction.body
+
+    # 2. State: categories invalid input -> stays on categories
+    conversation = Conversation(user_id="user-1", current_state="supplier_onboarding_categories")
+    message = {"body_text": "invalid input"}
+    result = asyncio.run(service._handle_supplier_onboarding(session, user, conversation, message))
+
+    assert conversation.current_state == "supplier_onboarding_categories"
+    assert "categories you supply" in result.response_interaction.body
+
+    # 3. State: categories valid input -> resets conversation & registers
+    conversation = Conversation(user_id="user-1", current_state="supplier_onboarding_categories")
+    message = {"body_text": "1, 3"}
+    result = asyncio.run(service._handle_supplier_onboarding(session, user, conversation, message))
+
+    assert conversation.current_state == "registered"
+    assert supplier.categories == ["fasteners", "tools"]
+    assert "registration received" in result.response_text
+
+
+
