@@ -22,13 +22,13 @@ steps:
     args:
       - build
       - -t
-      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${COMMIT_SHA}
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:latest
       - .
 
   - name: gcr.io/cloud-builders/docker
     args:
       - push
-      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${COMMIT_SHA}
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:latest
 
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
     entrypoint: gcloud
@@ -36,17 +36,23 @@ steps:
       - run
       - deploy
       - ${_SERVICE}
-      - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${COMMIT_SHA}
+      - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:latest
       - --region=${_REGION}
       - --platform=managed
       - --allow-unauthenticated
       - --service-account=${_RUN_SERVICE_ACCOUNT}
       - --add-cloudsql-instances=${_CLOUD_SQL_INSTANCE}
-      - --set-env-vars=APP_ENV=production,GCP_PROJECT_ID=${PROJECT_ID},GCP_REGION=${_REGION},USE_PUBSUB=true,USE_CLOUD_TASKS=true,USE_VERTEX_AI=true
-      - --update-secrets=WHATSAPP_ACCESS_TOKEN=WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_VERIFY_TOKEN=WHATSAPP_VERIFY_TOKEN:latest,WHATSAPP_PHONE_NUMBER_ID=WHATSAPP_PHONE_NUMBER_ID:latest,DATABASE_URL=DATABASE_URL:latest,SYNC_DATABASE_URL=SYNC_DATABASE_URL:latest,REDIS_URL=REDIS_URL:latest
+      - --min-instances=0
+      - --max-instances=3
+      - --cpu=1
+      - --memory=512Mi
+      - --timeout=60
+      - --set-env-vars=APP_ENV=production,GCP_PROJECT_ID=${PROJECT_ID},GCP_REGION=${_REGION},USE_PUBSUB=true,USE_CLOUD_TASKS=true,USE_VERTEX_AI=true,CLOUD_SQL_INSTANCE_CONNECTION_NAME=${_CLOUD_SQL_INSTANCE},AGENTIC_WORKFLOW_ENABLED=true
+      - --update-secrets=WHATSAPP_ACCESS_TOKEN=WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_VERIFY_TOKEN=WHATSAPP_VERIFY_TOKEN:latest,WHATSAPP_PHONE_NUMBER_ID=WHATSAPP_PHONE_NUMBER_ID:latest,DATABASE_URL=DATABASE_URL:latest,SYNC_DATABASE_URL=SYNC_DATABASE_URL:latest
 
 images:
-  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${COMMIT_SHA}
+  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:latest
 
-options:
-  logging: CLOUD_LOGGING_ONLY
+
+
+

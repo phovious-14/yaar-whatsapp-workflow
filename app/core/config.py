@@ -13,6 +13,12 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
     log_level: str = "INFO"
 
+    # Admin Panel Settings
+    admin_username: str = "admin"
+    admin_password: str = "admin123"
+    secret_key: str = "yaar-admin-session-secret-key-change-me"
+
+
     # Local Docker defaults; override in `.env` for different ports or credentials.
     database_url: str = "postgresql+asyncpg://yaar:yaar@localhost:5432/yaar_whatsapp"
     sync_database_url: str = "postgresql://yaar:yaar@localhost:5432/yaar_whatsapp"
@@ -65,7 +71,27 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     # Cache settings so every import does not re-read `.env`.
-    return Settings()
+    s = Settings()
+    if s.cloud_sql_instance_connection_name:
+        from sqlalchemy.engine.url import make_url
+        try:
+            url = make_url(s.database_url)
+            s.database_url = str(url.set(
+                host="",
+                query={**url.query, "host": f"/cloudsql/{s.cloud_sql_instance_connection_name}"}
+            ))
+        except Exception:
+            pass
+        try:
+            url_sync = make_url(s.sync_database_url)
+            s.sync_database_url = str(url_sync.set(
+                host="",
+                query={**url_sync.query, "host": f"/cloudsql/{s.cloud_sql_instance_connection_name}"}
+            ))
+        except Exception:
+            pass
+    return s
 
 
 settings = get_settings()
+

@@ -33,15 +33,25 @@ async def receive_whatsapp_webhook(request: Request, session: AsyncSession = Dep
 
     logger.info("whatsapp_webhook_received", message_count=len(messages), status_count=len(statuses))
 
-    # Acknowledge quickly by pushing inbound messages into Redis instead of doing AI work here.
+    # Acknowledge quickly by pushing inbound messages into Redis or Pub/Sub instead of doing AI work here.
     for message in messages:
-        logger.info(
-            "enqueue_inbound_message",
-            provider_message_id=message.get("provider_message_id"),
-            from_phone=message.get("from_phone"),
-            message_type=message.get("message_type"),
-        )
-        inbound_queue.enqueue("app.workers.tasks.process_inbound_message", message)
+        if settings.use_pubsub:
+            logger.info(
+                "pubsub_publish_inbound_message",
+                provider_message_id=message.get("provider_message_id"),
+                from_phone=message.get("from_phone"),
+                message_type=message.get("message_type"),
+            )
+            from app.cloud.pubsub_service import PubSubService
+            PubSubService().publish_whatsapp_inbound(message)
+        else:
+            logger.info(
+                "enqueue_inbound_message",
+                provider_message_id=message.get("provider_message_id"),
+                from_phone=message.get("from_phone"),
+                message_type=message.get("message_type"),
+            )
+            inbound_queue.enqueue("app.workers.tasks.process_inbound_message", message)
 
     # Delivery/read/failed statuses can be stored immediately because they are cheap.
     for status in statuses:
