@@ -280,6 +280,7 @@ def test_supplier_onboarding_flow_with_categories() -> None:
     assert conversation.current_state == "supplier_onboarding_categories"
     assert "categories of hardware and tools" in result.response_interaction.body
     assert "1. Fasteners" in result.response_interaction.body
+    assert "5. Raw Materials" in result.response_interaction.body
 
     # 2. State: categories invalid input -> stays on categories
     conversation = Conversation(user_id="user-1", current_state="supplier_onboarding_categories")

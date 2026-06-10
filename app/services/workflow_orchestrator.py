@@ -385,8 +385,7 @@ class WorkflowOrchestrator:
                         "2. Bearings\n"
                         "3. Tools (Drill bits, Taps, Spanners)\n"
                         "4. Pipes and Fittings\n"
-                        "5. Electrical (MCBs, Cables, LEDs)\n"
-                        "6. Raw Materials (Sheets, Bars, Rods)"
+                        "5. Raw Materials (Sheets, Bars, Rods)"
                     )
                 )
             )
@@ -398,15 +397,14 @@ class WorkflowOrchestrator:
                 "2": "bearings",
                 "3": "tools",
                 "4": "pipes_and_fittings",
-                "5": "electrical",
-                "6": "raw_materials",
+                "5": "raw_materials",
             }
             selected = []
             if text == "all":
                 selected = list(category_map.values())
             else:
                 import re
-                nums = re.findall(r"\b[1-6]\b", text)
+                nums = re.findall(r"\b[1-5]\b", text)
                 selected = [category_map[n] for n in nums]
 
             if not selected:
@@ -419,8 +417,7 @@ class WorkflowOrchestrator:
                             "2. Bearings\n"
                             "3. Tools (Drill bits, Taps, Spanners)\n"
                             "4. Pipes and Fittings\n"
-                            "5. Electrical (MCBs, Cables, LEDs)\n"
-                            "6. Raw Materials (Sheets, Bars, Rods)"
+                            "5. Raw Materials (Sheets, Bars, Rods)"
                         )
                     )
                 )
