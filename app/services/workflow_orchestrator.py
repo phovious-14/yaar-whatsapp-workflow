@@ -1374,17 +1374,58 @@ class WorkflowOrchestrator:
 
     def _main_menu(self, user: User) -> OutboundInteraction:
         # WhatsApp list rows support four first-step options in one compact menu.
-        greeting = "Welcome to Yaar."
-        if user.role != UserRole.unknown:
-            greeting = "Welcome back to Yaar."
-        return OutboundInteraction(
-            body=f"{greeting}\n\nWhat would you like to do?",
-            rows=[
+        role = user.role.value if hasattr(user.role, "value") else str(user.role)
+
+        if role == UserRole.buyer.value:
+            body = (
+                "Welcome back to Yaar!\n\n"
+                "Send your sourcing requirement (e.g., \"Need M8 x 40 SS bolts, 500 pcs near Odhav\") to start. "
+                "Or choose an option below:"
+            )
+            rows = [
+                ListRow(id="buyer_start", title="New Sourcing Inquiry", description="Start a new sourcing request"),
+                ListRow(id="main_help", title="Help", description="See options and about Yaar"),
+                ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
+                ListRow(id="supplier_start", title="Switch to Supplier", description="Register or update supplier profile"),
+            ]
+        elif role == UserRole.supplier.value:
+            body = (
+                "Welcome back to Yaar!\n\n"
+                "Type \"inbox\" to view active pending inquiries from buyers. "
+                "Or choose an option below to manage your profile:"
+            )
+            rows = [
+                ListRow(id="supplier_pending", title="Inbox (Pending)", description="See active Yaar inquiries to quote"),
+                ListRow(id="supplier_start", title="Supplier Profile", description="Update your categories, MOQ, or details"),
+                ListRow(id="main_help", title="Help", description="See options and about Yaar"),
+                ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
+                ListRow(id="buyer_start", title="Switch to Buyer", description="Source hardware through Yaar"),
+            ]
+        elif role == UserRole.both.value:
+            body = (
+                "Welcome back to Yaar!\n\n"
+                "Send a sourcing requirement to buy, or type \"inbox\" to check pending supplier requests. "
+                "Or choose an option below:"
+            )
+            rows = [
+                ListRow(id="buyer_start", title="New Sourcing Inquiry", description="Start a new sourcing request"),
+                ListRow(id="supplier_pending", title="Inbox (Pending)", description="See active Yaar inquiries to quote"),
+                ListRow(id="supplier_start", title="Supplier Profile", description="Update supplier details"),
+                ListRow(id="main_help", title="Help", description="See options and about Yaar"),
+                ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
+            ]
+        else:
+            body = "Welcome to Yaar.\n\nWhat would you like to do?"
+            rows = [
                 ListRow(id="buyer_start", title="Buy / Source", description="Source hardware through Yaar"),
                 ListRow(id="supplier_start", title="Supply", description="Register or update supplier profile"),
                 ListRow(id="main_help", title="Help", description="See options and about Yaar"),
                 ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
-            ],
+            ]
+
+        return OutboundInteraction(
+            body=body,
+            rows=rows,
             list_button_text="Choose",
         )
 

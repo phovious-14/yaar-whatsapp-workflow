@@ -20,6 +20,26 @@ def test_main_menu_has_production_options() -> None:
     assert [row.title for row in menu.rows] == ["Buy / Source", "Supply", "Help", "Feedback"]
 
 
+def test_main_menu_role_aware() -> None:
+    service = WorkflowOrchestrator()
+    
+    # Buyer role
+    buyer_user = User(phone="919999999999", role=UserRole.buyer)
+    buyer_menu = service._main_menu(buyer_user)
+    assert "Welcome back to Yaar!" in buyer_menu.body
+    assert "Send your sourcing requirement" in buyer_menu.body
+    assert [row.id for row in buyer_menu.rows] == ["buyer_start", "main_help", "main_feedback", "supplier_start"]
+    assert [row.title for row in buyer_menu.rows] == ["New Sourcing Inquiry", "Help", "Feedback", "Switch to Supplier"]
+
+    # Supplier role
+    supplier_user = User(phone="919999999999", role=UserRole.supplier)
+    supplier_menu = service._main_menu(supplier_user)
+    assert "Welcome back to Yaar!" in supplier_menu.body
+    assert "Type \"inbox\" to view active pending inquiries" in supplier_menu.body
+    assert [row.id for row in supplier_menu.rows] == ["supplier_pending", "supplier_start", "main_help", "main_feedback", "buyer_start"]
+    assert [row.title for row in supplier_menu.rows] == ["Inbox (Pending)", "Supplier Profile", "Help", "Feedback", "Switch to Buyer"]
+
+
 def test_help_menu_has_about_feedback_and_back() -> None:
     service = WorkflowOrchestrator()
     user = User(phone="919999999999", role=UserRole.unknown)
