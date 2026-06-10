@@ -5,7 +5,7 @@ set -e
 # Yaar Deployment Script (Triggers Cloud Build)
 # ==============================================================================
 
-PROJECT_ID="yaar-prod"
+PROJECT_ID=$(gcloud config get-value project 2>/dev/null || echo "yaar-498914")
 REGION="asia-south1"
 SERVICE="yaar-backend"
 
