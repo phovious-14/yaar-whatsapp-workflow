@@ -875,7 +875,7 @@ def create_app() -> FastAPI:
         </div>
         <div class="status-badge">
             <span class="pulse-dot"></span>
-            Live Gateway Operational
+            Gateway Operational
         </div>
     </header>
 
@@ -912,7 +912,7 @@ def create_app() -> FastAPI:
                         <span>🛠️</span> Pipeline Controller
                     </div>
                     <div class="card-subtitle">
-                        Interactive B2B pipeline flow showing live integrations during each simulation step.
+                        B2B pipeline flow showing integrations during each simulation step.
                     </div>
                 </div>
 
@@ -959,7 +959,7 @@ def create_app() -> FastAPI:
                     </div>
                 </div>
 
-                <!-- Live Specs Panel -->
+                <!-- Specs Panel -->
                 <div class="integrations-panel">
                     <div class="integration-item">
                         <div class="integration-info">
@@ -998,7 +998,7 @@ def create_app() -> FastAPI:
                         <div class="terminal-dot dot-minimize"></div>
                         <div class="terminal-dot dot-expand"></div>
                         <span class="terminal-title">webhook_stream_listener.log</span>
-                        <span class="terminal-badge">Payload Live</span>
+                        <span class="terminal-badge">Payload Stream</span>
                     </div>
                     <div class="terminal-body" id="terminalBody">
                         <pre class="terminal-code" id="terminalCode"><span class="comment">// Select a sourcing scenario on the right to start webhook simulation...</span></pre>
@@ -1006,14 +1006,14 @@ def create_app() -> FastAPI:
                 </div>
             </div>
 
-            <!-- Right Card: Live WhatsApp Sourcing Emulator -->
+            <!-- Right Card: WhatsApp Sourcing Emulator -->
             <div class="card">
                 <div class="card-header-area">
                     <div class="card-title">
-                        <span>🤖</span> Live Agent Simulator
+                        <span>🤖</span> Agent Simulator
                     </div>
                     <div class="card-subtitle">
-                        Interactive emulator of Yaar Agent's verified business sourcing loops.
+                        Emulator of Yaar Agent's verified business sourcing loops.
                     </div>
                 </div>
 
@@ -1140,10 +1140,10 @@ def create_app() -> FastAPI:
                         text: "<b>[Quote Parsed]</b><br>Found a match! Cheapest/Fastest offer:<br>• Price: Rs. 14 / unit<br>• ETA: 5 days<br><br>Reply with <b>Confirm</b> to book this order. 📦",
                         activeNodes: ["node-run", "node-vertex", "node-wa", "node-buyer"],
                         payload: {
-                            action: "send_whatsapp_interactive",
+                            action: "send_whatsapp_message",
                             recipient: "919876543210",
                             template_name: "buyer_quote_summary",
-                            interactive_parameters: {
+                            message_parameters: {
                                 body: "Found a match! Cheapest/Fastest offer:\\n• Price: Rs. 14 / unit\\n• ETA: 5 days",
                                 button: "Confirm"
                             }
@@ -1238,10 +1238,10 @@ def create_app() -> FastAPI:
                         text: "<b>[Quote Received]</b><br>Best quote:<br>• Price: Rs. 420 / meter<br>• Availability: Ready stock (dispatch tomorrow)<br><br>Reply with <b>Confirm</b> to approve and receive the invoice. 🧾",
                         activeNodes: ["node-run", "node-vertex", "node-wa", "node-buyer"],
                         payload: {
-                            action: "send_whatsapp_interactive",
+                            action: "send_whatsapp_message",
                             recipient: "919876543210",
                             template_name: "buyer_quote_summary",
-                            interactive_parameters: {
+                            message_parameters: {
                                 body: "Best quote:\\n• Price: Rs. 420 / meter\\n• Availability: Ready stock",
                                 button: "Confirm"
                             }
@@ -1348,9 +1348,9 @@ def create_app() -> FastAPI:
                         text: "<b>[Quote Received]</b><br>Best fabrication quote:<br>• Price: Rs. 350 / unit<br>• Delivery: 7 days<br><br>Reply with <b>Confirm</b> to approve fabrication start. ⚙️",
                         activeNodes: ["node-run", "node-wa", "node-buyer"],
                         payload: {
-                            action: "send_whatsapp_interactive",
+                            action: "send_whatsapp_message",
                             recipient: "919876543210",
-                            interactive_parameters: {
+                            message_parameters: {
                                 body: "Best fabrication quote:\\n• Price: Rs. 350 / unit\\n• Delivery: 7 days",
                                 button: "Confirm"
                             }
