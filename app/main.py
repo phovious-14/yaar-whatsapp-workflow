@@ -192,6 +192,47 @@ def create_app() -> FastAPI:
             }
         }
 
+        .live-agent-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.5rem;
+            background: rgba(37, 211, 102, 0.08);
+            border: 1px solid rgba(37, 211, 102, 0.2);
+            color: #25D366;
+            padding: 0.4rem 1.1rem;
+            border-radius: 9999px;
+            font-size: 0.8rem;
+            font-weight: 700;
+            margin-bottom: 1.25rem;
+            text-transform: uppercase;
+            letter-spacing: 0.75px;
+            box-shadow: 0 4px 12px rgba(37, 211, 102, 0.08);
+        }
+
+        .live-pulse {
+            width: 8px;
+            height: 8px;
+            background-color: #25D366;
+            border-radius: 50%;
+            box-shadow: 0 0 0 0 rgba(37, 211, 102, 0.7);
+            animation: pulse-green 1.6s infinite;
+        }
+
+        @keyframes pulse-green {
+            0% {
+                transform: scale(0.95);
+                box-shadow: 0 0 0 0 rgba(37, 211, 102, 0.7);
+            }
+            70% {
+                transform: scale(1);
+                box-shadow: 0 0 0 8px rgba(37, 211, 102, 0);
+            }
+            100% {
+                transform: scale(0.95);
+                box-shadow: 0 0 0 0 rgba(37, 211, 102, 0);
+            }
+        }
+
         main {
             flex-grow: 1;
             max-width: 1300px;
@@ -961,6 +1002,10 @@ def create_app() -> FastAPI:
 
     <main>
         <div class="hero">
+            <div class="live-agent-badge">
+                <span class="live-pulse"></span>
+                Yaar Sourcing Agent is Live on WhatsApp
+            </div>
             <h1>Yaar Sourcing Agent - Backend Gateway</h1>
             <p>This serverless API service operates the Meta Webhook pipeline, database schemas, and AI agent execution for Yaar B2B sourcing pilot. It processes informal messages over WhatsApp, builds structured RFQs, matches verified suppliers, and gathers quotes in minutes.</p>
             
