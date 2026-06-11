@@ -4,8 +4,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agentic.adk_adapter import load_google_adk_agent_class
-from app.agentic.spec_templates import MissingSpecPlan, ProductTemplate, get_product_spec_catalog, ProductSpecCatalog
+from app.agentic.adk_adapter import load_google_adk_agent_class, is_live_agent_enabled, run_adk_agent
+from app.agentic.spec_templates import MissingSpecPlan, ProductTemplate, ProductSpecCatalog
 from app.core.config import settings
 
 
@@ -58,8 +58,8 @@ Do not promise stock, price, delivery, or supplier availability.
 
 class InquiryExtractorAgent:
     # Deterministic fallback extractor plus ADK factory for the future Gemini call.
-    def __init__(self) -> None:
-        self.catalog = get_product_spec_catalog()
+    def __init__(self, catalog: ProductSpecCatalog | None = None) -> None:
+        self.catalog = catalog or ProductSpecCatalog.from_templates([])
 
     async def _get_catalog(self, session: AsyncSession | None = None) -> ProductSpecCatalog:
         if session:
@@ -73,6 +73,18 @@ class InquiryExtractorAgent:
         catalog = await self._get_catalog(session)
         extraction = await self.extract(request, session)
         template = catalog.identify(request.raw_message, extraction.product_key or extraction.product_name)
+        
+        product_key = extraction.product_key
+        if not product_key and extraction.product_name:
+            product_key = re.sub(r"[^a-z0-9_]", "", extraction.product_name.lower().replace(" ", "_"))
+
+        if not template and product_key and session:
+            # Fallback to research agent to research this new product key dynamically!
+            from app.agentic.research_agent import HardwareResearchAgent
+            research = HardwareResearchAgent()
+            template = await research.get_specification(session, product_key)
+            catalog = await self._get_catalog(session)
+
         missing_plan = catalog.plan_missing_specs(template, extraction.structured_json) if template else None
         return InquiryIntakePlan(
             extraction=extraction,
@@ -85,6 +97,49 @@ class InquiryExtractorAgent:
         raw = request.raw_message.strip()
         catalog = await self._get_catalog(session)
         template = catalog.identify(raw)
+
+        if is_live_agent_enabled():
+            try:
+                if template:
+                    # Parameterized extraction instruction based on catalog template fields
+                    instruction = (
+                        f"You are Yaar's industrial hardware inquiry extractor.\n"
+                        f"Extract facts present in the buyer message for the product: {template.label}.\n"
+                        f"Extract the following specification fields into `structured_json`:\n"
+                    )
+                    for field in template.fields:
+                        instruction += f"- {field.key}: {field.label}. {field.question} (Options: {field.options})\n"
+                    
+                    instruction += (
+                        "\nReturn strict JSON matching the schema InquiryExtractionOutput. "
+                        "Put the extracted specifications inside `structured_json`. "
+                        "Fill product_category, product_key, and product_name fields exactly as: "
+                        f"product_category='{template.category_key}', product_key='{template.product_key}', product_name='{template.label}'. "
+                        "Confidence should be high (e.g., 0.95), and needs_human_review should be False."
+                    )
+                else:
+                    # General extraction instruction for new/unknown product
+                    instruction = (
+                        "You are Yaar's industrial hardware inquiry extractor.\n"
+                        "Identify the product name (e.g. 'Hydraulic Jacks') and suggest a snake_case key (e.g. 'hydraulic_jacks') "
+                        "for the product under `product_name` and `product_key`.\n"
+                        "Extract any specifications (like quantity, location, urgency, or other attributes) into `structured_json`.\n"
+                        "Return strict JSON matching the schema InquiryExtractionOutput."
+                    )
+
+                Agent = load_google_adk_agent_class()
+                agent = Agent(
+                    name="yaar_inquiry_extractor",
+                    model=settings.gemini_model,
+                    instruction=instruction,
+                    output_schema=InquiryExtractionOutput,
+                )
+                extracted_output = await run_adk_agent(agent, raw)
+                if extracted_output:
+                    return extracted_output
+            except Exception:
+                pass
+
         structured: dict[str, Any] = {}
         if template:
             structured.update(self._extract_template_fields(raw, template))

@@ -1,10 +1,11 @@
+import asyncio
 from app.agentic.actions import InquiryState
 from app.agentic.router_agent import MessageIntent, MessageRouterAgent, RouterAgentInput, ROUTER_INSTRUCTION
 
 
 def classify(message_text: str, **kwargs) -> MessageIntent:
     request = RouterAgentInput(message_text=message_text, **kwargs)
-    return MessageRouterAgent().classify(request).intent
+    return asyncio.run(MessageRouterAgent().classify(request)).intent
 
 
 def test_router_detects_greeting() -> None:
@@ -50,13 +51,13 @@ def test_router_detects_clarification_answer_in_missing_specs_state() -> None:
 def test_router_treats_media_as_possible_inquiry() -> None:
     request = RouterAgentInput(message_type="image", message_text=None)
 
-    output = MessageRouterAgent().classify(request)
+    output = asyncio.run(MessageRouterAgent().classify(request))
 
     assert output.intent == MessageIntent.new_inquiry
 
 
 def test_router_returns_unknown_for_low_signal_text() -> None:
-    output = MessageRouterAgent().classify(RouterAgentInput(message_text="ok"))
+    output = asyncio.run(MessageRouterAgent().classify(RouterAgentInput(message_text="ok")))
 
     assert output.intent == MessageIntent.unknown
     assert output.confidence < 0.5

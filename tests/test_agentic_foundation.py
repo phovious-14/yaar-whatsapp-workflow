@@ -6,6 +6,29 @@ from app.agentic.schemas import AgentContext
 from app.core.config import settings
 
 
+def get_test_screws_template():
+    from app.agentic.spec_templates import ProductTemplate, SpecField
+    return ProductTemplate(
+        category_key="fasteners",
+        product_key="screws",
+        label="Screws",
+        aliases=["screw", "screws", "fastener screw"],
+        required_fields=["subcategory", "diameter", "length", "material", "quantity"],
+        optional_fields=["head_type", "drive_type", "finish", "thread_type", "standard", "application", "packing_qty", "brand"],
+        fields=[
+            SpecField(key="subcategory", label="Screw Type", question="What type of screw do you need?", options=["Wood Screw", "Machine Screw", "Self Tapping Screw", "Self Drilling Screw", "Drywall Screw", "Chipboard Screw", "Concrete Screw", "Roofing Screw", "Lag Screw", "Security Screw", "Sheet Metal Screw", "Set Screw"]),
+            SpecField(key="diameter", label="Diameter / Size", question="What screw diameter or size do you need?", options=["M1", "M1.2", "M1.6", "M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "6", "8", "10", "12", "14"]),
+            SpecField(key="length", label="Length", question="What screw length do you need?", options=["4mm", "6mm", "8mm", "10mm", "12mm", "16mm", "20mm", "25mm", "30mm", "40mm", "50mm", "60mm", "75mm", "100mm", "150mm", "200mm"]),
+            SpecField(key="material", label="Material", question="Which screw material do you need?", options=["Mild Steel", "Carbon Steel", "SS201", "SS304", "SS316", "Brass", "Copper", "Aluminum", "Titanium", "Nylon"]),
+            SpecField(key="head_type", label="Head Type", question="Which head type should suppliers quote?", options=["Flat Head", "Pan Head", "Round Head", "Hex Head", "Button Head", "Truss Head", "Oval Head", "Socket Cap Head", "Countersunk", "Bugle Head", "Wafer Head", "Flange Head"]),
+            SpecField(key="drive_type", label="Drive Type", question="Which drive type do you need?", options=["Phillips", "Slotted", "Pozidriv", "Torx", "Allen", "Square", "Tri-Wing", "Security Torx"]),
+            SpecField(key="finish", label="Finish / Coating", question="What finish or coating do you need?", options=["Zinc Plated", "Hot Dip Galvanized", "Black Oxide", "Nickel Plated", "Chrome Plated", "Phosphate Coated", "Ruspert Coated", "Plain Finish"]),
+            SpecField(key="thread_type", label="Thread Type", question="Which thread type do you need?", options=["Fully Threaded", "Partially Threaded", "Fine Thread", "Coarse Thread", "Twin Thread", "High-Low Thread"]),
+            SpecField(key="quantity", label="Quantity", question="How many pieces do you need?", options=[])
+        ]
+    )
+
+
 def test_missing_specs_blocks_supplier_routing() -> None:
     assert is_action_allowed(InquiryState.missing_specs, AgentAction.ask_missing_spec)
     assert not is_action_allowed(InquiryState.missing_specs, AgentAction.route_inquiry_to_suppliers)
@@ -28,7 +51,7 @@ def test_runtime_is_inactive_when_feature_flag_off(monkeypatch) -> None:
     runtime = AgenticWorkflowRuntime()
     context = AgentContext(phone_e164="919999999999", current_state=InquiryState.registered)
 
-    result = asyncio.run(runtime.run(context, "Need bolts"))
+    result = asyncio.run(runtime.run(context, "Need screws"))
 
     assert result.handled is False
     assert result.observations == []
@@ -39,7 +62,7 @@ def test_runtime_uses_state_machine_when_feature_flag_on(monkeypatch) -> None:
     runtime = AgenticWorkflowRuntime()
     context = AgentContext(phone_e164="919999999999", current_state=InquiryState.closed)
 
-    result = asyncio.run(runtime.run(context, "Need bolts"))
+    result = asyncio.run(runtime.run(context, "Need screws"))
 
     assert result.handled is True
     assert result.observations[0].status == "blocked"
@@ -48,24 +71,30 @@ def test_runtime_uses_state_machine_when_feature_flag_on(monkeypatch) -> None:
 
 def test_runtime_includes_router_observation_when_enabled(monkeypatch) -> None:
     monkeypatch.setattr(settings, "agentic_workflow_enabled", True)
-    runtime = AgenticWorkflowRuntime()
+    from app.agentic.inquiry_extractor import InquiryExtractorAgent
+    from app.agentic.spec_templates import ProductSpecCatalog
+    extractor = InquiryExtractorAgent(catalog=ProductSpecCatalog.from_templates([get_test_screws_template()]))
+    runtime = AgenticWorkflowRuntime(inquiry_extractor=extractor)
     context = AgentContext(phone_e164="919999999999", current_state=InquiryState.registered)
 
-    result = asyncio.run(runtime.run(context, "Need M8 bolts 500 pcs"))
+    result = asyncio.run(runtime.run(context, "Need Machine Screw M6 SS304 500 pcs"))
 
     assert result.handled is True
     assert result.observations[0].output_json["router"]["intent"] == "new_inquiry"
-    assert result.observations[0].output_json["inquiry_intake"]["extraction"]["product_key"] == "bolts"
+    assert result.observations[0].output_json["inquiry_intake"]["extraction"]["product_key"] == "screws"
     assert result.observations[0].output_json["inquiry_intake"]["missing_spec_plan"]["next_field"] == "length"
     assert "supplier_matches" not in result.observations[0].output_json
 
 
 def test_runtime_marks_supplier_matching_as_db_required_for_ready_inquiry(monkeypatch) -> None:
     monkeypatch.setattr(settings, "agentic_workflow_enabled", True)
-    runtime = AgenticWorkflowRuntime()
+    from app.agentic.inquiry_extractor import InquiryExtractorAgent
+    from app.agentic.spec_templates import ProductSpecCatalog
+    extractor = InquiryExtractorAgent(catalog=ProductSpecCatalog.from_templates([get_test_screws_template()]))
+    runtime = AgenticWorkflowRuntime(inquiry_extractor=extractor)
     context = AgentContext(phone_e164="919999999999", current_state=InquiryState.registered)
 
-    result = asyncio.run(runtime.run(context, "Need M8 x 40 SS304 bolts 500 pcs near Odhav"))
+    result = asyncio.run(runtime.run(context, "Need Machine Screw M6 x 25 SS304 500 pcs near Odhav"))
 
     assert result.handled is True
     supplier_matching = result.observations[0].output_json["supplier_matching"]
@@ -178,10 +207,7 @@ def test_research_agent_get_specification_cached() -> None:
         ]
     )
 
-    session.execute.side_effect = [
-        MagicMock(scalar=lambda: 1),  # count call
-        MagicMock(scalar_one_or_none=lambda: mock_row)  # get_specification call
-    ]
+    session.execute.return_value = MagicMock(scalar_one_or_none=lambda: mock_row)
 
     spec = asyncio.run(agent.get_specification(session, "bolts"))
     assert spec is not None

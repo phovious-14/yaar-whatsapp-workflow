@@ -50,7 +50,7 @@ class AgenticWorkflowRuntime:
         if not settings.agentic_workflow_enabled:
             return RuntimeResult(handled=False, observations=[])
 
-        routed = self.router.classify(
+        routed = await self.router.classify(
             RouterAgentInput(
                 message_text=message_text,
                 role=context.role,
@@ -82,7 +82,7 @@ class AgenticWorkflowRuntime:
                     "reason": "Live supplier matching uses verified supplier rows, GPS radius, and load limits in WorkflowOrchestrator.",
                 }
         if message_text and routed.intent == MessageIntent.supplier_quote_response:
-            quote_parse = self.quote_parser.parse(
+            quote_parse = await self.quote_parser.parse(
                 SupplierQuoteParseInput(
                     inquiry_id=context.active_inquiry_id or "unknown",
                     supplier_id=context.metadata.get("supplier_id") or context.phone_e164,
@@ -111,7 +111,7 @@ class AgenticWorkflowRuntime:
                         supplier_label=context.metadata.get("supplier_label"),
                     )
                 )
-                quote_summary = self.quote_summarizer.summarize(
+                quote_summary = await self.quote_summarizer.summarize(
                     BuyerQuoteSummaryInput(
                         inquiry_id=context.active_inquiry_id or "unknown",
                         product_label=context.metadata.get("product_label"),

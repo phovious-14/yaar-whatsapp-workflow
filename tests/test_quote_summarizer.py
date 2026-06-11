@@ -1,3 +1,4 @@
+import asyncio
 from app.agentic.quote_parser import QuoteAvailability, QuoteResponseType
 from app.agentic.quote_summarizer import BuyerQuoteSummaryInput, BuyerQuoteSummarizerAgent, ParsedSupplierQuote
 
@@ -5,7 +6,7 @@ from app.agentic.quote_summarizer import BuyerQuoteSummaryInput, BuyerQuoteSumma
 def test_quote_summarizer_picks_cheapest_and_fastest_separately() -> None:
     summarizer = BuyerQuoteSummarizerAgent()
 
-    summary = summarizer.summarize(
+    summary = asyncio.run(summarizer.summarize(
         BuyerQuoteSummaryInput(
             inquiry_id="YQ-1",
             product_label="bolts",
@@ -46,7 +47,7 @@ def test_quote_summarizer_picks_cheapest_and_fastest_separately() -> None:
                 ),
             ],
         )
-    )
+    ))
 
     assert summary.cheapest_option_number == 1
     assert summary.fastest_option_number == 3
@@ -59,7 +60,7 @@ def test_quote_summarizer_picks_cheapest_and_fastest_separately() -> None:
 def test_quote_summarizer_masks_supplier_identity_by_default() -> None:
     summarizer = BuyerQuoteSummarizerAgent()
 
-    summary = summarizer.summarize(
+    summary = asyncio.run(summarizer.summarize(
         BuyerQuoteSummaryInput(
             inquiry_id="YQ-1",
             product_label="bolts",
@@ -76,7 +77,7 @@ def test_quote_summarizer_masks_supplier_identity_by_default() -> None:
                 )
             ],
         )
-    )
+    ))
 
     assert summary.options[0].supplier_label == "Option 1"
     assert "Jay Ambe" not in summary.summary_text
@@ -85,7 +86,7 @@ def test_quote_summarizer_masks_supplier_identity_by_default() -> None:
 def test_quote_summarizer_can_include_supplier_identity_when_allowed() -> None:
     summarizer = BuyerQuoteSummarizerAgent()
 
-    summary = summarizer.summarize(
+    summary = asyncio.run(summarizer.summarize(
         BuyerQuoteSummaryInput(
             inquiry_id="YQ-1",
             include_supplier_identity=True,
@@ -102,7 +103,7 @@ def test_quote_summarizer_can_include_supplier_identity_when_allowed() -> None:
                 )
             ],
         )
-    )
+    ))
 
     assert summary.options[0].supplier_label == "Jay Ambe Fasteners"
 
@@ -110,7 +111,7 @@ def test_quote_summarizer_can_include_supplier_identity_when_allowed() -> None:
 def test_quote_summarizer_counts_rejections_and_no_stock() -> None:
     summarizer = BuyerQuoteSummarizerAgent()
 
-    summary = summarizer.summarize(
+    summary = asyncio.run(summarizer.summarize(
         BuyerQuoteSummaryInput(
             inquiry_id="YQ-1",
             product_label="bolts",
@@ -124,7 +125,7 @@ def test_quote_summarizer_counts_rejections_and_no_stock() -> None:
                 ),
             ],
         )
-    )
+    ))
 
     assert summary.options == []
     assert summary.rejected_count == 1

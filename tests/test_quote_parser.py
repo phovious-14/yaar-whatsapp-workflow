@@ -1,3 +1,4 @@
+import asyncio
 from app.agentic.quote_parser import (
     QuoteAvailability,
     QuoteResponseType,
@@ -9,13 +10,13 @@ from app.agentic.quote_parser import (
 def test_quote_parser_extracts_complete_supplier_quote() -> None:
     parser = SupplierQuoteParserAgent()
 
-    output = parser.parse(
+    output = asyncio.run(parser.parse(
         SupplierQuoteParseInput(
             inquiry_id="inq-1",
             supplier_id="sup-1",
             raw_reply="Rs 10 per pc, ready stock 500 pcs, ETA today, MOQ 100",
         )
-    )
+    ))
 
     assert output.response_type == QuoteResponseType.quote
     assert output.price == 10
@@ -33,13 +34,13 @@ def test_quote_parser_extracts_complete_supplier_quote() -> None:
 def test_quote_parser_marks_short_quote_as_incomplete() -> None:
     parser = SupplierQuoteParserAgent()
 
-    output = parser.parse(
+    output = asyncio.run(parser.parse(
         SupplierQuoteParseInput(
             inquiry_id="inq-1",
             supplier_id="sup-1",
             raw_reply="10 rs per pcs today",
         )
-    )
+    ))
 
     assert output.response_type == QuoteResponseType.quote
     assert output.price == 10
@@ -52,13 +53,13 @@ def test_quote_parser_marks_short_quote_as_incomplete() -> None:
 def test_quote_parser_handles_no_stock_without_clarification() -> None:
     parser = SupplierQuoteParserAgent()
 
-    output = parser.parse(
+    output = asyncio.run(parser.parse(
         SupplierQuoteParseInput(
             inquiry_id="inq-1",
             supplier_id="sup-1",
             raw_reply="No stock right now",
         )
-    )
+    ))
 
     assert output.response_type == QuoteResponseType.no_stock
     assert output.availability == QuoteAvailability.no_stock
@@ -69,13 +70,13 @@ def test_quote_parser_handles_no_stock_without_clarification() -> None:
 def test_quote_parser_handles_rejection() -> None:
     parser = SupplierQuoteParserAgent()
 
-    output = parser.parse(
+    output = asyncio.run(parser.parse(
         SupplierQuoteParseInput(
             inquiry_id="inq-1",
             supplier_id="sup-1",
             raw_reply="Cannot quote this item",
         )
-    )
+    ))
 
     assert output.response_type == QuoteResponseType.reject
     assert output.price is None
@@ -85,13 +86,13 @@ def test_quote_parser_handles_rejection() -> None:
 def test_quote_parser_handles_gujarati_no_stock_hint() -> None:
     parser = SupplierQuoteParserAgent()
 
-    output = parser.parse(
+    output = asyncio.run(parser.parse(
         SupplierQuoteParseInput(
             inquiry_id="inq-1",
             supplier_id="sup-1",
             raw_reply="stock nathi",
         )
-    )
+    ))
 
     assert output.response_type == QuoteResponseType.no_stock
     assert output.availability == QuoteAvailability.no_stock

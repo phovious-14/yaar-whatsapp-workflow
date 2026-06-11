@@ -4,7 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.agentic.adk_adapter import load_google_adk_agent_class
+from app.agentic.adk_adapter import load_google_adk_agent_class, is_live_agent_enabled, run_adk_agent
 from app.core.config import settings
 
 
@@ -79,9 +79,18 @@ Rules:
 
 class SupplierQuoteParserAgent:
     # Deterministic fallback parser plus ADK factory for future Gemini calls.
-    def parse(self, request: SupplierQuoteParseInput) -> SupplierQuoteParseOutput:
+    async def parse(self, request: SupplierQuoteParseInput) -> SupplierQuoteParseOutput:
         raw = request.raw_reply.strip()
         normalized = raw.lower()
+
+        if is_live_agent_enabled():
+            try:
+                adk_agent = self.create_adk_agent()
+                parsed_output = await run_adk_agent(adk_agent, raw)
+                if parsed_output:
+                    return parsed_output
+            except Exception:
+                pass
 
         response_type = self._response_type(normalized)
         price = self._extract_price(normalized)

@@ -2,7 +2,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.agentic.adk_adapter import load_google_adk_agent_class
+from app.agentic.adk_adapter import load_google_adk_agent_class, is_live_agent_enabled, run_adk_agent
 from app.agentic.quote_parser import QuoteAvailability, QuoteResponseType
 from app.core.config import settings
 
@@ -74,7 +74,21 @@ Rules:
 
 class BuyerQuoteSummarizerAgent:
     # Deterministic summarizer plus ADK factory for future natural language polishing.
-    def summarize(self, request: BuyerQuoteSummaryInput) -> BuyerQuoteSummaryOutput:
+    async def summarize(self, request: BuyerQuoteSummaryInput) -> BuyerQuoteSummaryOutput:
+        if is_live_agent_enabled():
+            try:
+                adk_agent = self.create_adk_agent()
+                # Run the summarizer agent by passing a description of the input quotes.
+                summary_prompt = f"Inquiry ID: {request.inquiry_id}\nProduct: {request.product_label or 'unknown'}\nQuotes:\n"
+                for idx, q in enumerate(request.quotes, start=1):
+                    summary_prompt += f"{idx}. Supplier: {q.supplier_label or 'unknown'}, Price: {q.price} {q.currency}, Availability: {q.availability}, ETA: {q.eta_text}, MOQ: {q.minimum_order_qty}, Notes: {q.notes}\n"
+                
+                summarized_output = await run_adk_agent(adk_agent, summary_prompt)
+                if summarized_output:
+                    return summarized_output
+            except Exception:
+                pass
+
         usable_quotes = [quote for quote in request.quotes if quote.response_type == QuoteResponseType.quote]
         rejected_count = sum(1 for quote in request.quotes if quote.response_type == QuoteResponseType.reject)
         no_stock_count = sum(1 for quote in request.quotes if quote.response_type == QuoteResponseType.no_stock)

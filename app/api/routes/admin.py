@@ -397,6 +397,65 @@ async def update_inquiry_fields(
     await session.commit()
     return {"status": "success", "inquiry": {"id": inquiry.id, "status": inquiry.status, "structured_json": inquiry.structured_json}}
 
+
+@router.post("/admin/api/inquiries/{id}/approve-feedback-spec")
+async def approve_feedback_spec(
+    id: str,
+    data: dict,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth)
+):
+    inquiry = await session.get(Inquiry, id)
+    if not inquiry:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+        
+    spec_key = data.get("spec_key")
+    if not spec_key:
+        raise HTTPException(status_code=400, detail="Specification key not provided")
+        
+    product_key = (inquiry.metadata_json or {}).get("product_key")
+    if not product_key:
+        raise HTTPException(status_code=400, detail="Product key not found in inquiry metadata")
+        
+    from app.models.product_spec import ProductSpecification
+    stmt = select(ProductSpecification).where(ProductSpecification.product_key == product_key)
+    res = await session.execute(stmt)
+    row = res.scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=404, detail="Product specification template not found")
+        
+    required = list(row.required_fields or [])
+    optional = list(row.optional_fields or [])
+    fields = list(row.fields or [])
+    
+    if spec_key not in required and spec_key not in optional:
+        optional.append(spec_key)
+        label = spec_key.replace("_", " ").title()
+        fields.append({
+            "key": spec_key,
+            "label": label,
+            "question": f"What {label.lower()} do you need?",
+            "options": []
+        })
+        row.optional_fields = optional
+        row.fields = fields
+        from sqlalchemy.orm.attributes import flag_modified
+        flag_modified(row, "optional_fields")
+        flag_modified(row, "fields")
+        
+    inquiry_meta = dict(inquiry.metadata_json or {})
+    feedback_specs = inquiry_meta.get("feedback_specs", {})
+    if spec_key in feedback_specs or "custom_spec" in feedback_specs or spec_key == "custom_spec":
+        inquiry_meta["feedback_approved"] = True
+        inquiry_meta["feedback_approved_spec_keys"] = inquiry_meta.get("feedback_approved_spec_keys", []) + [spec_key]
+        inquiry.metadata_json = inquiry_meta
+        from sqlalchemy.orm.attributes import flag_modified
+        flag_modified(inquiry, "metadata_json")
+        
+    await session.commit()
+    return {"status": "success", "message": f"Feedback specification '{spec_key}' approved and added to catalog for product '{product_key}'."}
+
+
 @router.post("/admin/api/inquiries/{id}/route-suppliers")
 async def route_suppliers(
     id: str,

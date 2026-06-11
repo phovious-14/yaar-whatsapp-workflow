@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha1
@@ -157,7 +158,7 @@ class WorkflowOrchestrator:
             return await self._handle_supplier_reply(session, user, conversation, message)
 
         # The router keeps production behavior extensible without hard-coding every phrase.
-        routed = self.router.classify(
+        routed = await self.router.classify(
             RouterAgentInput(
                 message_text=message.get("body_text"),
                 interactive_id=message.get("interactive_id"),
@@ -522,6 +523,16 @@ class WorkflowOrchestrator:
         if not intake_plan.ready_to_route:
             return self._missing_spec_response(intake_plan)
 
+        if not (conversation.metadata_json or {}).get("feedback_prompted"):
+            conversation.metadata_json = {
+                "feedback_prompted": True,
+                "awaiting_feedback_spec": True,
+            }
+            conversation.current_state = InquiryStatus.missing_specs.value
+            inquiry.status = InquiryStatus.missing_specs
+            await session.flush()
+            return self._feedback_spec_response()
+
         return self._confirmation_response(conversation, inquiry)
 
     async def _apply_missing_spec_answer(
@@ -533,8 +544,44 @@ class WorkflowOrchestrator:
         inquiry: Inquiry,
         answer: str,
     ) -> WorkflowResult:
-        # Store the answer against the last requested spec and re-run missing-field planning.
         metadata = conversation.metadata_json or {}
+        if metadata.get("awaiting_feedback_spec"):
+            answer_clean = answer.strip()
+            answer_lower = answer_clean.lower()
+            is_skip = answer_lower in {"skip", "no", "none"} or answer_lower == "feedback_skip"
+            
+            if not is_skip:
+                spec_key, spec_val = None, None
+                if ":" in answer_clean:
+                    parts = answer_clean.split(":", 1)
+                    k = parts[0].strip().lower().replace(" ", "_")
+                    v = parts[1].strip()
+                    if len(k) < 30 and re.match(r"^[a-z0-9_]+$", k):
+                        spec_key, spec_val = k, v
+                
+                if not spec_key:
+                    spec_key = "custom_spec"
+                    spec_val = answer_clean
+                
+                # Save to structured_json
+                structured = dict(inquiry.structured_json or {})
+                structured[spec_key] = spec_val
+                inquiry.structured_json = structured
+                
+                # Save to feedback_specs in inquiry metadata
+                inquiry_meta = dict(inquiry.metadata_json or {})
+                feedback_specs = inquiry_meta.get("feedback_specs", {})
+                feedback_specs[spec_key] = spec_val
+                inquiry_meta["feedback_specs"] = feedback_specs
+                inquiry.metadata_json = inquiry_meta
+                
+            inquiry.status = InquiryStatus.ready_to_route
+            conversation.current_state = InquiryStatus.ready_to_route.value
+            conversation.metadata_json = {}
+            await session.flush()
+            return self._confirmation_response(conversation, inquiry)
+
+        # Store the answer against the last requested spec and re-run missing-field planning.
         field_key = metadata.get("next_field")
         if not field_key:
             inquiry.status = InquiryStatus.human_review
@@ -588,6 +635,17 @@ class WorkflowOrchestrator:
                 "attempts": attempts,
             }
             return self._missing_spec_response_from_plan(missing_plan.question, missing_plan.next_label, missing_plan.options)
+
+        if not conversation.metadata_json.get("feedback_prompted"):
+            conversation.metadata_json = {
+                **(conversation.metadata_json or {}),
+                "feedback_prompted": True,
+                "awaiting_feedback_spec": True,
+            }
+            inquiry.status = InquiryStatus.missing_specs
+            conversation.current_state = InquiryStatus.missing_specs.value
+            await session.flush()
+            return self._feedback_spec_response()
 
         inquiry.status = InquiryStatus.ready_to_route
         conversation.current_state = InquiryStatus.ready_to_route.value
@@ -776,7 +834,7 @@ class WorkflowOrchestrator:
         if raw_reply.strip().lower() in {"quote", "we have"}:
             return await self._send_supplier_quote_options(session, user, conversation, inquiry)
 
-        parsed = self.quote_parser.parse(
+        parsed = await self.quote_parser.parse(
             SupplierQuoteParseInput(
                 inquiry_id=self._inquiry_code(inquiry),
                 supplier_id=supplier.id,
@@ -980,7 +1038,7 @@ class WorkflowOrchestrator:
             )
             for quote, supplier in quote_rows
         ]
-        summary = self.quote_summarizer.summarize(
+        summary = await self.quote_summarizer.summarize(
             BuyerQuoteSummaryInput(
                 inquiry_id=self._inquiry_code(inquiry),
                 product_label=inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key"),
@@ -1249,6 +1307,17 @@ class WorkflowOrchestrator:
                 response_interaction=OutboundInteraction(body=body, rows=rows, list_button_text=(label or "Choose")[:20]),
             )
         return WorkflowResult(handled=True, response_text=body)
+
+    def _feedback_spec_response(self) -> WorkflowResult:
+        body = (
+            "Is there any other custom specification you would like to add that you feel is missing from Yaar's side?\n\n"
+            "If yes, reply with key: value (e.g. finish: zinc plated). Otherwise, click/type Skip to proceed."
+        )
+        buttons = [ReplyButton(id="feedback_skip", title="Skip")]
+        return WorkflowResult(
+            handled=True,
+            response_interaction=OutboundInteraction(body=body, buttons=buttons),
+        )
 
     def _supplier_inquiry_text(self, inquiry: Inquiry) -> str:
         # Supplier prompt includes the inquiry code because replies must map back cleanly.
@@ -1637,7 +1706,7 @@ class WorkflowOrchestrator:
             return WorkflowResult(handled=True, response_text="This Yaar request is no longer available.")
 
         if action == "nostock":
-            parsed = self.quote_parser.parse(
+            parsed = await self.quote_parser.parse(
                 SupplierQuoteParseInput(
                     inquiry_id=code,
                     supplier_id=supplier.id,
@@ -1655,7 +1724,7 @@ class WorkflowOrchestrator:
             )
 
         if action == "reject":
-            parsed = self.quote_parser.parse(
+            parsed = await self.quote_parser.parse(
                 SupplierQuoteParseInput(
                     inquiry_id=code,
                     supplier_id=supplier.id,
@@ -1734,7 +1803,7 @@ class WorkflowOrchestrator:
         else:
             raw_reply = f"{code} Rs {text}"
 
-        parsed = self.quote_parser.parse(
+        parsed = await self.quote_parser.parse(
             SupplierQuoteParseInput(
                 inquiry_id=code,
                 supplier_id=supplier.id,

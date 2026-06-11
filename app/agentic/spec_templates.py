@@ -1,13 +1,7 @@
-import json
 import re
-from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
-
-
-TEMPLATE_PATH = Path(__file__).resolve().parents[1] / "data" / "product_spec_templates.json"
 
 
 class SpecField(BaseModel):
@@ -46,15 +40,12 @@ class MissingSpecPlan(BaseModel):
 
 class ProductSpecCatalog:
     # Catalog-backed helper for product identification and required-field planning.
-    def __init__(self, data: dict[str, Any]) -> None:
-        self.data = data
-        self._templates = self._load_templates(data)
+    def __init__(self, templates: list[ProductTemplate]) -> None:
+        self._templates = templates
 
     @classmethod
     def from_templates(cls, templates: list[ProductTemplate]) -> "ProductSpecCatalog":
-        catalog = cls({"categories": {}})
-        catalog._templates = templates
-        return catalog
+        return cls(templates)
 
     def identify(self, text: str | None, product_hint: str | None = None) -> ProductTemplate | None:
         haystack = f"{product_hint or ''} {text or ''}".lower()
@@ -92,23 +83,6 @@ class ProductSpecCatalog:
                 return template
         return None
 
-    def _load_templates(self, data: dict[str, Any]) -> list[ProductTemplate]:
-        templates: list[ProductTemplate] = []
-        for category_key, category in data.get("categories", {}).items():
-            for product_key, product in category.get("products", {}).items():
-                templates.append(
-                    ProductTemplate(
-                        category_key=category_key,
-                        product_key=product_key,
-                        label=product["label"],
-                        aliases=product.get("aliases", []),
-                        required_fields=product.get("required_fields", []),
-                        optional_fields=product.get("optional_fields", []),
-                        fields=[SpecField.model_validate(field) for field in product.get("fields", [])],
-                    )
-                )
-        return templates
-
     def _score_template(self, haystack: str, template: ProductTemplate) -> int:
         score = 0
         terms = [template.product_key, template.label, *template.aliases]
@@ -120,9 +94,3 @@ class ProductSpecCatalog:
 
     def _is_missing(self, value: Any) -> bool:
         return value is None or value == "" or value == [] or value == {} or str(value).lower() in {"unknown", "not specified"}
-
-
-@lru_cache
-def get_product_spec_catalog() -> ProductSpecCatalog:
-    with TEMPLATE_PATH.open("r", encoding="utf-8") as handle:
-        return ProductSpecCatalog(json.load(handle))

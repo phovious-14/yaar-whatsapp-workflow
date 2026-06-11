@@ -1,32 +1,20 @@
-from sqlalchemy import select, func
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.agentic.adk_adapter import is_live_agent_enabled, load_google_adk_agent_class
-from app.agentic.spec_templates import get_product_spec_catalog, ProductTemplate, SpecField
+from app.agentic.adk_adapter import is_live_agent_enabled, load_google_adk_agent_class, run_adk_agent
+from app.agentic.spec_templates import ProductTemplate, SpecField
 from app.models.product_spec import ProductSpecification
 from app.core.config import settings
 
+from pydantic import BaseModel, Field
 
-async def seed_product_specifications_if_empty(session: AsyncSession) -> None:
-    # Seeds the database specifications from the JSON file if no records exist.
-    count_stmt = select(func.count()).select_from(ProductSpecification)
-    count_result = await session.execute(count_stmt)
-    count = count_result.scalar()
-    if count == 0:
-        catalog = get_product_spec_catalog()
-        for template in catalog._templates:
-            row = ProductSpecification(
-                category_key=template.category_key,
-                product_key=template.product_key,
-                product_name=template.label,
-                aliases=template.aliases,
-                required_fields=template.required_fields,
-                optional_fields=template.optional_fields,
-                fields=[f.model_dump() for f in template.fields]
-            )
-            session.add(row)
-        await session.flush()
+class ResearchSpecificationOutput(BaseModel):
+    product_name: str = Field(description="Display label/name for the product, e.g., Hydraulic Jacks")
+    aliases: list[str] = Field(default_factory=list, description="Common aliases or singular/plural names")
+    required_fields: list[str] = Field(default_factory=list, description="Keys of required fields that are absolutely necessary to identify/source the product")
+    optional_fields: list[str] = Field(default_factory=list, description="Keys of optional fields")
+    fields: list[SpecField] = Field(default_factory=list, description="Definitions for each field key, including key, label, question, and optional list of common options")
 
 
 class HardwareResearchAgent:
@@ -34,8 +22,6 @@ class HardwareResearchAgent:
         pass
 
     async def get_specification(self, session: AsyncSession, product_key: str) -> ProductTemplate | None:
-        await seed_product_specifications_if_empty(session)
-
         stmt = select(ProductSpecification).where(ProductSpecification.product_key == product_key)
         res = await session.execute(stmt)
         row = res.scalar_one_or_none()
@@ -54,8 +40,6 @@ class HardwareResearchAgent:
         return await self._research_new_product_spec(session, product_key)
 
     async def get_all_specifications(self, session: AsyncSession) -> list[ProductTemplate]:
-        await seed_product_specifications_if_empty(session)
-
         stmt = select(ProductSpecification)
         res = await session.execute(stmt)
         rows = res.scalars().all()
@@ -183,14 +167,39 @@ class HardwareResearchAgent:
                     name="hardware_spec_research_agent",
                     model=settings.gemini_model,
                     instruction=(
-                        "You are an industrial hardware and tools research agent. "
-                        "Identify the required specifications for the hardware/tool category. "
-                        "Return strict JSON matching the schema of required fields and field metadata."
-                    )
+                        f"You are an industrial hardware and tools research agent. "
+                        f"Research the specification details for the product: '{product_key}'. "
+                        f"Identify what attributes/specifications are required to buy or sell this item "
+                        f"in an industrial sourcing context. Provide a clear question and a list of common options "
+                        f"for each specification field."
+                    ),
+                    output_schema=ResearchSpecificationOutput,
                 )
-                # Call agent to generate specs...
-                # For safety, we keep a deterministic fallback in case LLM schema validation fails
-                pass
+                research_result = await run_adk_agent(agent, f"Research specification schema for: {product_key}")
+                if research_result:
+                    # Construct ProductTemplate
+                    template = ProductTemplate(
+                        category_key="tools",  # default category
+                        product_key=product_key,
+                        label=research_result.product_name,
+                        aliases=research_result.aliases,
+                        required_fields=research_result.required_fields,
+                        optional_fields=research_result.optional_fields,
+                        fields=research_result.fields,
+                    )
+                    # Cache it in database
+                    row = ProductSpecification(
+                        category_key=template.category_key,
+                        product_key=template.product_key,
+                        product_name=template.label,
+                        aliases=template.aliases,
+                        required_fields=template.required_fields,
+                        optional_fields=template.optional_fields,
+                        fields=[f.model_dump() for f in template.fields]
+                    )
+                    session.add(row)
+                    await session.flush()
+                    return template
             except Exception:
                 pass
 

@@ -4,7 +4,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from app.agentic.actions import InquiryState
-from app.agentic.adk_adapter import load_google_adk_agent_class
+from app.agentic.adk_adapter import load_google_adk_agent_class, is_live_agent_enabled, run_adk_agent
 from app.core.config import settings
 
 
@@ -74,9 +74,18 @@ Return strict JSON matching RouterAgentOutput.
 
 class MessageRouterAgent:
     # Router agent wrapper. Deterministic routing keeps local tests stable before ADK is connected.
-    def classify(self, request: RouterAgentInput) -> RouterAgentOutput:
+    async def classify(self, request: RouterAgentInput) -> RouterAgentOutput:
         text = (request.interactive_id or request.message_text or "").strip()
         normalized = text.lower()
+
+        if is_live_agent_enabled():
+            try:
+                adk_agent = self.create_adk_agent()
+                routed_output = await run_adk_agent(adk_agent, text)
+                if routed_output:
+                    return routed_output
+            except Exception:
+                pass
 
         if not normalized and request.message_type not in {"image", "document", "audio", "voice", "location"}:
             return self._unknown("Empty message.")
