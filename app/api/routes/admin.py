@@ -4,8 +4,7 @@ import hashlib
 import json
 from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.templating import Jinja2Templates
+from fastapi.responses import JSONResponse
 from sqlalchemy import select, and_, or_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
@@ -22,7 +21,6 @@ from app.agentic.inquiry_extractor import InquiryExtractorAgent, InquiryExtracti
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
-templates = Jinja2Templates(directory="app/templates")
 
 # Custom secure signature methods for session cookies without external itsdangerous dependency
 def sign_data(data: str, secret: str) -> str:
@@ -56,12 +54,6 @@ def check_admin_auth(request: Request) -> bool:
         pass
         
     raise HTTPException(status_code=401, detail="Unauthorized")
-
-# Admin Page Loader
-@router.get("/admin", response_class=HTMLResponse)
-async def serve_admin_page(request: Request):
-    return templates.TemplateResponse(request=request, name="admin.html")
-
 
 # API Routes
 @router.post("/admin/api/login")
