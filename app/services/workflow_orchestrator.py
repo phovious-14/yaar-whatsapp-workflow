@@ -556,8 +556,9 @@ class WorkflowOrchestrator:
         inquiry.urgency = structured.get("urgency") or inquiry.urgency
 
         product_key = inquiry.metadata_json.get("product_key") or intake_plan.extraction.product_key
-        template = self.inquiry_extractor.catalog.first_template(product_key) if product_key else None
-        missing_plan = self.inquiry_extractor.catalog.plan_missing_specs(template, structured) if template else None
+        catalog = await self.inquiry_extractor._get_catalog(session)
+        template = catalog.first_template(product_key) if product_key else None
+        missing_plan = catalog.plan_missing_specs(template, structured) if template else None
         inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
 
         if missing_plan and not missing_plan.ready:
@@ -631,8 +632,9 @@ class WorkflowOrchestrator:
                 await research.adjust_specification_for_inquiry(session, product_key, list(structured.keys()))
             await session.flush()
 
-            template = self.inquiry_extractor.catalog.first_template(product_key) if product_key else None
-            missing_plan = self.inquiry_extractor.catalog.plan_missing_specs(template, structured) if template else None
+            catalog = await self.inquiry_extractor._get_catalog(session)
+            template = catalog.first_template(product_key) if product_key else None
+            missing_plan = catalog.plan_missing_specs(template, structured) if template else None
             inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
 
             if missing_plan and not missing_plan.ready:
