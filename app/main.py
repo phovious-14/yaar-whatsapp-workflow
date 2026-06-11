@@ -1154,14 +1154,7 @@ def create_app() -> FastAPI:
                     </div>
                 </div>
 
-                <!-- External Launch CTAs -->
-                <div class="actions-group">
-                    <a href="https://wa.me/message/6QW23FUXD334P1" target="_blank" class="btn btn-whatsapp" id="ctaWhatsapp">
-                        💬 Try WhatsApp Pilot
-                    </a>
-                    <a href="/docs" class="btn btn-secondary" id="ctaDocs">API Docs</a>
-                    <a href="/admin" class="btn btn-secondary" id="ctaAdmin">Admin Panel</a>
-                </div>
+
             </div>
         </div>
     </main>
