@@ -428,8 +428,8 @@ async def approve_feedback_spec(
     optional = list(row.optional_fields or [])
     fields = list(row.fields or [])
     
-    if spec_key not in required and spec_key not in optional:
-        optional.append(spec_key)
+    if spec_key not in required:
+        required.append(spec_key)
         label = spec_key.replace("_", " ").title()
         fields.append({
             "key": spec_key,
@@ -437,9 +437,11 @@ async def approve_feedback_spec(
             "question": f"What {label.lower()} do you need?",
             "options": []
         })
-        row.optional_fields = optional
+        row.required_fields = required
+        row.optional_fields = []
         row.fields = fields
         from sqlalchemy.orm.attributes import flag_modified
+        flag_modified(row, "required_fields")
         flag_modified(row, "optional_fields")
         flag_modified(row, "fields")
         

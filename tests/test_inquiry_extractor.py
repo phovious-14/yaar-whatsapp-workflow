@@ -10,16 +10,12 @@ def get_test_screws_template() -> ProductTemplate:
         label="Screws",
         aliases=["screw", "screws", "fastener screw"],
         required_fields=["subcategory", "diameter", "length", "material", "quantity"],
-        optional_fields=["head_type", "drive_type", "finish", "thread_type", "standard", "application", "packing_qty", "brand"],
+        optional_fields=[],
         fields=[
             SpecField(key="subcategory", label="Screw Type", question="What type of screw do you need?", options=["Wood Screw", "Machine Screw", "Self Tapping Screw", "Self Drilling Screw", "Drywall Screw", "Chipboard Screw", "Concrete Screw", "Roofing Screw", "Lag Screw", "Security Screw", "Sheet Metal Screw", "Set Screw"]),
             SpecField(key="diameter", label="Diameter / Size", question="What screw diameter or size do you need?", options=["M1", "M1.2", "M1.6", "M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "6", "8", "10", "12", "14"]),
             SpecField(key="length", label="Length", question="What screw length do you need?", options=["4mm", "6mm", "8mm", "10mm", "12mm", "16mm", "20mm", "25mm", "30mm", "40mm", "50mm", "60mm", "75mm", "100mm", "150mm", "200mm"]),
             SpecField(key="material", label="Material", question="Which screw material do you need?", options=["Mild Steel", "Carbon Steel", "SS201", "SS304", "SS316", "Brass", "Copper", "Aluminum", "Titanium", "Nylon"]),
-            SpecField(key="head_type", label="Head Type", question="Which head type should suppliers quote?", options=["Flat Head", "Pan Head", "Round Head", "Hex Head", "Button Head", "Truss Head", "Oval Head", "Socket Cap Head", "Countersunk", "Bugle Head", "Wafer Head", "Flange Head"]),
-            SpecField(key="drive_type", label="Drive Type", question="Which drive type do you need?", options=["Phillips", "Slotted", "Pozidriv", "Torx", "Allen", "Square", "Tri-Wing", "Security Torx"]),
-            SpecField(key="finish", label="Finish / Coating", question="What finish or coating do you need?", options=["Zinc Plated", "Hot Dip Galvanized", "Black Oxide", "Nickel Plated", "Chrome Plated", "Phosphate Coated", "Ruspert Coated", "Plain Finish"]),
-            SpecField(key="thread_type", label="Thread Type", question="Which thread type do you need?", options=["Fully Threaded", "Partially Threaded", "Fine Thread", "Coarse Thread", "Twin Thread", "High-Low Thread"]),
             SpecField(key="quantity", label="Quantity", question="How many pieces do you need?", options=[])
         ]
     )

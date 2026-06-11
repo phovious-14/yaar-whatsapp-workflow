@@ -131,8 +131,8 @@ class HardwareResearchAgent:
 
         name = prod.get("label") or prod.get("product_name") or prod_key.title()
         aliases = prod.get("aliases", [])
-        required = prod.get("required_fields", [])
-        optional = prod.get("optional_fields", [])
+        required = list(dict.fromkeys(list(prod.get("required_fields", [])) + list(prod.get("optional_fields", []))))
+        optional = []
 
         if row:
             row.category_key = cat_key
@@ -178,13 +178,14 @@ class HardwareResearchAgent:
                 research_result = await run_adk_agent(agent, f"Research specification schema for: {product_key}")
                 if research_result:
                     # Construct ProductTemplate
+                    combined_required = list(dict.fromkeys(list(research_result.required_fields or []) + list(research_result.optional_fields or [])))
                     template = ProductTemplate(
                         category_key="tools",  # default category
                         product_key=product_key,
                         label=research_result.product_name,
                         aliases=research_result.aliases,
-                        required_fields=research_result.required_fields,
-                        optional_fields=research_result.optional_fields,
+                        required_fields=combined_required,
+                        optional_fields=[],
                         fields=research_result.fields,
                     )
                     # Cache it in database
@@ -210,8 +211,8 @@ class HardwareResearchAgent:
                 product_key="hydraulic_jacks",
                 label="Hydraulic Jacks",
                 aliases=["hydraulic jack", "jacks"],
-                required_fields=["capacity", "quantity"],
-                optional_fields=["brand"],
+                required_fields=["capacity", "quantity", "brand"],
+                optional_fields=[],
                 fields=[
                     SpecField(key="capacity", label="Capacity", question="What capacity (e.g. 10 ton) do you need?"),
                     SpecField(key="quantity", label="Quantity", question="How many pieces do you need?", options=[]),
