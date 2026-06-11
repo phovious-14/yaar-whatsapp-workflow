@@ -5,7 +5,7 @@ def is_live_agent_enabled() -> bool:
     from app.core.config import settings
     if not settings.agentic_workflow_enabled:
         return False
-    if settings.gemini_api_key in (None, "", "replace-me", "AIzaSyAPQ2ecDlhhPOIhMCYeDA123lfEo_tc760"):
+    if settings.gemini_api_key in (None, "", "replace-me") or "mock" in settings.gemini_api_key.lower():
         return False
     try:
         from google.adk.agents.llm_agent import Agent  # noqa: F401

@@ -15,8 +15,8 @@ class Settings(BaseSettings):
 
     # Admin Panel Settings
     admin_username: str = "admin"
-    admin_password: str = "admin123"
-    secret_key: str = "yaar-admin-session-secret-key-change-me"
+    admin_password: str = "change-me-in-env"
+    secret_key: str = "yaar-admin-session-secret-key-change-me-in-env"
 
 
     # Local Docker defaults; override in `.env` for different ports or credentials.

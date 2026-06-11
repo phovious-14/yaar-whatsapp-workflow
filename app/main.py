@@ -234,6 +234,45 @@ def create_app() -> FastAPI:
             line-height: 1.6;
         }
 
+        .whatsapp-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.75rem;
+            background: linear-gradient(135deg, #25D366 0%, #128C7E 100%);
+            color: #ffffff !important;
+            text-decoration: none;
+            padding: 0.9rem 2rem;
+            border-radius: 9999px;
+            font-family: 'Outfit', sans-serif;
+            font-weight: 600;
+            font-size: 1.05rem;
+            margin-top: 1.5rem;
+            margin-bottom: 0.5rem;
+            box-shadow: 0 4px 20px rgba(37, 211, 102, 0.3);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            cursor: pointer;
+        }
+
+        .whatsapp-btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 8px 30px rgba(37, 211, 102, 0.5);
+            background: linear-gradient(135deg, #2ae06c 0%, #149c8c 100%);
+            border-color: rgba(255, 255, 255, 0.2);
+            text-decoration: none !important;
+        }
+
+        .whatsapp-btn:active {
+            transform: translateY(1px);
+        }
+
+        .whatsapp-btn svg {
+            width: 22px;
+            height: 22px;
+            fill: currentColor;
+            filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.15));
+        }
+
         .hero-features {
             display: flex;
             justify-content: center;
@@ -883,6 +922,13 @@ def create_app() -> FastAPI:
         <div class="hero">
             <h1>Yaar Sourcing Agent - Backend Gateway</h1>
             <p>This serverless API service operates the Meta Webhook pipeline, database schemas, and AI agent execution for Yaar B2B sourcing pilot. It processes informal messages over WhatsApp, builds structured RFQs, matches verified suppliers, and gathers quotes in minutes.</p>
+            
+            <a href="https://wa.me/919213505906" target="_blank" class="whatsapp-btn">
+                <svg viewBox="0 0 24 24">
+                    <path d="M12.031 2c-5.514 0-9.999 4.486-9.999 10 0 1.944.563 3.757 1.533 5.297l-1.565 5.703 5.836-1.529c1.464.846 3.167 1.329 4.981 1.329 5.514 0 10.001-4.486 10.001-10s-4.487-10-10.001-10zm0 18.067c-1.579 0-3.12-.424-4.464-1.226l-.32-.19-3.32.87.886-3.228-.209-.333c-.878-1.401-1.34-3.024-1.34-4.704 0-4.821 3.921-8.742 8.747-8.742 4.828 0 8.746 3.922 8.746 8.742 0 4.821-3.918 8.742-8.746 8.742zm4.781-6.046c-.262-.132-1.556-.768-1.797-.855-.241-.088-.417-.132-.593.132-.176.264-.679.855-.832 1.031-.153.176-.307.198-.569.066-.262-.132-1.11-.409-2.113-1.302-.782-.697-1.309-1.558-1.462-1.822-.153-.264-.016-.407.115-.538.118-.118.262-.307.394-.461.132-.153.176-.264.263-.44.088-.176.044-.33-.022-.462-.066-.132-.593-1.428-.813-1.956-.214-.517-.449-.446-.619-.455l-.527-.01c-.183 0-.481.069-.733.341-.252.272-.962.94-.962 2.29 0 1.35.98 2.652 1.117 2.84.137.188 1.928 2.945 4.671 4.13.652.282 1.162.451 1.559.577.656.208 1.252.179 1.724.108.526-.079 1.619-.662 1.848-1.301.23-.639.23-1.187.161-1.301-.069-.115-.253-.198-.515-.33z"/>
+                </svg>
+                Inquiries are Live: Message us on WhatsApp (+91 92135 05906)
+            </a>
             
             <div class="hero-features">
                 <div class="hero-feature-item">
