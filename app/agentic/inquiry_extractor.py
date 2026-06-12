@@ -155,6 +155,32 @@ class InquiryExtractorAgent:
             confidence = 0.25
             reason = "Could not match a product template deterministically."
 
+            normalized_raw = raw.lower()
+            buy_terms = ["need", "want", "require", "looking for", "source", "buy", "chahiye", "joiye", "joie"]
+            found_buy_term = None
+            for term in buy_terms:
+                match = re.search(r'\b' + re.escape(term) + r'\b', normalized_raw)
+                if match:
+                    found_buy_term = term
+                    break
+
+            if found_buy_term:
+                idx = normalized_raw.find(found_buy_term)
+                rem = raw[idx + len(found_buy_term):].strip()
+                rem = re.sub(r"\bnear\s+.*$", "", rem, flags=re.IGNORECASE).strip()
+                rem = re.sub(r"\b\d+\s*(pcs|pieces|piece|pc|qty|nos|number)?\b", "", rem, flags=re.IGNORECASE).strip()
+                rem = re.sub(r"\bM\d+(?:\.\d+)?(?:\s*[xX*]\s*\d+\s*(?:mm)?)?\b", "", rem, flags=re.IGNORECASE).strip()
+                rem = re.sub(r"\b\d+\s*mm\b", "", rem, flags=re.IGNORECASE).strip()
+                rem = re.sub(r"\b(urgent|today|tomorrow|asap)\b", "", rem, flags=re.IGNORECASE).strip()
+                rem = rem.strip(",.?!;:- ")
+
+                if rem and len(rem) < 50:
+                    product_name = rem.strip().title()
+                    product_key = re.sub(r"[^a-z0-9_]", "", product_name.lower().replace(" ", "_"))
+                    product_category = "imported"
+                    confidence = 0.4
+                    reason = f"Extracted product '{product_name}' deterministically using buy term '{found_buy_term}'."
+
         quantity = self._extract_quantity(raw)
         if quantity is not None:
             structured["quantity"] = quantity

@@ -139,7 +139,7 @@ class WorkflowOrchestrator:
                 response_text="Send the corrected inquiry details in one message. I will rebuild the inquiry before routing.",
             )
 
-        if body.startswith("confirm_quote_"):
+        if body.startswith("confirm_quote_") or body.startswith("contact_quote_"):
             return await self._confirm_quote_selection(session, user, body)
 
         if body.startswith("inbox_inquiry_"):
@@ -1113,39 +1113,97 @@ class WorkflowOrchestrator:
                     body=body,
                     interaction=OutboundInteraction(
                         body=body,
-                        buttons=[ReplyButton(id=f"confirm_quote_{quote.id}", title="Confirm")],
+                        buttons=[
+                            ReplyButton(id=f"confirm_quote_{quote.id}", title="Confirm"),
+                            ReplyButton(id=f"contact_quote_{quote.id}", title="Contact"),
+                        ],
                     ),
                 )
             )
         return messages
 
     async def _confirm_quote_selection(self, session: AsyncSession, user: User, body: str) -> WorkflowResult:
-        # Buyer confirms exactly one quote; the inquiry then closes.
-        quote_id = body.replace("confirm_quote_", "", 1)
+        # Buyer selects a quote to either contact or confirm.
+        is_confirm = body.startswith("confirm_quote_")
+        prefix = "confirm_quote_" if is_confirm else "contact_quote_"
+        quote_id = body.replace(prefix, "", 1)
         quote = await session.get(Quote, quote_id)
         if not quote:
             return WorkflowResult(handled=True, response_text="I could not find that quote. Type help for options.")
         inquiry = await session.get(Inquiry, quote.inquiry_id)
         if not inquiry:
             return WorkflowResult(handled=True, response_text="This inquiry is no longer available.")
-        if inquiry.status == InquiryStatus.closed:
+        
+        # Allow selections in both buyer_reviewing and supplier_selected states so buyer can select multiple quotes
+        if inquiry.status not in {InquiryStatus.buyer_reviewing, InquiryStatus.supplier_selected}:
             return WorkflowResult(
                 handled=True,
-                response_text=f"This inquiry {self._inquiry_code(inquiry)} is already closed. Other quote confirmation buttons are disabled.",
+                response_text=f"This inquiry {self._inquiry_code(inquiry)} is no longer in review status.",
             )
 
         supplier = await session.get(Supplier, quote.supplier_id)
         supplier_user = await session.get(User, supplier.user_id) if supplier else None
-        inquiry.status = InquiryStatus.closed
-        inquiry.metadata_json = {**(inquiry.metadata_json or {}), "selected_quote_id": quote.id, "selected_supplier_id": quote.supplier_id}
-        return WorkflowResult(
-            handled=True,
-            response_text=(
+        
+        # Transition status to supplier_selected (which is non-terminal, allowing further selections)
+        inquiry.status = InquiryStatus.supplier_selected
+        
+        # Track selected quotes in metadata
+        metadata = inquiry.metadata_json or {}
+        if is_confirm:
+            accepted_list = metadata.get("accepted_quote_ids", [])
+            if quote.id not in accepted_list:
+                accepted_list.append(quote.id)
+            metadata["accepted_quote_ids"] = accepted_list
+            metadata["selected_quote_id"] = quote.id
+            metadata["selected_supplier_id"] = quote.supplier_id
+        else:
+            contacted_list = metadata.get("contacted_quote_ids", [])
+            if quote.id not in contacted_list:
+                contacted_list.append(quote.id)
+            metadata["contacted_quote_ids"] = contacted_list
+            
+        inquiry.metadata_json = metadata
+        from sqlalchemy.orm.attributes import flag_modified
+        flag_modified(inquiry, "metadata_json")
+
+        extra_messages = []
+        
+        if is_confirm:
+            # Send acceptance message to the accepted supplier
+            if supplier_user and supplier_user.phone:
+                product = inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key") or "hardware item"
+                price_str = f"{quote.currency or 'Rs'} {float(quote.price):g}"
+                if quote.unit:
+                    price_str += f" per {quote.unit}"
+                
+                supplier_body = (
+                    f"Congratulations! Your quote for Yaar Request {self._inquiry_code(inquiry)} has been accepted by the buyer!\n\n"
+                    f"Item: {product}\n"
+                    f"Your Quote Price: {price_str}\n"
+                    f"Buyer Mobile: {user.phone_e164 or user.phone}\n\n"
+                    f"Please contact the buyer directly to confirm the order and arrange delivery/payment."
+                )
+                extra_messages.append(OutboundMessage(to_phone=supplier_user.phone, body=supplier_body))
+
+            response_text = (
                 f"Confirmed quote for {self._inquiry_code(inquiry)}.\n\n"
                 f"Supplier: {(supplier.shop_name if supplier else 'Supplier')}\n"
                 f"Mobile Number: {(supplier_user.phone_e164 if supplier_user else 'not available')}\n\n"
-                "You can contact the supplier directly via their mobile number. This inquiry is now closed."
-            ),
+                "An acceptance notification has been sent to the supplier. You can also contact them directly via their mobile number. "
+                "You can still contact or confirm other quotes for this inquiry if needed."
+            )
+        else:
+            response_text = (
+                f"Contact details for {(supplier.shop_name if supplier else 'Supplier')} regarding {self._inquiry_code(inquiry)}:\n\n"
+                f"Mobile Number: {(supplier_user.phone_e164 if supplier_user else 'not available')}\n\n"
+                "You can contact the supplier directly via their mobile number. "
+                "You can still contact or confirm other quotes for this inquiry if needed."
+            )
+
+        return WorkflowResult(
+            handled=True,
+            response_text=response_text,
+            extra_outbound_messages=extra_messages
         )
 
     async def _supplier_pending_inquiries(self, session: AsyncSession, user: User) -> WorkflowResult:

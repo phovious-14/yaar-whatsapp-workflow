@@ -210,7 +210,7 @@ def test_confirm_quote_selection_closed_check() -> None:
     result = asyncio.run(service._confirm_quote_selection(session, user, "confirm_quote_quote-123"))
     
     assert result.handled is True
-    assert "already closed. Other quote confirmation buttons are disabled" in result.response_text
+    assert "no longer in review status" in result.response_text
 
 
 def test_confirm_quote_selection_returns_mobile_number() -> None:
@@ -219,8 +219,8 @@ def test_confirm_quote_selection_returns_mobile_number() -> None:
     service = WorkflowOrchestrator()
     session = AsyncMock()
     
-    mock_inquiry = Inquiry(id="inq-123", status=InquiryStatus.waiting_for_quotes, metadata_json={"short_code": "YQ-ABC123"})
-    mock_quote = Quote(id="quote-123", inquiry_id="inq-123", supplier_id="sup-1")
+    mock_inquiry = Inquiry(id="inq-123", status=InquiryStatus.buyer_reviewing, metadata_json={"short_code": "YQ-ABC123"})
+    mock_quote = Quote(id="quote-123", inquiry_id="inq-123", supplier_id="sup-1", price=500, currency="Rs", unit="pc")
     
     mock_supplier_user = User(phone="919876543210")
     mock_supplier = Supplier(id="sup-1", user_id="user-1", shop_name="Test Shop")
@@ -233,7 +233,42 @@ def test_confirm_quote_selection_returns_mobile_number() -> None:
     assert result.handled is True
     assert "Mobile Number: 919876543210" in result.response_text
     assert "Test Shop" in result.response_text
-    assert "directly via their mobile number" in result.response_text
+    assert "An acceptance notification has been sent to the supplier" in result.response_text
+    assert mock_inquiry.status == InquiryStatus.supplier_selected
+    
+    # Assert supplier acceptance message was enqueued
+    assert len(result.extra_outbound_messages) == 1
+    supplier_msg = result.extra_outbound_messages[0]
+    assert supplier_msg.to_phone == "919876543210"
+    assert "accepted by the buyer" in supplier_msg.body
+    assert "Rs 500 per pc" in supplier_msg.body
+
+
+def test_contact_quote_selection_returns_mobile_number() -> None:
+    from app.models.user import UserRole, User, Supplier
+    
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    
+    mock_inquiry = Inquiry(id="inq-123", status=InquiryStatus.buyer_reviewing, metadata_json={"short_code": "YQ-ABC123"})
+    mock_quote = Quote(id="quote-123", inquiry_id="inq-123", supplier_id="sup-1")
+    
+    mock_supplier_user = User(phone="919876543210")
+    mock_supplier = Supplier(id="sup-1", user_id="user-1", shop_name="Test Shop")
+    
+    session.get.side_effect = [mock_quote, mock_inquiry, mock_supplier, mock_supplier_user]
+    
+    user = User(phone="919999999999")
+    result = asyncio.run(service._confirm_quote_selection(session, user, "contact_quote_quote-123"))
+    
+    assert result.handled is True
+    assert "Mobile Number: 919876543210" in result.response_text
+    assert "Test Shop" in result.response_text
+    assert "You can contact the supplier directly" in result.response_text
+    # Contact option does NOT notify the supplier
+    assert not result.extra_outbound_messages
+    assert mock_inquiry.status == InquiryStatus.supplier_selected
+
 
 
 def test_send_supplier_quote_options_returns_interaction() -> None:

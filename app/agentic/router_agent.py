@@ -196,6 +196,12 @@ class MessageRouterAgent:
         ]
         has_buy_term = any(term in normalized for term in buy_terms)
         has_product_term = any(term in normalized for term in product_terms)
+        if has_buy_term and not has_product_term:
+            is_help_or_cancel = any(term in normalized for term in ["help", "cancel", "stop", "feedback", "support"])
+            if not is_help_or_cancel:
+                words = [w for w in normalized.split() if w not in buy_terms]
+                if words:
+                    return True
         return has_buy_term and has_product_term
 
     def _output(self, intent: MessageIntent, confidence: float, reason: str) -> RouterAgentOutput:
