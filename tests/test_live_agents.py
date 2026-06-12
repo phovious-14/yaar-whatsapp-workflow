@@ -184,3 +184,45 @@ async def test_orchestrator_custom_feedback_loop() -> None:
         assert conversation.current_state == InquiryStatus.ready_to_route.value
         assert inquiry.structured_json["finish"] == "black oxide"
         assert inquiry.metadata_json["feedback_specs"]["finish"] == "black oxide"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_skips_feedback_spec_inbound() -> None:
+    orchestrator = WorkflowOrchestrator()
+    session = AsyncMock()
+    
+    user = User(phone="919999999999")
+    user.language = "en"
+    buyer = Buyer(id="buyer-1", user_id="user-1")
+    
+    conversation = Conversation(
+        user_id="user-1",
+        current_state=InquiryStatus.missing_specs.value,
+        metadata_json={"next_field": "diameter", "awaiting_feedback_spec": True}
+    )
+    
+    inquiry = Inquiry(
+        id="inq-123",
+        status=InquiryStatus.missing_specs,
+        structured_json={"quantity": 100, "diameter": "M10"},
+        metadata_json={"product_key": "bolts", "product_name": "Bolts"}
+    )
+    
+    orchestrator._get_or_create_user = AsyncMock(return_value=user)
+    orchestrator._get_or_create_conversation = AsyncMock(return_value=conversation)
+    orchestrator._ensure_buyer = AsyncMock(return_value=buyer)
+    orchestrator._get_active_inquiry = AsyncMock(return_value=inquiry)
+    
+    # Send "Skip" message
+    message = {
+        "from": "919999999999",
+        "body_text": "Skip",
+        "interactive_id": "feedback_skip"
+    }
+    
+    # This should bypass the router and transition the state directly
+    result = await orchestrator.handle_inbound_message(session, message)
+    
+    assert conversation.current_state == InquiryStatus.ready_to_route.value
+    assert conversation.metadata_json == {}
+    assert inquiry.status == InquiryStatus.ready_to_route

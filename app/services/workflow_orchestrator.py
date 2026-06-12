@@ -157,6 +157,20 @@ class WorkflowOrchestrator:
         if self._is_supplier_quick_reply(body):
             return await self._handle_supplier_reply(session, user, conversation, message)
 
+        # Intercept custom spec feedback loop responses before they go to the router agent
+        metadata = conversation.metadata_json or {}
+        if conversation.current_state == "missing_specs" and metadata.get("awaiting_feedback_spec"):
+            inquiry = await self._get_active_inquiry(session, conversation)
+            if inquiry:
+                return await self._apply_missing_spec_answer(
+                    session,
+                    user,
+                    await self._ensure_buyer(session, user),
+                    conversation,
+                    inquiry,
+                    self._answer_text(message),
+                )
+
         # The router keeps production behavior extensible without hard-coding every phrase.
         routed = await self.router.classify(
             RouterAgentInput(

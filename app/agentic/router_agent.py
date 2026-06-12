@@ -96,9 +96,9 @@ class MessageRouterAgent:
         if normalized in {"help", "main_help", "about", "support", "commands", "madad", "language", "main_language"}:
             return self._output(MessageIntent.help, 0.95, "Help or support request.")
 
-        if normalized in {"feedback", "main_feedback", "suggestion", "complaint"} or any(
+        if (normalized in {"feedback", "main_feedback", "suggestion", "complaint"} or any(
             token in normalized for token in ["feedback", "suggestion", "complaint", "problem with yaar"]
-        ):
+        )) and normalized != "feedback_skip":
             return self._output(MessageIntent.feedback, 0.92, "Feedback language detected.")
 
         if normalized in {"cancel", "cancel_inquiry", "stop", "no need", "not required", "nothing now"}:
