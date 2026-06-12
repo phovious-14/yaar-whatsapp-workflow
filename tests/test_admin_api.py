@@ -25,6 +25,11 @@ def test_app() -> FastAPI:
 def client(test_app) -> TestClient:
     return TestClient(test_app)
 
+@pytest.fixture(autouse=True)
+def mock_outbound_queue():
+    with patch("app.api.routes.admin.outbound_queue") as mock_queue:
+        yield mock_queue
+
 def test_admin_auth_protects_routes(client) -> None:
     # Any route other than login/logout/check-auth should return 401 when not logged in
     res = client.get("/admin/api/dashboard")
@@ -255,7 +260,7 @@ async def test_get_buyers(client) -> None:
     client.app.dependency_overrides.clear()
 
 @pytest.mark.asyncio
-async def test_approve_supplier(client) -> None:
+async def test_approve_supplier(client, mock_outbound_queue) -> None:
     client.post(
         "/admin/api/login",
         json={"username": settings.admin_username, "password": settings.admin_password}
@@ -280,11 +285,16 @@ async def test_approve_supplier(client) -> None:
     assert res.json()["status"] == "success"
     assert mock_supplier.is_active is True
     assert mock_supplier.metadata_json["verification_status"] == "approved"
+    mock_outbound_queue.enqueue.assert_called_once_with(
+        "app.workers.tasks.send_buyer_message",
+        "919222222222",
+        "Your Yaar supplier account has been approved! You are now active and will receive matching sourcing inquiries on WhatsApp."
+    )
 
     client.app.dependency_overrides.clear()
 
 @pytest.mark.asyncio
-async def test_activate_supplier(client) -> None:
+async def test_activate_supplier(client, mock_outbound_queue) -> None:
     client.post(
         "/admin/api/login",
         json={"username": settings.admin_username, "password": settings.admin_password}
@@ -309,11 +319,16 @@ async def test_activate_supplier(client) -> None:
     assert res.json()["status"] == "success"
     assert mock_supplier.is_active is True
     assert mock_user.is_active is True
+    mock_outbound_queue.enqueue.assert_called_once_with(
+        "app.workers.tasks.send_buyer_message",
+        "919333333333",
+        "Your Yaar supplier account has been activated! You will begin receiving new sourcing inquiries on WhatsApp."
+    )
 
     client.app.dependency_overrides.clear()
 
 @pytest.mark.asyncio
-async def test_deactivate_supplier(client) -> None:
+async def test_deactivate_supplier(client, mock_outbound_queue) -> None:
     client.post(
         "/admin/api/login",
         json={"username": settings.admin_username, "password": settings.admin_password}
@@ -338,6 +353,11 @@ async def test_deactivate_supplier(client) -> None:
     assert res.json()["status"] == "success"
     assert mock_supplier.is_active is False
     assert mock_user.is_active is False
+    mock_outbound_queue.enqueue.assert_called_once_with(
+        "app.workers.tasks.send_buyer_message",
+        "919444444444",
+        "Your Yaar supplier account has been deactivated. You will no longer receive new sourcing inquiries on WhatsApp."
+    )
 
     client.app.dependency_overrides.clear()
 
@@ -380,7 +400,7 @@ async def test_dashboard_includes_new_metrics(client) -> None:
     client.app.dependency_overrides.clear()
 
 @pytest.mark.asyncio
-async def test_activate_buyer(client) -> None:
+async def test_activate_buyer(client, mock_outbound_queue) -> None:
     client.post(
         "/admin/api/login",
         json={"username": settings.admin_username, "password": settings.admin_password}
@@ -403,11 +423,16 @@ async def test_activate_buyer(client) -> None:
     assert res.status_code == 200
     assert res.json()["status"] == "success"
     assert mock_user.is_active is True
+    mock_outbound_queue.enqueue.assert_called_once_with(
+        "app.workers.tasks.send_buyer_message",
+        "919111111111",
+        "Your Yaar buyer account has been activated! You can now submit new sourcing inquiries on WhatsApp."
+    )
 
     client.app.dependency_overrides.clear()
 
 @pytest.mark.asyncio
-async def test_deactivate_buyer(client) -> None:
+async def test_deactivate_buyer(client, mock_outbound_queue) -> None:
     client.post(
         "/admin/api/login",
         json={"username": settings.admin_username, "password": settings.admin_password}
@@ -430,5 +455,46 @@ async def test_deactivate_buyer(client) -> None:
     assert res.status_code == 200
     assert res.json()["status"] == "success"
     assert mock_user.is_active is False
+    mock_outbound_queue.enqueue.assert_called_once_with(
+        "app.workers.tasks.send_buyer_message",
+        "919222222222",
+        "Your Yaar buyer account has been deactivated. You will no longer be able to submit sourcing inquiries on WhatsApp."
+    )
 
     client.app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_admin_api_production_fallback(client) -> None:
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password}
+    )
+
+    mock_session = AsyncMock()
+
+    mock_buyer = Buyer(
+        id="buy-3", user_id="user-b3", business_name="Girish Metal",
+        location="Rajkot", industry_type="metals", metadata_json={}
+    )
+    mock_user = User(id="user-b3", phone="919888888888", is_active=True)
+
+    mock_session.get.side_effect = [mock_buyer, mock_user]
+
+    from app.core.database import get_session
+    client.app.dependency_overrides[get_session] = lambda: mock_session
+
+    with patch("app.api.routes.admin.outbound_queue", None):
+        with patch("app.workers.tasks._send_buyer_message", new_callable=AsyncMock) as mock_send:
+            res = client.post("/admin/api/buyers/buy-3/deactivate")
+            assert res.status_code == 200
+            assert res.json()["status"] == "success"
+            assert mock_user.is_active is False
+            
+            mock_send.assert_called_once_with(
+                "919888888888",
+                "Your Yaar buyer account has been deactivated. You will no longer be able to submit sourcing inquiries on WhatsApp."
+            )
+
+    client.app.dependency_overrides.clear()
+

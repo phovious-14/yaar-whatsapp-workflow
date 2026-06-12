@@ -13,6 +13,22 @@ from app.core.config import settings
 from app.core.database import get_session
 from app.core.queue import outbound_queue
 from app.models.user import User, Buyer, Supplier, UserRole
+
+async def _enqueue_outbound_message(task_name: str, *args):
+    if outbound_queue is not None:
+        outbound_queue.enqueue(task_name, *args)
+    else:
+        # We are in production, call the handler directly inline
+        from app.workers.tasks import _send_buyer_message, _send_interactive_message
+        if task_name == "app.workers.tasks.send_buyer_message":
+            await _send_buyer_message(args[0], args[1])
+        elif task_name == "app.workers.tasks.send_interactive_message":
+            to_phone = args[0]
+            body = args[1]
+            buttons = args[2]
+            rows = args[3] if len(args) > 3 else []
+            list_button_text = args[4] if len(args) > 4 else "Choose"
+            await _send_interactive_message(to_phone, body, buttons, rows, list_button_text)
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.quote import Quote
 from app.models.message_log import MessageLog, MessageDirection
@@ -513,7 +529,7 @@ async def route_suppliers(
                     {"id": f"opt_custom_{code}", "title": "Custom Text Quote", "description": "Reply with a custom text message"},
                 ]
                 
-                outbound_queue.enqueue(
+                await _enqueue_outbound_message(
                     "app.workers.tasks.send_interactive_message",
                     user.phone,
                     supplier_body,
@@ -545,12 +561,12 @@ async def send_summary(
     outbound_messages = await orchestrator._buyer_quote_outbound_messages(session, inquiry, buyer_phone)
     if not outbound_messages:
          summary_text = await orchestrator._buyer_quote_summary(session, inquiry)
-         outbound_queue.enqueue("app.workers.tasks.send_buyer_message", buyer_phone, summary_text)
+         await _enqueue_outbound_message("app.workers.tasks.send_buyer_message", buyer_phone, summary_text)
     else:
          for msg in outbound_messages:
              if msg.interaction:
                  interaction = msg.interaction
-                 outbound_queue.enqueue(
+                 await _enqueue_outbound_message(
                      "app.workers.tasks.send_interactive_message",
                      msg.to_phone,
                      interaction.body,
@@ -559,7 +575,7 @@ async def send_summary(
                      interaction.list_button_text
                  )
              else:
-                 outbound_queue.enqueue("app.workers.tasks.send_buyer_message", msg.to_phone, msg.body)
+                 await _enqueue_outbound_message("app.workers.tasks.send_buyer_message", msg.to_phone, msg.body)
                  
     inquiry.status = InquiryStatus.buyer_reviewing
     await session.commit()
@@ -907,6 +923,11 @@ async def deactivate_supplier(
     user = await session.get(User, supplier.user_id)
     if user:
         user.is_active = False
+        await _enqueue_outbound_message(
+            "app.workers.tasks.send_buyer_message",
+            user.phone,
+            "Your Yaar supplier account has been deactivated. You will no longer receive new sourcing inquiries on WhatsApp."
+        )
     await session.commit()
     return {"status": "success"}
 
@@ -923,6 +944,11 @@ async def activate_supplier(
     user = await session.get(User, supplier.user_id)
     if user:
         user.is_active = True
+        await _enqueue_outbound_message(
+            "app.workers.tasks.send_buyer_message",
+            user.phone,
+            "Your Yaar supplier account has been activated! You will begin receiving new sourcing inquiries on WhatsApp."
+        )
     await session.commit()
     return {"status": "success"}
 
@@ -949,6 +975,11 @@ async def approve_supplier(
         user.is_active = True
         if user.role == UserRole.unknown:
             user.role = UserRole.supplier
+        await _enqueue_outbound_message(
+            "app.workers.tasks.send_buyer_message",
+            user.phone,
+            "Your Yaar supplier account has been approved! You are now active and will receive matching sourcing inquiries on WhatsApp."
+        )
             
     await session.commit()
     return {"status": "success"}
@@ -1030,7 +1061,7 @@ async def ask_quote_clarification(
     if not message:
         raise HTTPException(status_code=400, detail="Clarification message is required")
         
-    outbound_queue.enqueue("app.workers.tasks.send_buyer_message", user.phone, message)
+    await _enqueue_outbound_message("app.workers.tasks.send_buyer_message", user.phone, message)
     
     quote.structured_json["needs_clarification"] = True
     quote.structured_json["clarification_message"] = message
@@ -1121,6 +1152,11 @@ async def deactivate_buyer(
     user = await session.get(User, buyer.user_id)
     if user:
         user.is_active = False
+        await _enqueue_outbound_message(
+            "app.workers.tasks.send_buyer_message",
+            user.phone,
+            "Your Yaar buyer account has been deactivated. You will no longer be able to submit sourcing inquiries on WhatsApp."
+        )
     await session.commit()
     return {"status": "success"}
 
@@ -1136,5 +1172,10 @@ async def activate_buyer(
     user = await session.get(User, buyer.user_id)
     if user:
         user.is_active = True
+        await _enqueue_outbound_message(
+            "app.workers.tasks.send_buyer_message",
+            user.phone,
+            "Your Yaar buyer account has been activated! You can now submit new sourcing inquiries on WhatsApp."
+        )
     await session.commit()
     return {"status": "success"}
