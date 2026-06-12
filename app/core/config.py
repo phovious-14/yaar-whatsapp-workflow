@@ -90,6 +90,11 @@ def get_settings() -> Settings:
             ))
         except Exception:
             pass
+
+    if s.use_vertex_ai and s.gcp_project_id and not s.gemini_model.startswith("projects/"):
+        loc = s.vertex_ai_location or "asia-south1"
+        s.gemini_model = f"projects/{s.gcp_project_id}/locations/{loc}/publishers/google/models/{s.gemini_model}"
+
     return s
 
 
