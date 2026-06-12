@@ -3,7 +3,6 @@ substitutions:
   _REPOSITORY: yaar
   _SERVICE: yaar-backend
   _RUN_SERVICE_ACCOUNT: yaar-runtime@${PROJECT_ID}.iam.gserviceaccount.com
-  _CLOUD_SQL_INSTANCE: ${PROJECT_ID}:asia-south1:yaar-postgres
 
 steps:
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim

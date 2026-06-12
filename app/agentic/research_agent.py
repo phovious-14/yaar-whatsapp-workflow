@@ -26,6 +26,11 @@ class HardwareResearchAgent:
         res = await session.execute(stmt)
         row = res.scalar_one_or_none()
         if row:
+            if list(row.required_fields or []) == ["quantity"]:
+                # If it's a placeholder fallback template, try to run research again to heal/populate it
+                healed = await self._research_new_product_spec(session, product_key)
+                if healed and list(healed.required_fields) != ["quantity"]:
+                    return healed
             return ProductTemplate(
                 category_key=row.category_key,
                 product_key=row.product_key,
@@ -188,17 +193,32 @@ class HardwareResearchAgent:
                         optional_fields=[],
                         fields=research_result.fields,
                     )
-                    # Cache it in database
-                    row = ProductSpecification(
-                        category_key=template.category_key,
-                        product_key=template.product_key,
-                        product_name=template.label,
-                        aliases=template.aliases,
-                        required_fields=template.required_fields,
-                        optional_fields=template.optional_fields,
-                        fields=[f.model_dump() for f in template.fields]
-                    )
-                    session.add(row)
+                    # Cache/Upsert in database
+                    stmt = select(ProductSpecification).where(ProductSpecification.product_key == product_key)
+                    res = await session.execute(stmt)
+                    existing_row = res.scalar_one_or_none()
+                    if existing_row:
+                        existing_row.category_key = template.category_key
+                        existing_row.product_name = template.label
+                        existing_row.aliases = template.aliases
+                        existing_row.required_fields = template.required_fields
+                        existing_row.optional_fields = template.optional_fields
+                        existing_row.fields = [f.model_dump() for f in template.fields]
+                        flag_modified(existing_row, "aliases")
+                        flag_modified(existing_row, "required_fields")
+                        flag_modified(existing_row, "optional_fields")
+                        flag_modified(existing_row, "fields")
+                    else:
+                        row = ProductSpecification(
+                            category_key=template.category_key,
+                            product_key=template.product_key,
+                            product_name=template.label,
+                            aliases=template.aliases,
+                            required_fields=template.required_fields,
+                            optional_fields=template.optional_fields,
+                            fields=[f.model_dump() for f in template.fields]
+                        )
+                        session.add(row)
                     await session.flush()
                     return template
             except Exception:
@@ -233,16 +253,31 @@ class HardwareResearchAgent:
                 ]
             )
 
-        # Cache it in database
-        row = ProductSpecification(
-            category_key=template.category_key,
-            product_key=template.product_key,
-            product_name=template.label,
-            aliases=template.aliases,
-            required_fields=template.required_fields,
-            optional_fields=template.optional_fields,
-            fields=[f.model_dump() for f in template.fields]
-        )
-        session.add(row)
+        # Cache/Upsert in database
+        stmt = select(ProductSpecification).where(ProductSpecification.product_key == template.product_key)
+        res = await session.execute(stmt)
+        existing_row = res.scalar_one_or_none()
+        if existing_row:
+            existing_row.category_key = template.category_key
+            existing_row.product_name = template.label
+            existing_row.aliases = template.aliases
+            existing_row.required_fields = template.required_fields
+            existing_row.optional_fields = template.optional_fields
+            existing_row.fields = [f.model_dump() for f in template.fields]
+            flag_modified(existing_row, "aliases")
+            flag_modified(existing_row, "required_fields")
+            flag_modified(existing_row, "optional_fields")
+            flag_modified(existing_row, "fields")
+        else:
+            row = ProductSpecification(
+                category_key=template.category_key,
+                product_key=template.product_key,
+                product_name=template.label,
+                aliases=template.aliases,
+                required_fields=template.required_fields,
+                optional_fields=template.optional_fields,
+                fields=[f.model_dump() for f in template.fields]
+            )
+            session.add(row)
         await session.flush()
         return template
