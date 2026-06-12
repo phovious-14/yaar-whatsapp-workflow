@@ -1006,6 +1006,15 @@ class WorkflowOrchestrator:
             for route in routes:
                 if (route.metadata_json or {}).get("short_code") == code:
                     return route
+            
+            # Robust fallback: check corresponding Inquiry short_code or generated ID code
+            from app.models.inquiry import Inquiry
+            for route in routes:
+                inq = await session.get(Inquiry, route.inquiry_id)
+                if inq:
+                    inq_code = (inq.metadata_json or {}).get("short_code") or f"YQ-{inq.id[:6].upper()}"
+                    if inq_code == code:
+                        return route
             return None
 
         return (

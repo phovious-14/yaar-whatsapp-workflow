@@ -504,12 +504,19 @@ async def route_suppliers(
             existing_route.status = InquirySupplierRouteStatus.sent
             existing_route.sent_at = datetime.now(UTC)
             existing_route.retry_count += 1
+            existing_route.metadata_json = {
+                **(existing_route.metadata_json or {}),
+                "short_code": code
+            }
         else:
             route = InquirySupplierRoute(
                 inquiry_id=id,
                 supplier_id=supplier_id,
                 status=InquirySupplierRouteStatus.sent,
-                sent_at=datetime.now(UTC)
+                sent_at=datetime.now(UTC),
+                metadata_json={
+                    "short_code": code
+                }
             )
             session.add(route)
             

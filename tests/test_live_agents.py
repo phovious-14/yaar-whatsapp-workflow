@@ -226,3 +226,44 @@ async def test_orchestrator_skips_feedback_spec_inbound() -> None:
     assert conversation.current_state == InquiryStatus.ready_to_route.value
     assert conversation.metadata_json == {}
     assert inquiry.status == InquiryStatus.ready_to_route
+
+
+@pytest.mark.asyncio
+async def test_manual_route_matching_on_reply() -> None:
+    from app.models.user import Supplier
+    from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
+
+    orchestrator = WorkflowOrchestrator()
+    session = AsyncMock()
+
+    supplier = Supplier(id="sup-100", user_id="user-100")
+    inquiry = Inquiry(
+        id="inq-100",
+        status=InquiryStatus.routed_to_suppliers,
+        metadata_json={"short_code": "YQ-100XYZ"}
+    )
+    # Simulate a manually routed inquiry that does NOT have short_code in the route metadata
+    route = InquirySupplierRoute(
+        inquiry_id="inq-100",
+        supplier_id="sup-100",
+        status=InquirySupplierRouteStatus.sent,
+        metadata_json={}
+    )
+
+    # Mock DB execute result for routes query
+    mock_execute_res = MagicMock()
+    mock_execute_res.scalars.return_value.all.return_value = [route]
+    session.execute.return_value = mock_execute_res
+
+    # Mock session.get for Inquiry lookup
+    session.get.return_value = inquiry
+
+    # Call _find_supplier_route_for_reply with raw reply containing the short code
+    found_route = await orchestrator._find_supplier_route_for_reply(
+        session, supplier, "YQ-100XYZ We Have"
+    )
+
+    assert found_route is not None
+    assert found_route.inquiry_id == "inq-100"
+    assert found_route.supplier_id == "sup-100"
+
