@@ -118,29 +118,30 @@ def test_extractor_extracts_unknown_product_name_and_key() -> None:
 
 
 def test_extractor_runs_fallback_research() -> None:
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock, MagicMock, patch
     agent = InquiryExtractorAgent(catalog=ProductSpecCatalog.from_templates([]))
     
     session = AsyncMock()
     # Mock no templates in DB
     session.execute.return_value = MagicMock(scalar_one_or_none=lambda: None, scalars=lambda: MagicMock(all=lambda: []))
     
-    # Message without quantity -> should trigger research and ask for quantity
-    plan = asyncio.run(agent.build_intake_plan(
-        InquiryExtractionInput(raw_message="Need abrasives near Odhav"),
-        session=session
-    ))
-    
-    assert plan.ready_to_route is False
-    assert plan.missing_spec_plan is not None
-    assert plan.missing_spec_plan.product_key == "abrasives"
-    assert plan.missing_spec_plan.missing_fields == ["quantity"]
-    assert plan.missing_spec_plan.next_field == "quantity"
+    with patch("app.agentic.research_agent.is_live_agent_enabled", return_value=False):
+        # Message without quantity -> should trigger research and ask for quantity
+        plan = asyncio.run(agent.build_intake_plan(
+            InquiryExtractionInput(raw_message="Need abrasives near Odhav"),
+            session=session
+        ))
+        
+        assert plan.ready_to_route is False
+        assert plan.missing_spec_plan is not None
+        assert plan.missing_spec_plan.product_key == "abrasives"
+        assert plan.missing_spec_plan.missing_fields == ["quantity"]
+        assert plan.missing_spec_plan.next_field == "quantity"
 
-    # Message with quantity -> should trigger research and be ready to route
-    plan_with_qty = asyncio.run(agent.build_intake_plan(
-        InquiryExtractionInput(raw_message="Need abrasives 500 pcs near Odhav"),
-        session=session
-    ))
-    assert plan_with_qty.ready_to_route is True
+        # Message with quantity -> should trigger research and be ready to route
+        plan_with_qty = asyncio.run(agent.build_intake_plan(
+            InquiryExtractionInput(raw_message="Need abrasives 500 pcs near Odhav"),
+            session=session
+        ))
+        assert plan_with_qty.ready_to_route is True
 
