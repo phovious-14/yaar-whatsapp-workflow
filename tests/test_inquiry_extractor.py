@@ -85,3 +85,22 @@ def test_extractor_marks_unknown_product_for_review() -> None:
     assert plan.missing_spec_plan is None
     assert plan.extraction.needs_human_review is True
     assert plan.extraction.confidence < 0.5
+
+
+def test_plan_missing_specs_generates_fallback_field() -> None:
+    from app.agentic.spec_templates import ProductTemplate
+    template = ProductTemplate(
+        category_key="fasteners",
+        product_key="bolts",
+        label="Bolts",
+        required_fields=["brand"],
+        fields=[]
+    )
+    catalog = ProductSpecCatalog.from_templates([template])
+    plan = catalog.plan_missing_specs(template, {})
+    
+    assert plan.ready is False
+    assert plan.next_field == "brand"
+    assert plan.next_label == "Brand"
+    assert plan.question == "What brand do you need?"
+    assert plan.options == []

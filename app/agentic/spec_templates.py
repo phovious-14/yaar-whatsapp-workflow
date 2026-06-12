@@ -67,6 +67,14 @@ class ProductSpecCatalog:
         ]
         next_field = missing[0] if missing else None
         field = template.field_by_key(next_field) if next_field else None
+        if next_field and not field:
+            label = next_field.replace("_", " ").title()
+            field = SpecField(
+                key=next_field,
+                label=label,
+                question=f"What {label.lower()} do you need?",
+                options=[]
+            )
         return MissingSpecPlan(
             product_key=template.product_key,
             missing_fields=missing,
