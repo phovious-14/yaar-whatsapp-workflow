@@ -6,6 +6,19 @@ from app.schemas.interaction import ListRow, ReplyButton
 
 
 class WhatsAppClient:
+    # Use a class-level shared AsyncClient to preserve TCP connections across requests
+    _client: httpx.AsyncClient | None = None
+
+    @classmethod
+    def get_client(cls) -> httpx.AsyncClient:
+        if cls._client is None or cls._client.is_closed:
+            cls._client = httpx.AsyncClient(
+                timeout=20,
+                limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+                follow_redirects=True
+            )
+        return cls._client
+
     def __init__(self) -> None:
         # Graph API base URL is versioned so upgrades are controlled through config.
         self.base_url = f"https://graph.facebook.com/{settings.whatsapp_api_version}"
@@ -20,14 +33,14 @@ class WhatsAppClient:
             "type": "text",
             "text": {"preview_url": False, "body": body},
         }
-        async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.post(
-                f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
-                headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
-                json=payload,
-            )
-            response.raise_for_status()
-            return response.json()
+        client = self.get_client()
+        response = await client.post(
+            f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
+            headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()
 
     @retry(wait=wait_exponential(min=1, max=20), stop=stop_after_attempt(3))
     async def send_reply_buttons(self, to_phone: str, body: str, buttons: list[ReplyButton]) -> dict:
@@ -48,14 +61,14 @@ class WhatsAppClient:
                 },
             },
         }
-        async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.post(
-                f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
-                headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
-                json=payload,
-            )
-            response.raise_for_status()
-            return response.json()
+        client = self.get_client()
+        response = await client.post(
+            f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
+            headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()
 
     @retry(wait=wait_exponential(min=1, max=20), stop=stop_after_attempt(3))
     async def send_list(self, to_phone: str, body: str, button_text: str, rows: list[ListRow]) -> dict:
@@ -86,14 +99,14 @@ class WhatsAppClient:
                 },
             },
         }
-        async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.post(
-                f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
-                headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
-                json=payload,
-            )
-            response.raise_for_status()
-            return response.json()
+        client = self.get_client()
+        response = await client.post(
+            f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
+            headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()
 
     @retry(wait=wait_exponential(min=1, max=20), stop=stop_after_attempt(3))
     async def request_location(self, to_phone: str, body: str) -> dict:
@@ -109,14 +122,14 @@ class WhatsAppClient:
                 "action": {"name": "send_location"},
             },
         }
-        async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.post(
-                f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
-                headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
-                json=payload,
-            )
-            response.raise_for_status()
-            return response.json()
+        client = self.get_client()
+        response = await client.post(
+            f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
+            headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()
 
     @retry(wait=wait_exponential(min=1, max=20), stop=stop_after_attempt(3))
     async def send_template(self, to_phone: str, template_name: str, language: str, components: list[dict]) -> dict:
@@ -131,22 +144,22 @@ class WhatsAppClient:
                 "components": components,
             },
         }
-        async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.post(
-                f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
-                headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
-                json=payload,
-            )
-            response.raise_for_status()
-            return response.json()
+        client = self.get_client()
+        response = await client.post(
+            f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
+            headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()
 
     async def download_media(self, media_id: str) -> tuple[bytes, str | None, str | None]:
         # Meta media download is two-step: resolve media URL, then download the bytes.
         headers = {"Authorization": f"Bearer {settings.whatsapp_access_token}"}
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            metadata_response = await client.get(f"{self.base_url}/{media_id}", headers=headers)
-            metadata_response.raise_for_status()
-            metadata = metadata_response.json()
-            media_response = await client.get(metadata["url"], headers=headers)
-            media_response.raise_for_status()
-            return media_response.content, metadata.get("mime_type"), metadata.get("filename")
+        client = self.get_client()
+        metadata_response = await client.get(f"{self.base_url}/{media_id}", headers=headers, timeout=30)
+        metadata_response.raise_for_status()
+        metadata = metadata_response.json()
+        media_response = await client.get(metadata["url"], headers=headers, timeout=30)
+        media_response.raise_for_status()
+        return media_response.content, metadata.get("mime_type"), metadata.get("filename")

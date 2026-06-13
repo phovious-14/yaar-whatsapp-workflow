@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.gcp_auth import verify_gcp_oidc_token
 from app.core.database import get_session
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
@@ -20,7 +21,7 @@ router = APIRouter()
 logger = structlog.get_logger(__name__)
 
 
-@router.post("/supplier-followup")
+@router.post("/supplier-followup", dependencies=[Depends(verify_gcp_oidc_token)])
 async def handle_supplier_followup(
     request: Request,
     session: AsyncSession = Depends(get_session),
@@ -116,7 +117,7 @@ async def handle_supplier_followup(
         return {"status": "error"}
 
 
-@router.post("/inquiry-expiry")
+@router.post("/inquiry-expiry", dependencies=[Depends(verify_gcp_oidc_token)])
 async def handle_inquiry_expiry(
     request: Request,
     session: AsyncSession = Depends(get_session),

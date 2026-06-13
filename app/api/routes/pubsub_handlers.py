@@ -13,6 +13,8 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.gcp_auth import verify_gcp_oidc_token
+
 from app.core.config import settings
 from app.core.database import get_session
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
@@ -141,7 +143,7 @@ async def _send_workflow_responses(workflow, from_phone: str) -> None:
             logger.exception("pubsub_text_send_failed", to_phone=from_phone)
 
 
-@router.post("/inbound-message")
+@router.post("/inbound-message", dependencies=[Depends(verify_gcp_oidc_token)])
 async def handle_inbound_push(
     request: Request,
     session: AsyncSession = Depends(get_session),

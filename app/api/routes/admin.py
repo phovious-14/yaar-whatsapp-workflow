@@ -64,8 +64,15 @@ def check_admin_auth(request: Request) -> bool:
         
     try:
         data = json.loads(verified)
+        # Verify session timestamp
+        exp = data.get("exp")
+        if not exp or datetime.now(UTC).timestamp() > exp:
+            raise HTTPException(status_code=401, detail="Session expired")
+            
         if data.get("admin_authenticated") is True:
             return True
+    except HTTPException:
+        raise
     except Exception:
         pass
         
@@ -77,7 +84,12 @@ async def admin_login(request: Request, data: dict):
     username = data.get("username")
     password = data.get("password")
     if username == settings.admin_username and password == settings.admin_password:
-        session_str = json.dumps({"admin_authenticated": True})
+        # Set session duration to 12 hours
+        expiration = datetime.now(UTC) + timedelta(hours=12)
+        session_str = json.dumps({
+            "admin_authenticated": True,
+            "exp": expiration.timestamp()
+        })
         signed_cookie = sign_data(session_str, settings.secret_key)
         
         response = JSONResponse({"status": "success"})

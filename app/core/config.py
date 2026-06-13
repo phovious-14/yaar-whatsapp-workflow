@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     # WhatsApp Business Cloud API credentials from Meta.
     whatsapp_verify_token: str = "replace-me"
     whatsapp_access_token: str = "replace-me"
+    whatsapp_app_secret: str = ""
     whatsapp_phone_number_id: str = "replace-me"
     whatsapp_business_account_id: str = "replace-me"
     whatsapp_api_version: str = "v20.0"

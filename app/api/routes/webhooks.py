@@ -1,11 +1,13 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
+import json
 
 from app.core.config import settings
 from app.core.database import get_session
 from app.core.queue import inbound_queue
+from app.core.security import verify_meta_signature
 from app.models.message_log import MessageLog
 from app.services.webhook_parser import parse_status_updates, parse_whatsapp_messages
 
@@ -26,8 +28,20 @@ async def verify_whatsapp_webhook(
 
 
 @router.post("/whatsapp")
-async def receive_whatsapp_webhook(request: Request, session: AsyncSession = Depends(get_session)) -> dict[str, str]:
-    payload = await request.json()
+async def receive_whatsapp_webhook(
+    request: Request,
+    x_hub_signature_256: str | None = Header(None, alias="X-Hub-Signature-256"),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, str]:
+    body = await request.body()
+
+    # Verify signature if whatsapp_app_secret is configured
+    if settings.whatsapp_app_secret:
+        if not verify_meta_signature(body, x_hub_signature_256, settings.whatsapp_app_secret):
+            logger.warning("webhook_signature_verification_failed", signature=x_hub_signature_256)
+            raise HTTPException(status_code=403, detail="Invalid signature")
+
+    payload = json.loads(body.decode("utf-8"))
     messages = parse_whatsapp_messages(payload)
     statuses = parse_status_updates(payload)
 
