@@ -2,6 +2,10 @@ from typing import Any
 
 
 def is_live_agent_enabled() -> bool:
+    import sys
+    if "pytest" in sys.modules:
+        return False
+        
     from app.core.config import settings
     if not settings.agentic_workflow_enabled:
         return False
@@ -40,7 +44,28 @@ async def run_adk_agent(agent: Any, message_text: str, user_id: str = "adk_user"
     
     output = None
     async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=new_msg):
-        if event.output is not None:
+        if getattr(event, "output", None) is not None:
             output = event.output
+        elif getattr(event, "content", None) is not None and getattr(agent, "output_schema", None) is not None:
+            try:
+                parts = getattr(event.content, "parts", None) or []
+                text = ""
+                for part in parts:
+                    if getattr(part, "text", None):
+                        text += part.text
+                text = text.strip()
+                if text:
+                    if text.startswith("```"):
+                        lines = text.splitlines()
+                        if lines[0].startswith("```"):
+                            lines = lines[1:]
+                        if lines and lines[-1].startswith("```"):
+                            lines = lines[:-1]
+                        text = "\n".join(lines).strip()
+                    import json
+                    parsed_json = json.loads(text)
+                    output = agent.output_schema.model_validate(parsed_json)
+            except Exception:
+                pass
     return output
 

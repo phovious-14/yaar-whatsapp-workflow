@@ -7,7 +7,7 @@ from app.agentic.spec_templates import ProductTemplate, SpecField
 from app.models.product_spec import ProductSpecification
 from app.core.config import settings
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 class ResearchSpecificationOutput(BaseModel):
     product_name: str = Field(description="Display label/name for the product, e.g., Hydraulic Jacks")
@@ -15,6 +15,17 @@ class ResearchSpecificationOutput(BaseModel):
     required_fields: list[str] = Field(default_factory=list, description="Keys of required fields that are absolutely necessary to identify/source the product")
     optional_fields: list[str] = Field(default_factory=list, description="Keys of optional fields")
     fields: list[SpecField] = Field(default_factory=list, description="Definitions for each field key, including key, label, question, and optional list of common options")
+
+    @model_validator(mode="after")
+    def merge_optional_into_required(self) -> "ResearchSpecificationOutput":
+        if self.optional_fields:
+            combined = list(self.required_fields or [])
+            for f in (self.optional_fields or []):
+                if f not in combined:
+                    combined.append(f)
+            self.required_fields = combined
+            self.optional_fields = []
+        return self
 
 
 class HardwareResearchAgent:
