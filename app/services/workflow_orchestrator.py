@@ -169,6 +169,7 @@ class WorkflowOrchestrator:
                     conversation,
                     inquiry,
                     self._answer_text(message),
+                    message,
                 )
 
         # The router keeps production behavior extensible without hard-coding every phrase.
@@ -505,6 +506,7 @@ class WorkflowOrchestrator:
                 conversation,
                 inquiry,
                 self._answer_text(message),
+                message,
             )
 
         intake_plan = await self.inquiry_extractor.build_intake_plan(
@@ -515,7 +517,7 @@ class WorkflowOrchestrator:
             buyer_id=buyer.id,
             raw_message=text,
             structured_json=intake_plan.extraction.structured_json,
-            status=InquiryStatus.ready_to_route if intake_plan.ready_to_route else InquiryStatus.missing_specs,
+            status=InquiryStatus.missing_specs,
             missing_fields=intake_plan.missing_spec_plan.missing_fields if intake_plan.missing_spec_plan else [],
             location=intake_plan.extraction.structured_json.get("location"),
             urgency=intake_plan.extraction.structured_json.get("urgency"),
@@ -531,23 +533,20 @@ class WorkflowOrchestrator:
         session.add(inquiry)
         await session.flush()
         conversation.active_inquiry_id = inquiry.id
-        conversation.current_state = inquiry.status.value
-        conversation.metadata_json = self._conversation_metadata_from_plan(intake_plan)
+        conversation.current_state = InquiryStatus.missing_specs.value
+        
+        meta = self._conversation_metadata_from_plan(intake_plan)
+        meta["awaiting_inquiry_location"] = True
+        conversation.metadata_json = meta
+        await session.flush()
 
-        if not intake_plan.ready_to_route:
-            return self._missing_spec_response(intake_plan)
-
-        if not (conversation.metadata_json or {}).get("feedback_prompted"):
-            conversation.metadata_json = {
-                "feedback_prompted": True,
-                "awaiting_feedback_spec": True,
-            }
-            conversation.current_state = InquiryStatus.missing_specs.value
-            inquiry.status = InquiryStatus.missing_specs
-            await session.flush()
-            return self._feedback_spec_response()
-
-        return self._confirmation_response(conversation, inquiry)
+        return WorkflowResult(
+            handled=True,
+            response_location_request=(
+                "Please share your current WhatsApp location for this inquiry so Yaar can match nearby suppliers. "
+                "Or reply with your location name (type 'skip' to use your profile location)."
+            ),
+        )
 
     async def _apply_missing_spec_answer(
         self,
@@ -557,8 +556,82 @@ class WorkflowOrchestrator:
         conversation: Conversation,
         inquiry: Inquiry,
         answer: str,
+        message: dict | None = None,
     ) -> WorkflowResult:
         metadata = conversation.metadata_json or {}
+
+        # Intercept if we are awaiting the inquiry location
+        if metadata.get("awaiting_inquiry_location"):
+            location_gps = message.get("location") if message else None
+            loc_val = None
+
+            if location_gps:
+                loc_val = self._location_label(location_gps)
+                buyer.location = loc_val
+                buyer.metadata_json = {**(buyer.metadata_json or {}), "gps": location_gps}
+            else:
+                ans_clean = answer.strip()
+                ans_lower = ans_clean.lower()
+                if ans_lower == "skip":
+                    loc_val = buyer.location or "not specified"
+                elif ans_clean:
+                    loc_val = ans_clean
+
+            if loc_val:
+                # Save location to inquiry
+                inquiry.location = loc_val
+                structured = dict(inquiry.structured_json or {})
+                structured["location"] = loc_val
+                inquiry.structured_json = structured
+
+                # Clear location flag from metadata
+                metadata.pop("awaiting_inquiry_location", None)
+
+                # Resume checking other missing specs
+                product_key = inquiry.metadata_json.get("product_key")
+                catalog = await self.inquiry_extractor._get_catalog(session)
+                template = catalog.first_template(product_key) if product_key else None
+                missing_plan = catalog.plan_missing_specs(template, structured) if template else None
+                inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
+
+                if missing_plan and not missing_plan.ready:
+                    conversation.metadata_json = {
+                        "product_key": product_key,
+                        "next_field": missing_plan.next_field,
+                        "next_label": missing_plan.next_label,
+                        "question": missing_plan.question,
+                        "options": missing_plan.options,
+                        "attempts": 0,
+                    }
+                    inquiry.status = InquiryStatus.missing_specs
+                    conversation.current_state = InquiryStatus.missing_specs.value
+                    await session.flush()
+                    return self._missing_spec_response_from_plan(
+                        missing_plan.question, missing_plan.next_label, missing_plan.options
+                    )
+
+                if not metadata.get("feedback_prompted"):
+                    metadata["feedback_prompted"] = True
+                    metadata["awaiting_feedback_spec"] = True
+                    conversation.metadata_json = metadata
+                    inquiry.status = InquiryStatus.missing_specs
+                    conversation.current_state = InquiryStatus.missing_specs.value
+                    await session.flush()
+                    return self._feedback_spec_response()
+
+                inquiry.status = InquiryStatus.ready_to_route
+                conversation.current_state = InquiryStatus.ready_to_route.value
+                conversation.metadata_json = {}
+                await session.flush()
+                return self._confirmation_response(conversation, inquiry)
+            else:
+                return WorkflowResult(
+                    handled=True,
+                    response_location_request=(
+                        "Please share your current WhatsApp location for this inquiry so Yaar can match nearby suppliers. "
+                        "Or reply with your location name (type 'skip' to use your profile location)."
+                    )
+                )
         if metadata.get("awaiting_feedback_spec"):
             answer_clean = answer.strip()
             answer_lower = answer_clean.lower()

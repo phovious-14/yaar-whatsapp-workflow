@@ -335,4 +335,84 @@ def test_supplier_onboarding_flow_with_categories() -> None:
     assert "registration received" in result.response_text
 
 
+def test_buyer_inquiry_location_first_flow() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import asyncio
+    from app.services.workflow_orchestrator import WorkflowOrchestrator
+    from app.models.user import User, Buyer, UserRole
+    from app.models.conversation import Conversation
+    from app.models.inquiry import Inquiry, InquiryStatus
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+
+    mock_res = MagicMock()
+    mock_res.scalars.return_value.all.return_value = []
+    mock_res.scalar_one_or_none.return_value = None
+    async def mock_execute(stmt, *args, **kwargs):
+        return mock_res
+    session.execute.side_effect = mock_execute
+
+    user = User(phone="919999999999", role=UserRole.buyer, language="en")
+    buyer = Buyer(id="buyer-1", user_id="user-1", location="Odhav")
+    service._ensure_buyer = AsyncMock(return_value=buyer)
+
+    # 1. Start a new inquiry - should ask for location first
+    conversation = Conversation(user_id="user-1", current_state="registered")
+    message = {"body_text": "Need M8 x 40 SS bolts 500 pcs"}
+    
+    result = asyncio.run(service._handle_buyer_inquiry(session, user, conversation, message))
+
+    assert conversation.current_state == InquiryStatus.missing_specs.value
+    assert conversation.metadata_json.get("awaiting_inquiry_location") is True
+    assert "Please share your current WhatsApp location" in result.response_location_request
+
+    # 2. Simulate providing GPS location
+    inquiry = Inquiry(
+        id="inq-123",
+        buyer_id="buyer-1",
+        raw_message="Need M8 x 40 SS bolts 500 pcs",
+        structured_json={"diameter": "M8", "length": "40mm", "material": "SS304", "quantity": 500},
+        metadata_json={"short_code": "YQ-12345", "product_key": "bolts", "product_name": "Bolts"},
+    )
+    session.get.return_value = inquiry
+    location_msg = {"location": {"latitude": 23.0225, "longitude": 72.5714}}
+    
+    result = asyncio.run(service._apply_missing_spec_answer(
+        session, user, buyer, conversation, inquiry, "", location_msg
+    ))
+
+    assert conversation.metadata_json.get("awaiting_inquiry_location") is None
+    assert inquiry.location == "23.0225,72.5714"
+    assert inquiry.structured_json["location"] == "23.0225,72.5714"
+    
+    # Since no other specs are missing, it should proceed to confirmation/feedback
+    assert conversation.current_state in {InquiryStatus.ready_to_route.value, InquiryStatus.missing_specs.value}
+
+    # 3. Simulate skip location
+    buyer.location = "Odhav"
+    conversation.metadata_json = {"awaiting_inquiry_location": True, "product_key": "bolts"}
+    inquiry.location = None
+    inquiry.structured_json = {"diameter": "M8", "length": "40mm", "material": "SS304", "quantity": 500}
+    
+    result = asyncio.run(service._apply_missing_spec_answer(
+        session, user, buyer, conversation, inquiry, "skip", {}
+    ))
+    
+    assert conversation.metadata_json.get("awaiting_inquiry_location") is None
+    assert inquiry.location == "Odhav" # fallbacks to profile location
+
+    # 4. Simulate text location name
+    conversation.metadata_json = {"awaiting_inquiry_location": True, "product_key": "bolts"}
+    inquiry.location = None
+    inquiry.structured_json = {"diameter": "M8", "length": "40mm", "material": "SS304", "quantity": 500}
+    
+    result = asyncio.run(service._apply_missing_spec_answer(
+        session, user, buyer, conversation, inquiry, "Sanand", {}
+    ))
+    
+    assert conversation.metadata_json.get("awaiting_inquiry_location") is None
+    assert inquiry.location == "Sanand"
+
+
 
