@@ -27,7 +27,7 @@ def test_webhook_signature_verification() -> None:
     expected_sig = "sha256=" + hmac.new(secret.encode(), body, sha256).hexdigest()
 
     # When secret is configured
-    with patch.object(settings, "whatsapp_app_secret", secret), patch.object(settings, "app_env", "production"):
+    with patch.object(settings, "whatsapp_app_secret", secret):
         # Missing header -> 403
         res = client.post("/whatsapp", content=body)
         assert res.status_code == 403
