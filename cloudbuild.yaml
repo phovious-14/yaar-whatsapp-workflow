@@ -45,7 +45,7 @@ steps:
       - --cpu=1
       - --memory=512Mi
       - --timeout=60
-      - --set-env-vars=APP_ENV=production,GCP_PROJECT_ID=${PROJECT_ID},GCP_REGION=${_REGION},USE_PUBSUB=true,USE_CLOUD_TASKS=true,USE_VERTEX_AI=true,AGENTIC_WORKFLOW_ENABLED=true,WHATSAPP_APP_SECRET=hanuman,CLOUD_TASKS_OIDC_SERVICE_ACCOUNT=yaar-runtime@${PROJECT_ID}.iam.gserviceaccount.com,CLOUD_RUN_BASE_URL=https://${_SERVICE}-1760994582.asia-south1.run.app
+      - --set-env-vars=APP_ENV=production,GCP_PROJECT_ID=${PROJECT_ID},GCP_REGION=${_REGION},USE_PUBSUB=true,USE_CLOUD_TASKS=true,USE_VERTEX_AI=true,AGENTIC_WORKFLOW_ENABLED=true,WHATSAPP_APP_SECRET=hanuman,CLOUD_TASKS_OIDC_SERVICE_ACCOUNT=yaar-runtime@${PROJECT_ID}.iam.gserviceaccount.com,CLOUD_RUN_BASE_URL=https://${_SERVICE}-1760994582.asia-south1.run.app,ADMIN_USERNAME=admin,ADMIN_PASSWORD=admin123,SECRET_KEY=yaar-admin-session-secret-key-change-me
       - --update-secrets=WHATSAPP_ACCESS_TOKEN=WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_VERIFY_TOKEN=WHATSAPP_VERIFY_TOKEN:latest,WHATSAPP_PHONE_NUMBER_ID=WHATSAPP_PHONE_NUMBER_ID:latest,DATABASE_URL=DATABASE_URL:latest,SYNC_DATABASE_URL=SYNC_DATABASE_URL:latest
 
 images:
