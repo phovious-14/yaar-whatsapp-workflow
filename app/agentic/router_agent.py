@@ -108,7 +108,7 @@ class MessageRouterAgent:
             return self._output(MessageIntent.switch_role, 0.9, "Role switch or role selection detected.")
 
         if request.current_state in {InquiryState.missing_specs, InquiryState.draft_inquiry} and normalized:
-            if not self._looks_like_new_inquiry(normalized):
+            if not self._looks_like_new_inquiry(normalized, request.current_state):
                 return self._output(MessageIntent.clarification_answer, 0.76, "Current state expects a buyer answer.")
 
         if self._looks_like_supplier_quote(normalized, request):
@@ -123,7 +123,7 @@ class MessageRouterAgent:
         if request.message_type in {"image", "document", "audio", "voice"}:
             return self._output(MessageIntent.new_inquiry, 0.68, "Media message may contain a sourcing requirement.")
 
-        if self._looks_like_new_inquiry(normalized):
+        if self._looks_like_new_inquiry(normalized, request.current_state):
             return self._output(MessageIntent.new_inquiry, 0.82, "Sourcing requirement language detected.")
 
         return self._unknown("No reliable routing signal.")
@@ -176,7 +176,7 @@ class MessageRouterAgent:
             return any(term in normalized for term in quote_terms)
         return False
 
-    def _looks_like_new_inquiry(self, normalized: str) -> bool:
+    def _looks_like_new_inquiry(self, normalized: str, current_state: InquiryState = InquiryState.registered) -> bool:
         buy_terms = ["need", "want", "require", "looking for", "source", "buy", "chahiye", "joiye", "joie"]
         product_terms = [
             "bolt",
@@ -193,16 +193,29 @@ class MessageRouterAgent:
             "cable",
             "mcb",
             "led",
+            "pcb",
         ]
         has_buy_term = any(term in normalized for term in buy_terms)
         has_product_term = any(term in normalized for term in product_terms)
-        if has_buy_term and not has_product_term:
+        
+        # If the user is currently answering missing specs, require both buy term and product term
+        # to classify as a new inquiry (to avoid treating answers containing product keywords as new inquiries).
+        in_specs_state = current_state in {InquiryState.missing_specs, InquiryState.draft_inquiry}
+        if in_specs_state:
+            return has_buy_term and has_product_term
+            
+        # Outside of missing specs collection, any product keyword (e.g. "M8 bolt, 20 piece")
+        # is sufficient to trigger a new inquiry.
+        if has_product_term:
+            return True
+            
+        if has_buy_term:
             is_help_or_cancel = any(term in normalized for term in ["help", "cancel", "stop", "feedback", "support"])
             if not is_help_or_cancel:
                 words = [w for w in normalized.split() if w not in buy_terms]
                 if words:
                     return True
-        return has_buy_term and has_product_term
+        return False
 
     def _output(self, intent: MessageIntent, confidence: float, reason: str) -> RouterAgentOutput:
         return RouterAgentOutput(intent=intent, confidence=confidence, reason=reason)

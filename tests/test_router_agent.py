@@ -33,6 +33,11 @@ def test_router_detects_new_buyer_inquiry() -> None:
     assert classify("Need M8 SS bolts 500 pcs near Odhav") == MessageIntent.new_inquiry
 
 
+def test_router_detects_new_buyer_inquiry_without_buy_verbs() -> None:
+    assert classify("M8 bolt, 20 piece") == MessageIntent.new_inquiry
+    assert classify("10 Layer FR4 PCB") == MessageIntent.new_inquiry
+
+
 def test_router_detects_unknown_product_inquiry() -> None:
     assert classify("Need abrasives") == MessageIntent.new_inquiry
     assert classify("Need abrasives 500 pcs near Odhav") == MessageIntent.new_inquiry
