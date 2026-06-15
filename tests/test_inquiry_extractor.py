@@ -60,7 +60,7 @@ def test_extractor_asks_one_screw_spec_at_a_time() -> None:
     assert plan.missing_spec_plan.next_field == "subcategory"
     assert plan.missing_spec_plan.next_label == "Screw Type"
     assert plan.next_prompt is not None
-    assert plan.next_prompt.body == "I can route this faster if I know one more detail.\n\nWhat type of screw do you need?"
+    assert plan.next_prompt.body == "What type of screw do you need?"
     assert plan.next_prompt.button_text == "Screw Type"
 
 

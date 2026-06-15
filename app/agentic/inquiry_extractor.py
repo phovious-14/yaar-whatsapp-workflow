@@ -295,6 +295,6 @@ class InquiryExtractorAgent:
             return None
         label = missing_plan.next_label or missing_plan.next_field or "Detail"
         return MissingSpecPrompt(
-            body=f"I can route this faster if I know one more detail.\n\n{missing_plan.question}",
+            body=missing_plan.question,
             button_text=label,
         )

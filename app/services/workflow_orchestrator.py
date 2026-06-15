@@ -1450,7 +1450,7 @@ class WorkflowOrchestrator:
         options: list[str],
     ) -> WorkflowResult:
         # Options become WhatsApp list rows; open-ended specs remain text prompts.
-        body = f"I can route this faster if I know one more detail.\n\n{question or 'Please share the missing specification.'}"
+        body = question or 'Please share the missing specification.'
         if options:
             rows = [
                 ListRow(id=f"spec_answer_{index}", title=option[:24], description=label)
