@@ -1216,8 +1216,8 @@ class WorkflowOrchestrator:
         if not inquiry:
             return WorkflowResult(handled=True, response_text="This inquiry is no longer available.")
         
-        # Allow selections in both buyer_reviewing and supplier_selected states so buyer can select multiple quotes
-        if inquiry.status not in {InquiryStatus.buyer_reviewing, InquiryStatus.supplier_selected}:
+        # Allow selections in buyer_reviewing, supplier_selected, and quotes_ready states so buyer can select multiple quotes
+        if inquiry.status not in {InquiryStatus.buyer_reviewing, InquiryStatus.supplier_selected, InquiryStatus.quotes_ready}:
             return WorkflowResult(
                 handled=True,
                 response_text=f"This inquiry {self._inquiry_code(inquiry)} is no longer in review status.",

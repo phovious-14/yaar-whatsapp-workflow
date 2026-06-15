@@ -270,6 +270,29 @@ def test_contact_quote_selection_returns_mobile_number() -> None:
     assert mock_inquiry.status == InquiryStatus.supplier_selected
 
 
+def test_contact_quote_selection_quotes_ready_status() -> None:
+    from app.models.user import User, Supplier
+    
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    
+    mock_inquiry = Inquiry(id="inq-123", status=InquiryStatus.quotes_ready, metadata_json={"short_code": "YQ-ABC123"})
+    mock_quote = Quote(id="quote-123", inquiry_id="inq-123", supplier_id="sup-1")
+    
+    mock_supplier_user = User(phone="919876543210")
+    mock_supplier = Supplier(id="sup-1", user_id="user-1", shop_name="Test Shop")
+    
+    session.get.side_effect = [mock_quote, mock_inquiry, mock_supplier, mock_supplier_user]
+    
+    user = User(phone="919999999999")
+    result = asyncio.run(service._confirm_quote_selection(session, user, "contact_quote_quote-123"))
+    
+    assert result.handled is True
+    assert "Mobile Number: 919876543210" in result.response_text
+    assert mock_inquiry.status == InquiryStatus.supplier_selected
+
+
+
 
 def test_send_supplier_quote_options_returns_interaction() -> None:
     service = WorkflowOrchestrator()
