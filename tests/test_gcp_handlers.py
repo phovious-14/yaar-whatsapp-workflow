@@ -175,6 +175,53 @@ def test_tasks_supplier_followup_success(mock_wa_client, client) -> None:
 
 
 @patch("app.api.routes.cloud_tasks_handlers.WhatsAppClient")
+def test_tasks_supplier_followup_marks_unresponded_on_third_try(mock_wa_client, client) -> None:
+    mock_wa = AsyncMock()
+    mock_wa_client.return_value = mock_wa
+
+    mock_session = AsyncMock()
+
+    mock_inquiry = Inquiry(
+        id="inq-1",
+        status=InquiryStatus.waiting_for_quotes,
+        structured_json={"product": "SS Bolts 10mm"},
+    )
+    mock_route = InquirySupplierRoute(
+        inquiry_id="inq-1",
+        supplier_id="sup-1",
+        status=InquirySupplierRouteStatus.sent,
+        retry_count=2,
+    )
+    mock_supplier = Supplier(id="sup-1", user_id="user-s1")
+    mock_user = User(id="user-s1", phone="919888888888")
+
+    m_inq_res = MagicMock()
+    m_inq_res.scalar_one_or_none.return_value = mock_inquiry
+    m_route_res = MagicMock()
+    m_route_res.scalar_one_or_none.return_value = mock_route
+    m_sup_res = MagicMock()
+    m_sup_res.scalar_one_or_none.return_value = mock_supplier
+    m_user_res = MagicMock()
+    m_user_res.scalar_one_or_none.return_value = mock_user
+
+    mock_session.execute.side_effect = [m_inq_res, m_route_res, m_sup_res, m_user_res]
+
+    from app.core.database import get_session
+    client.app.dependency_overrides[get_session] = lambda: mock_session
+
+    payload = {"inquiry_id": "inq-1", "supplier_id": "sup-1"}
+    res = client.post("/tasks/supplier-followup", json=payload)
+
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok"}
+    assert mock_route.status == InquirySupplierRouteStatus.no_response
+    assert mock_route.metadata_json.get("unresponded") is True
+    mock_wa.send_text.assert_not_called()
+
+    client.app.dependency_overrides.clear()
+
+
+@patch("app.api.routes.cloud_tasks_handlers.WhatsAppClient")
 def test_tasks_inquiry_expiry_success(mock_wa_client, client) -> None:
     mock_wa = AsyncMock()
     mock_wa_client.return_value = mock_wa

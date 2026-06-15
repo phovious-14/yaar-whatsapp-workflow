@@ -512,10 +512,13 @@ async def route_suppliers(
         )
         existing_route = (await session.execute(route_stmt)).scalar_one_or_none()
         
+        from app.cloud.cloud_tasks_service import CloudTasksService
+        tasks_service = CloudTasksService()
+        
         if existing_route:
             existing_route.status = InquirySupplierRouteStatus.sent
             existing_route.sent_at = datetime.now(UTC)
-            existing_route.retry_count += 1
+            existing_route.retry_count = 0
             existing_route.metadata_json = {
                 **(existing_route.metadata_json or {}),
                 "short_code": code
@@ -526,11 +529,17 @@ async def route_suppliers(
                 supplier_id=supplier_id,
                 status=InquirySupplierRouteStatus.sent,
                 sent_at=datetime.now(UTC),
+                retry_count=0,
                 metadata_json={
                     "short_code": code
                 }
             )
             session.add(route)
+            
+        try:
+            tasks_service.schedule_supplier_followup(inquiry_id=id, supplier_id=supplier_id, delay_minutes=30)
+        except Exception:
+            pass
             
         supplier = await session.get(Supplier, supplier_id)
         if supplier:

@@ -868,6 +868,15 @@ class WorkflowOrchestrator:
                 },
             )
             session.add(route)
+            try:
+                from app.cloud.cloud_tasks_service import CloudTasksService
+                CloudTasksService().schedule_supplier_followup(
+                    inquiry_id=inquiry.id,
+                    supplier_id=match.supplier_id,
+                    delay_minutes=30,
+                )
+            except Exception:
+                pass
             route_messages.append(
                 OutboundMessage(
                     to_phone=supplier_candidate.phone,

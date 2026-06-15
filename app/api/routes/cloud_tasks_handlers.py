@@ -98,18 +98,38 @@ async def handle_supplier_followup(
         # Build the product description from structured_json.
         product_desc = inquiry.structured_json.get("product", "a product") if inquiry.structured_json else "a product"
 
-        # Send followup reminder.
-        client = WhatsAppClient()
-        try:
-            await client.send_text(
-                supplier_user.phone,
-                f"🔔 Reminder: You have a pending inquiry for *{product_desc}*.\n\n"
-                "Please reply with your quote (price, delivery time) or type *decline* to skip.",
-            )
+        # Send followup reminder if retry_count < 2, else mark as unresponded.
+        if route.retry_count < 2:
+            client = WhatsAppClient()
+            try:
+                await client.send_text(
+                    supplier_user.phone,
+                    f"🔔 Reminder: You have a pending inquiry for *{product_desc}*.\n\n"
+                    "Please reply with your quote (price, delivery time) or type *decline* to skip.",
+                )
+            except Exception:
+                logger.exception("supplier_followup_send_failed", supplier_id=supplier_id)
+
             route.retry_count += 1
             await session.commit()
-        except Exception:
-            logger.exception("supplier_followup_send_failed", supplier_id=supplier_id)
+
+            try:
+                from app.cloud.cloud_tasks_service import CloudTasksService
+                CloudTasksService().schedule_supplier_followup(
+                    inquiry_id=inquiry_id,
+                    supplier_id=supplier_id,
+                    delay_minutes=30,
+                )
+            except Exception:
+                pass
+        else:
+            route.status = InquirySupplierRouteStatus.no_response
+            route.metadata_json = {
+                **(route.metadata_json or {}),
+                "unresponded": True,
+            }
+            await session.commit()
+            logger.info("supplier_followup_marked_unresponded", supplier_id=supplier_id, inquiry_id=inquiry_id)
 
         return {"status": "ok"}
     except Exception:
