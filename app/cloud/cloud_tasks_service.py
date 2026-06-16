@@ -59,7 +59,10 @@ class CloudTasksService:
             }
             service_account = oidc_service_account or settings.cloud_tasks_oidc_service_account
             if service_account:
-                task["http_request"]["oidc_token"] = {"service_account_email": service_account}
+                task["http_request"]["oidc_token"] = {
+                    "service_account_email": service_account,
+                    "audience": settings.cloud_run_base_url,
+                }
             response = client.create_task(request={"parent": parent, "task": task})
             logger.info("cloud_task_created", queue=queue_id, task_name=response.name)
             return {"name": response.name, "schedule_time": run_at.isoformat()}

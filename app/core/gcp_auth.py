@@ -24,18 +24,23 @@ async def verify_gcp_oidc_token(
     token = authorization.split(" ")[1]
     try:
         # Verify token claims using Google's certificate endpoints.
-        # The audience must match the base URL of our Cloud Run service.
-        audience = settings.cloud_run_base_url
+        # First verify the token signature without audience check, then manually validate audience.
         claim = id_token.verify_oauth2_token(
             token,
             requests.Request(),
-            audience=audience
+            audience=None
         )
         # Verify token issuer is Google
         if claim.get("iss") not in {"accounts.google.com", "https://accounts.google.com"}:
             raise ValueError("Wrong issuer")
             
+        aud = claim.get("aud")
+        base_url = settings.cloud_run_base_url
+        if not aud or not (aud == base_url or aud.startswith(base_url + "/")):
+            raise ValueError(f"Audience mismatch: expected {base_url}, got {aud}")
+            
         logger.info("gcp_oidc_token_verified", email=claim.get("email"))
     except Exception as e:
         logger.warning("gcp_oidc_verification_failed", error=str(e))
         raise HTTPException(status_code=403, detail="Invalid GCP OIDC Token")
+

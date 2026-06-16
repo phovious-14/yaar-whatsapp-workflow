@@ -71,7 +71,7 @@ def test_gcp_oidc_validation(mock_verify) -> None:
 
         # Valid OIDC token -> Proceed to handler (which might return Status or trigger logic)
         mock_verify.side_effect = None
-        mock_verify.return_value = {"iss": "https://accounts.google.com", "email": "pubsub@project.iam.gserviceaccount.com"}
+        mock_verify.return_value = {"iss": "https://accounts.google.com", "email": "pubsub@project.iam.gserviceaccount.com", "aud": "https://my-service-url"}
         
         with patch("app.api.routes.pubsub_handlers._decode_pubsub_envelope", return_value={"provider_message_id": "test_id"}), \
              patch("app.api.routes.pubsub_handlers._message_already_processed", return_value=True):
