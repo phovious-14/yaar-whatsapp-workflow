@@ -119,6 +119,9 @@ async def check_auth_status(request: Request):
         return {"authenticated": False}
     try:
         data = json.loads(verified)
+        exp = data.get("exp")
+        if not exp or datetime.now(UTC).timestamp() > exp:
+            return {"authenticated": False}
         return {"authenticated": data.get("admin_authenticated", False)}
     except Exception:
         return {"authenticated": False}
