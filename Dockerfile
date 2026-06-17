@@ -19,8 +19,7 @@ WORKDIR /app
 
 # Upgrade all base packages, install curl and tesseract-ocr, and purge perl to fix scanned vulnerabilities
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    curl \
-    tesseract-ocr && \
+    curl tesseract-ocr && \
     apt-get purge -y --allow-remove-essential perl perl-base && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*

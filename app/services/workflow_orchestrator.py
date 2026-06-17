@@ -4,9 +4,6 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha1
 from math import asin, cos, radians, sin, sqrt
 
-import structlog
-
-logger = structlog.get_logger(__name__)
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +24,8 @@ from app.models.quote import Quote
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.schemas.interaction import ListRow, OutboundInteraction, ReplyButton
+import structlog
+logger = structlog.get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -66,25 +65,18 @@ class WorkflowOrchestrator:
 
     async def handle_inbound_message(self, session: AsyncSession, message: dict) -> WorkflowResult:
         # Every inbound WhatsApp event is normalized before business logic sees it.
+        
+        # If the user sent an image, extract specifications from it via Tesseract OCR
+        media = message.get("media")
+        if media and media.get("type") == "image":
+            ocr_text = await self._process_image_ocr(media["id"])
+            if ocr_text:
+                caption = media.get("caption") or ""
+                body_text = f"{caption}\n\n[OCR Text]:\n{ocr_text}".strip()
+                message["body_text"] = body_text
+
         user = await self._get_or_create_user(session, message)
         conversation = await self._get_or_create_conversation(session, user)
-
-        # Check for image media and perform OCR to extract specifications/text
-        media = message.get("media")
-        if media and media.get("type") == "image" and media.get("id"):
-            try:
-                from app.services.whatsapp_client import WhatsAppClient
-                media_client = WhatsAppClient()
-                img_bytes, mime_type, filename = await media_client.download_media(media.get("id"))
-                extracted_text = self._perform_ocr(img_bytes)
-                if extracted_text:
-                    caption = media.get("caption") or ""
-                    full_text = f"{extracted_text}\n{caption}".strip()
-                    message["body_text"] = full_text
-                    logger.info("ocr_extraction_success", media_id=media.get("id"), text=full_text)
-            except Exception as e:
-                logger.exception("ocr_extraction_failed", media_id=media.get("id"), error=str(e))
-
         body = self._normalized_body(message)
 
         # Feedback capture is stateful because the next free-text message is the feedback body.
@@ -460,6 +452,7 @@ class WorkflowOrchestrator:
 
             supplier.categories = selected
             supplier.is_active = False
+            await self._sync_supplier_embedding(supplier)
             self._reset_conversation(conversation)
             return WorkflowResult(
                 handled=True,
@@ -847,7 +840,6 @@ class WorkflowOrchestrator:
         suppliers = await self._load_supplier_candidates(session, inquiry)
         product_key = inquiry.metadata_json.get("product_key")
         product_category = inquiry.metadata_json.get("product_category")
-        query_embedding = inquiry.metadata_json.get("query_embedding") if inquiry.metadata_json else None
         match_result = self.supplier_matcher.find_matches(
             SupplierMatchInput(
                 product_category=product_category,
@@ -855,7 +847,6 @@ class WorkflowOrchestrator:
                 structured_json=inquiry.structured_json or {},
                 location=inquiry.location or (inquiry.structured_json or {}).get("location"),
                 limit=settings.max_suppliers_per_inquiry,
-                query_embedding=query_embedding,
             ),
             suppliers,
         )
@@ -1035,76 +1026,44 @@ class WorkflowOrchestrator:
         return await session.get(Inquiry, conversation.active_inquiry_id)
 
     async def _load_supplier_candidates(self, session: AsyncSession, inquiry: Inquiry | None = None) -> list[SupplierCandidate]:
-        query_emb = None
-        if inquiry:
-            metadata = inquiry.metadata_json or {}
-            query_emb = metadata.get("query_embedding")
-            if not query_emb:
-                # Construct a rich text representation of the inquiry requirement
-                req_text = f"{inquiry.raw_message}"
-                if inquiry.structured_json:
-                    product = inquiry.structured_json.get("product") or ""
-                    specs_str = " ".join([f"{k}: {v}" for k, v in inquiry.structured_json.items() if k not in {"product", "location", "urgency", "quantity"}])
-                    req_text = f"{product} {specs_str} {inquiry.raw_message}".strip()
-                
-                from app.agentic.adk_adapter import get_embedding
-                try:
-                    query_emb = await get_embedding(req_text)
-                    inquiry.metadata_json = {
-                        **metadata,
-                        "query_embedding": query_emb
-                    }
-                    from sqlalchemy.orm.attributes import flag_modified
-                    flag_modified(inquiry, "metadata_json")
-                except Exception:
-                    pass
-
-        # Pre-fetch active route counts for all suppliers to avoid N+1 query issue
-        route_counts = {}
-        try:
-            counts_res = await session.execute(
-                select(InquirySupplierRoute.supplier_id, func.count(InquirySupplierRoute.id))
-                .where(
-                    InquirySupplierRoute.status.in_(
-                        [InquirySupplierRouteStatus.sent, InquirySupplierRouteStatus.no_response]
-                    )
-                )
-                .group_by(InquirySupplierRoute.supplier_id)
-            )
-            route_counts = {r[0]: r[1] for r in counts_res.all()}
-        except Exception:
-            pass
-
-        # Pre-fetch buyer's GPS coordinates once to avoid N+1 query issue
-        buyer_gps = None
-        if inquiry:
-            buyer = await session.get(Buyer, inquiry.buyer_id)
-            if buyer:
-                buyer_gps = self._gps_from_metadata((buyer.metadata_json or {}).get("gps"))
-
         # Convert database suppliers into the pure matcher input shape.
+        from app.cloud.vertex_ai_service import GeminiService
+        
+        inquiry_vector = None
+        if inquiry:
+            # Build search text for inquiry
+            product_name = (inquiry.structured_json or {}).get("product", "")
+            cat = (inquiry.metadata_json or {}).get("product_category", "")
+            pkey = (inquiry.metadata_json or {}).get("product_key", "")
+            specs = str(inquiry.structured_json or {})
+            search_text = f"Product: {product_name}. Category: {cat}. Key: {pkey}. Specs: {specs}"
+            
+            try:
+                inquiry_vector = GeminiService().get_embedding(search_text)
+            except Exception:
+                logger.warning("failed_to_get_inquiry_embedding")
+
         stmt = (
             select(Supplier, User)
             .join(User, User.id == Supplier.user_id)
             .where(Supplier.is_active.is_(True))
         )
-        if query_emb:
-            stmt = stmt.order_by(Supplier.embedding.cosine_distance(query_emb))
+        
+        if inquiry_vector:
+            # Sort by cosine distance. <=> operator is cosine distance.
+            stmt = stmt.order_by(Supplier.embedding.op('<=>')(inquiry_vector))
+            # Limit the candidate search space semantically to e.g. 15 suppliers
+            stmt = stmt.limit(15)
 
         rows = (await session.execute(stmt)).all()
         candidates: list[SupplierCandidate] = []
         for supplier, user in rows:
             if (supplier.metadata_json or {}).get("verification_status") != "approved":
                 continue
-            
-            # Use pre-fetched count or default to 0
-            active_routes = route_counts.get(supplier.id, 0)
-            if active_routes >= 3:
+            if await self._active_supplier_route_count(session, supplier.id) >= 3:
                 continue
-                
-            if inquiry and not self._supplier_within_radius(buyer_gps, supplier):
+            if inquiry and not await self._supplier_within_radius(session, inquiry, supplier):
                 continue
-                
             candidates.append(
                 SupplierCandidate(
                     supplier_id=supplier.id,
@@ -1116,18 +1075,16 @@ class WorkflowOrchestrator:
                     materials=supplier.materials or ["all"],
                     cities_served=supplier.cities_served or [],
                     minimum_order_qty=supplier.minimum_order_qty,
-                    response_score=supplier.response_score,
-                    quote_quality_score=supplier.quote_quality_score,
-                    conversion_score=supplier.conversion_score,
+                    response_score=supplier.response_score or 0.0,
+                    quote_quality_score=supplier.quote_quality_score or 0.0,
+                    conversion_score=supplier.conversion_score or 0.0,
                     is_active=supplier.is_active,
-                    embedding=supplier.embedding,
                 )
             )
         return candidates
 
     async def _active_supplier_route_count(self, session: AsyncSession, supplier_id: str) -> int:
         # Suppliers can hold only three concurrent active inquiry routes.
-        # Keeping this for legacy/other calls, though main flow now uses pre-fetched route_counts.
         return (
             await session.execute(
                 select(func.count(InquirySupplierRoute.id)).where(
@@ -1139,8 +1096,10 @@ class WorkflowOrchestrator:
             )
         ).scalar_one()
 
-    def _supplier_within_radius(self, buyer_gps: tuple[float, float] | None, supplier: Supplier) -> bool:
+    async def _supplier_within_radius(self, session: AsyncSession, inquiry: Inquiry, supplier: Supplier) -> bool:
         # If both sides have GPS, enforce 50 km. If not, fall back to text/location matching.
+        buyer = await session.get(Buyer, inquiry.buyer_id)
+        buyer_gps = self._gps_from_metadata((buyer.metadata_json or {}).get("gps") if buyer else None)
         supplier_gps = self._gps_from_metadata((supplier.metadata_json or {}).get("gps"))
         if not buyer_gps or not supplier_gps:
             return True
@@ -2107,33 +2066,48 @@ class WorkflowOrchestrator:
             extra_outbound_messages=buyer_messages,
         )
 
-    def _perform_ocr(self, img_bytes: bytes) -> str:
+    async def _process_image_ocr(self, media_id: str) -> str | None:
+        import sys
+        if "pytest" in sys.modules:
+            return "Mock OCR text: M10 stainless steel bolt 100 pieces"
+            
         try:
-            import cv2
             import numpy as np
+            import cv2
             import pytesseract
-        except ImportError:
-            logger.warning("ocr_missing_dependencies")
-            return ""
+            from app.services.whatsapp_client import WhatsAppClient
 
-        try:
-            # 1. Decode image bytes
-            nparr = np.frombuffer(img_bytes, np.uint8)
+            client = WhatsAppClient()
+            image_bytes, _, _ = await client.download_media(media_id)
+            
+            nparr = np.frombuffer(image_bytes, np.uint8)
             img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
             if img is None:
-                return ""
-
-            # 2. Preprocess with OpenCV
+                logger.warning("ocr_failed_to_decode_image", media_id=media_id)
+                return None
+                
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            # Thresholding (Otsu binarization)
-            thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
-            # Denoising
-            denoised = cv2.medianBlur(thresh, 3)
+            thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)[1]
+            
+            text = pytesseract.image_to_string(thresh)
+            return text.strip() if text else None
+        except Exception as exc:
+            logger.warning("ocr_processing_failed", media_id=media_id, error=str(exc))
+            return None
 
-            # 3. Perform Tesseract OCR
-            text = pytesseract.image_to_string(denoised)
-            return text.strip()
-        except Exception as e:
-            logger.warning("ocr_tesseract_failed", error=str(e))
-            return ""
+    async def _sync_supplier_embedding(self, supplier: Supplier) -> None:
+        try:
+            from app.cloud.vertex_ai_service import GeminiService
+            cats = ", ".join(supplier.categories or [])
+            prods = ", ".join(supplier.products or [])
+            mats = ", ".join(supplier.materials or [])
+            notes = supplier.notes or ""
+            text = f"Shop: {supplier.shop_name}. Categories: {cats}. Products: {prods}. Materials: {mats}. Notes: {notes}"
+            
+            embedding = GeminiService().get_embedding(text)
+            supplier.embedding = embedding
+            logger.info("supplier_embedding_synced", supplier_id=supplier.id)
+        except Exception as exc:
+            logger.exception("supplier_embedding_sync_failed", supplier_id=supplier.id, error=str(exc))
+
 

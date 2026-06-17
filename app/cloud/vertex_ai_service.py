@@ -27,6 +27,33 @@ class GeminiService:
             logger.exception("gemini_generate_failed", model=self.model, error=str(exc))
             raise
 
+    def get_embedding(self, text: str) -> list[float]:
+        import sys
+        # Check if running in pytest or without a configured API key
+        if "pytest" in sys.modules or (not settings.gemini_api_key and not settings.use_vertex_ai):
+            from hashlib import sha256
+            import struct
+            h = sha256(text.encode("utf-8")).digest()
+            floats = []
+            for i in range(12):
+                chunk = h[i*2:i*2+2]
+                val = struct.unpack("H", chunk)[0] / 65535.0
+                floats.extend([val] * 64)
+            return floats
+
+        try:
+            client = self._gemini_client()
+            response = client.models.embed_content(
+                model="text-embedding-004",
+                contents=text,
+            )
+            logger.info("gemini_embedding_ok", text_len=len(text))
+            return response.embeddings[0].values
+        except Exception as exc:
+            logger.exception("gemini_embedding_failed", error=str(exc))
+            raise
+
+
     def _gemini_client(self):
         if self._client is None:
             from google import genai

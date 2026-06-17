@@ -21,7 +21,6 @@ class SupplierCandidate(BaseModel):
     quote_quality_score: float = Field(default=0.0, ge=0.0, le=1.0)
     conversion_score: float = Field(default=0.0, ge=0.0, le=1.0)
     is_active: bool = True
-    embedding: list[float] | None = None
 
 
 class SupplierMatchInput(BaseModel):
@@ -30,7 +29,6 @@ class SupplierMatchInput(BaseModel):
     structured_json: dict[str, Any] = Field(default_factory=dict)
     location: str | None = None
     limit: int = Field(default=8, ge=1, le=8)
-    query_embedding: list[float] | None = None
 
 
 class SupplierMatch(BaseModel):
@@ -102,29 +100,6 @@ class SupplierMatcher:
             else:
                 score -= 0.08
                 reasons.append("quantity below MOQ")
-
-        # Calculate semantic embedding score if both exist
-        semantic_boost = 0.0
-        if request.query_embedding and supplier.embedding:
-            try:
-                import numpy as np
-                a = np.array(request.query_embedding)
-                b = np.array(supplier.embedding)
-                dot = np.dot(a, b)
-                norm_a = np.linalg.norm(a)
-                norm_b = np.linalg.norm(b)
-                if norm_a > 0 and norm_b > 0:
-                    similarity = float(dot / (norm_a * norm_b))
-                    semantic_score = max(0.0, similarity)
-                    # Boost score by up to 0.35
-                    semantic_boost = 0.35 * semantic_score
-                    if semantic_score > 0.7:
-                        reasons.append("strong semantic catalog match")
-                    elif semantic_score > 0.5:
-                        reasons.append("semantic catalog match")
-            except Exception:
-                pass
-        score += semantic_boost
 
         operational_score = (
             supplier.response_score * 0.06

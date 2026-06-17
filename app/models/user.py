@@ -3,7 +3,6 @@ from enum import StrEnum
 from sqlalchemy import Boolean, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
-from pgvector.sqlalchemy import Vector
 
 from app.core.database import Base
 from app.models.base import TimestampMixin, UUIDMixin
@@ -63,8 +62,11 @@ class Supplier(UUIDMixin, TimestampMixin, Base):
     conversion_score: Mapped[float] = mapped_column(Float, default=0.0)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text)
-    embedding: Mapped[list[float] | None] = mapped_column(Vector(768), nullable=True)
     metadata_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    
+    # pgvector embedding representation of the supplier's profile
+    from pgvector.sqlalchemy import Vector
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(768))
 
     user: Mapped[User] = relationship(back_populates="supplier_profile")
 

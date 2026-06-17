@@ -15,14 +15,11 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # Enable pgvector extension
-    op.execute("CREATE EXTENSION IF NOT EXISTS vector")
-    # Add embedding column to suppliers table
-    import pgvector.sqlalchemy
-    op.add_column("suppliers", sa.Column("embedding", pgvector.sqlalchemy.Vector(768), nullable=True))
+    op.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+    op.execute("ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS embedding vector(768);")
 
 
 def downgrade() -> None:
-    op.drop_column("suppliers", "embedding")
+    op.execute("ALTER TABLE suppliers DROP COLUMN IF EXISTS embedding;")
 
 

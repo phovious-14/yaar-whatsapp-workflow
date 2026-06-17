@@ -808,6 +808,18 @@ async def create_supplier(
         notes=data.get("notes"),
         metadata_json={"verification_status": "approved"}
     )
+    # Generate and update vector embedding for supplier
+    try:
+        from app.cloud.vertex_ai_service import GeminiService
+        cats = ", ".join(supplier.categories or [])
+        prods = ", ".join(supplier.products or [])
+        mats = ", ".join(supplier.materials or [])
+        notes = supplier.notes or ""
+        text = f"Shop: {supplier.shop_name}. Categories: {cats}. Products: {prods}. Materials: {mats}. Notes: {notes}"
+        supplier.embedding = GeminiService().get_embedding(text)
+    except Exception:
+        logger.exception("admin_failed_to_sync_supplier_embedding")
+
     session.add(supplier)
     await session.commit()
     return {"status": "success", "supplier_id": supplier.id}
@@ -938,6 +950,18 @@ async def update_supplier(
     flag_modified(supplier, "materials")
     flag_modified(supplier, "cities_served")
     
+    # Generate and update vector embedding for supplier
+    try:
+        from app.cloud.vertex_ai_service import GeminiService
+        cats = ", ".join(supplier.categories or [])
+        prods = ", ".join(supplier.products or [])
+        mats = ", ".join(supplier.materials or [])
+        notes = supplier.notes or ""
+        text = f"Shop: {supplier.shop_name}. Categories: {cats}. Products: {prods}. Materials: {mats}. Notes: {notes}"
+        supplier.embedding = GeminiService().get_embedding(text)
+    except Exception:
+        logger.exception("admin_failed_to_update_supplier_embedding")
+
     await session.commit()
     return {"status": "success"}
 

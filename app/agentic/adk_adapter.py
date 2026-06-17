@@ -14,88 +14,58 @@ def is_live_agent_enabled() -> bool:
         if settings.gemini_api_key in (None, "", "replace-me") or "mock" in settings.gemini_api_key.lower():
             return False
     try:
-        from langchain_core.language_models import BaseChatModel  # noqa: F401
+        from google.adk.agents.llm_agent import Agent  # noqa: F401
         return True
     except ImportError:
         return False
 
 
 def load_google_adk_agent_class() -> Any:
-    # Retain Agent wrapper definition to keep existing agent files unchanged
-    class Agent:
-        def __init__(self, name: str, model: str, instruction: str, output_schema: Any = None):
-            self.name = name
-            self.model = model
-            self.instruction = instruction
-            self.output_schema = output_schema
+    # Lazy import keeps the current shell importable before Docker installs google-adk.
+    try:
+        from google.adk.agents.llm_agent import Agent
+    except ImportError as exc:
+        raise RuntimeError("google-adk is not installed. Run pip install -r requirements.txt.") from exc
     return Agent
 
 
 async def run_adk_agent(agent: Any, message_text: str, user_id: str = "adk_user", session_id: str = "adk_session") -> Any:
+    import os
     from app.core.config import settings
-    from langchain_core.messages import SystemMessage, HumanMessage
+    if settings.gemini_api_key and settings.gemini_api_key != "replace-me" and not os.environ.get("GEMINI_API_KEY"):
+        os.environ["GEMINI_API_KEY"] = settings.gemini_api_key
+
+    from google.adk.runners import InMemoryRunner
+    from google.genai.types import Content, Part
     
-    model_name = agent.model
-    if "models/" in model_name:
-        model_name = model_name.split("models/")[-1]
-
-    if settings.use_vertex_ai:
-        from langchain_google_vertexai import ChatVertexAI
-        chat_model = ChatVertexAI(
-            model_name=model_name,
-            location=settings.vertex_ai_location,
-            project=settings.gcp_project_id
-        )
-    else:
-        from langchain_google_genai import ChatGoogleGenerativeAI
-        chat_model = ChatGoogleGenerativeAI(
-            model=model_name,
-            google_api_key=settings.gemini_api_key
-        )
-
-    messages = [
-        SystemMessage(content=agent.instruction),
-        HumanMessage(content=message_text)
-    ]
-
-    if getattr(agent, "output_schema", None) is not None:
-        structured_model = chat_model.with_structured_output(agent.output_schema)
-        response = await structured_model.ainvoke(messages)
-        return response
-    else:
-        response = await chat_model.ainvoke(messages)
-        return response.content
-
-
-async def get_embedding(text: str) -> list[float]:
-    from app.core.config import settings
-    import sys
-    if "pytest" in sys.modules or not settings.agentic_workflow_enabled:
-        import random
-        # Return a deterministic or random vector for testing
-        # We can seed it with the hash of the text so that it is deterministic for the same text
-        import hashlib
-        h = hashlib.sha256(text.encode("utf-8")).digest()
-        # Create 768 float elements between 0.0 and 1.0 from the hash bytes
-        res = []
-        for i in range(768):
-            val = (h[i % len(h)] + i) % 256
-            res.append(float(val) / 256.0)
-        return res
-        
-    if settings.use_vertex_ai:
-        from langchain_google_vertexai import VertexAIEmbeddings
-        embeddings = VertexAIEmbeddings(
-            model_name="text-embedding-004",
-            project=settings.gcp_project_id,
-            location=settings.vertex_ai_location
-        )
-    else:
-        from langchain_google_genai import GoogleGenerativeAIEmbeddings
-        embeddings = GoogleGenerativeAIEmbeddings(
-            model="models/text-embedding-004",
-            google_api_key=settings.gemini_api_key
-        )
+    runner = InMemoryRunner(agent=agent)
+    runner.auto_create_session = True
+    new_msg = Content(parts=[Part.from_text(text=message_text)])
     
-    return await embeddings.aembed_query(text)
+    output = None
+    async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=new_msg):
+        if getattr(event, "output", None) is not None:
+            output = event.output
+        elif getattr(event, "content", None) is not None and getattr(agent, "output_schema", None) is not None:
+            try:
+                parts = getattr(event.content, "parts", None) or []
+                text = ""
+                for part in parts:
+                    if getattr(part, "text", None):
+                        text += part.text
+                text = text.strip()
+                if text:
+                    if text.startswith("```"):
+                        lines = text.splitlines()
+                        if lines[0].startswith("```"):
+                            lines = lines[1:]
+                        if lines and lines[-1].startswith("```"):
+                            lines = lines[:-1]
+                        text = "\n".join(lines).strip()
+                    import json
+                    parsed_json = json.loads(text)
+                    output = agent.output_schema.model_validate(parsed_json)
+            except Exception:
+                pass
+    return output
 
