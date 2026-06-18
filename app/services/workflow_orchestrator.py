@@ -1050,8 +1050,8 @@ class WorkflowOrchestrator:
         )
         
         if inquiry_vector:
-            # Sort by cosine distance. <=> operator is cosine distance.
-            stmt = stmt.order_by(Supplier.embedding.op('<=>')(inquiry_vector))
+            # Sort by cosine distance.
+            stmt = stmt.order_by(Supplier.embedding.cosine_distance(inquiry_vector))
             # Limit the candidate search space semantically to e.g. 15 suppliers
             stmt = stmt.limit(15)
 
