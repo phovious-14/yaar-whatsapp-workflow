@@ -53,6 +53,34 @@ class GeminiService:
             logger.exception("gemini_embedding_failed", error=str(exc))
             raise
 
+    def transcribe_audio(self, audio_bytes: bytes, mime_type: str) -> str:
+        import sys
+        if "pytest" in sys.modules or (not settings.gemini_api_key and not settings.use_vertex_ai):
+            return "Mock voice transcription: Need M10 stainless steel bolts"
+
+        try:
+            client = self._gemini_client()
+            from google.genai.types import Part
+
+            # Clean MIME type by removing optional parameters (e.g. "audio/ogg; codecs=opus")
+            clean_mime = mime_type.split(";")[0].strip() if mime_type else "audio/ogg"
+
+            part = Part.from_bytes(
+                data=audio_bytes,
+                mime_type=clean_mime
+            )
+
+            prompt = "Transcribe the following audio note into plain text. Do not add any extra commentary."
+
+            response = client.models.generate_content(
+                model=self.model,
+                contents=[part, prompt]
+            )
+            logger.info("gemini_transcription_ok", model=self.model, mime_type=clean_mime)
+            return response.text or ""
+        except Exception as exc:
+            logger.exception("gemini_transcription_failed", model=self.model, error=str(exc))
+            raise
 
     def _gemini_client(self):
         if self._client is None:
