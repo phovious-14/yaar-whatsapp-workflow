@@ -32,7 +32,12 @@ class Settings(BaseSettings):
     whatsapp_business_account_id: str = "replace-me"
     whatsapp_api_version: str = "v20.0"
 
-    # Local Docker defaults; production values come from environment or Secret Manager.
+    # PayU merchant credentials and settings.
+    payu_merchant_key: str = ""
+    payu_merchant_salt: str = ""
+    payu_sandbox: bool = True
+
+    # Local Docker defaults; override in `.env` for different ports or credentials.
     default_country_code: str = "91"
     default_buyer_language: str = "en"
 

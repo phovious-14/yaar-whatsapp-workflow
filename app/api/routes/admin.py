@@ -1234,3 +1234,44 @@ async def activate_buyer(
         )
     await session.commit()
     return {"status": "success"}
+
+
+@router.get("/admin/api/settings/credit-system")
+async def get_credit_system_setting(
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth)
+):
+    from app.models.system_setting import SystemSetting
+    result = await session.execute(
+        select(SystemSetting).where(SystemSetting.key == "credit_system_enabled")
+    )
+    setting = result.scalar_one_or_none()
+    enabled = True
+    if setting is not None:
+        enabled = setting.value.lower() == "true"
+    return {"enabled": enabled}
+
+
+@router.post("/admin/api/settings/credit-system")
+async def update_credit_system_setting(
+    data: dict,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth)
+):
+    from app.models.system_setting import SystemSetting
+    enabled = data.get("enabled", True)
+    
+    result = await session.execute(
+        select(SystemSetting).where(SystemSetting.key == "credit_system_enabled")
+    )
+    setting = result.scalar_one_or_none()
+    
+    if setting is not None:
+        setting.value = str(enabled).lower()
+    else:
+        setting = SystemSetting(key="credit_system_enabled", value=str(enabled).lower())
+        session.add(setting)
+        
+    await session.commit()
+    return {"status": "success", "enabled": enabled}
+

@@ -63,6 +63,7 @@ class Supplier(UUIDMixin, TimestampMixin, Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text)
     metadata_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    credit_balance: Mapped[int] = mapped_column(Integer, default=5)
     
     # pgvector embedding representation of the supplier's profile
     from pgvector.sqlalchemy import Vector

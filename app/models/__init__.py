@@ -8,6 +8,8 @@ from app.models.quote import Quote
 from app.models.scheduled_job import ScheduledJob
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus, SupplierDelivery, SupplierDeliveryStatus
 from app.models.user import Buyer, Supplier, User, UserRole
+from app.models.credit import SupplierCreditTransaction, CreditTransactionType, SupplierPaymentTransaction, PaymentStatus
+from app.models.system_setting import SystemSetting
 
 __all__ = [
     "AgentRun",
@@ -30,4 +32,9 @@ __all__ = [
     "SupplierDeliveryStatus",
     "User",
     "UserRole",
+    "SupplierCreditTransaction",
+    "CreditTransactionType",
+    "SupplierPaymentTransaction",
+    "PaymentStatus",
+    "SystemSetting",
 ]
