@@ -1455,12 +1455,15 @@ class WorkflowOrchestrator:
             body=(
                 f"💳 **Yaar Credit Balance**\n\n"
                 f"Your current balance: **{supplier.credit_balance} Credits**\n\n"
-                f"To purchase more credits, please select a package below securely via PayU:"
+                f"To purchase more credits, please select a package below securely via PayU:\n\n"
+                f"• **50 Credits** - Rs 500\n"
+                f"• **100 Credits** - Rs 900\n"
+                f"• **1000 Credits** - Rs 8,000"
             ),
             buttons=[
-                ReplyButton(id="buy_pack_50", title="50 Credits (Rs 500)"),
-                ReplyButton(id="buy_pack_100", title="100 Credits (Rs 900)"),
-                ReplyButton(id="buy_pack_1000", title="1000 Credits (Rs 8000)")
+                ReplyButton(id="buy_pack_50", title="50 Credits"),
+                ReplyButton(id="buy_pack_100", title="100 Credits"),
+                ReplyButton(id="buy_pack_1000", title="1000 Credits")
             ]
         )
         return WorkflowResult(
