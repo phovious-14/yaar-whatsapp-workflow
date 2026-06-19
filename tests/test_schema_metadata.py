@@ -14,6 +14,8 @@ def test_agentic_schema_tables_are_clean() -> None:
         "product_specifications",
         "quotes",
         "scheduled_jobs",
+        "supplier_credit_transactions",
+        "supplier_payment_transactions",
         "suppliers",
         "users",
     ]

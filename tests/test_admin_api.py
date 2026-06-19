@@ -498,3 +498,74 @@ async def test_admin_api_production_fallback(client) -> None:
 
     client.app.dependency_overrides.clear()
 
+
+@pytest.mark.asyncio
+async def test_admin_get_credit_system_setting(client) -> None:
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password}
+    )
+    from app.core.database import get_session
+    from app.models.system_setting import SystemSetting
+    
+    mock_session = AsyncMock()
+    client.app.dependency_overrides[get_session] = lambda: mock_session
+    
+    # Test setting not found (default to enabled: True)
+    mock_execute_res = MagicMock()
+    mock_execute_res.scalar_one_or_none.return_value = None
+    mock_session.execute.return_value = mock_execute_res
+    
+    res = client.get("/admin/api/settings/credit-system")
+    assert res.status_code == 200
+    assert res.json() == {"enabled": True}
+    
+    # Test setting found as disabled
+    mock_setting = SystemSetting(key="credit_system_enabled", value="false")
+    mock_execute_res.scalar_one_or_none.return_value = mock_setting
+    
+    res = client.get("/admin/api/settings/credit-system")
+    assert res.status_code == 200
+    assert res.json() == {"enabled": False}
+    
+    client.app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_admin_update_credit_system_setting(client) -> None:
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password}
+    )
+    from app.core.database import get_session
+    from app.models.system_setting import SystemSetting
+    
+    mock_session = AsyncMock()
+    client.app.dependency_overrides[get_session] = lambda: mock_session
+    
+    # Test setting update when setting does not exist initially
+    mock_execute_res = MagicMock()
+    mock_execute_res.scalar_one_or_none.return_value = None
+    mock_session.execute.return_value = mock_execute_res
+    
+    res = client.post("/admin/api/settings/credit-system", json={"enabled": False})
+    assert res.status_code == 200
+    assert res.json() == {"status": "success", "enabled": False}
+    mock_session.add.assert_called_once()
+    mock_session.commit.assert_called_once()
+    
+    # Test setting update when setting already exists
+    mock_session.reset_mock()
+    mock_setting = SystemSetting(key="credit_system_enabled", value="true")
+    mock_execute_res.scalar_one_or_none.return_value = mock_setting
+    
+    res = client.post("/admin/api/settings/credit-system", json={"enabled": False})
+    assert res.status_code == 200
+    assert res.json() == {"status": "success", "enabled": False}
+    assert mock_setting.value == "false"
+    mock_session.add.assert_not_called()
+    mock_session.commit.assert_called_once()
+    
+    client.app.dependency_overrides.clear()
+
+
