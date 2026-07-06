@@ -17,6 +17,7 @@ def test_agentic_schema_tables_are_clean() -> None:
         "supplier_credit_transactions",
         "supplier_payment_transactions",
         "suppliers",
+        "system_settings",
         "users",
     ]
 

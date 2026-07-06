@@ -1275,3 +1275,103 @@ async def update_credit_system_setting(
     await session.commit()
     return {"status": "success", "enabled": enabled}
 
+
+@router.get("/admin/api/credits/transactions")
+async def get_credit_transactions(
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth)
+):
+    from app.models.credit import SupplierCreditTransaction
+    from app.models.user import Supplier, User
+    from app.models.inquiry import Inquiry
+
+    stmt = (
+        select(SupplierCreditTransaction, Supplier, User)
+        .join(Supplier, Supplier.id == SupplierCreditTransaction.supplier_id)
+        .join(User, User.id == Supplier.user_id)
+        .order_by(SupplierCreditTransaction.created_at.desc())
+    )
+    results = (await session.execute(stmt)).all()
+
+    # Collect inquiry IDs to load inquiries in bulk
+    inquiry_ids = set()
+    for txn, _, _ in results:
+        inq_id = (txn.metadata_json or {}).get("inquiry_id")
+        if inq_id:
+            inquiry_ids.add(inq_id)
+
+    inquiries = {}
+    if inquiry_ids:
+        inq_stmt = select(Inquiry).where(Inquiry.id.in_(list(inquiry_ids)))
+        inq_results = (await session.execute(inq_stmt)).scalars().all()
+        inquiries = {i.id: i for i in inq_results}
+
+    response_data = []
+    for txn, supplier, user in results:
+        inq_id = (txn.metadata_json or {}).get("inquiry_id")
+        inq = inquiries.get(inq_id) if inq_id else None
+        
+        inquiry_info = None
+        if inq:
+            inquiry_info = {
+                "id": inq.id,
+                "short_code": (inq.metadata_json or {}).get("short_code") or f"YQ-{inq.id[:6].upper()}",
+                "product_name": (inq.metadata_json or {}).get("product_name") or "hardware item"
+            }
+
+        response_data.append({
+            "id": txn.id,
+            "supplier_id": supplier.id,
+            "shop_name": supplier.shop_name,
+            "phone": user.phone,
+            "transaction_type": txn.transaction_type,
+            "amount": txn.amount,
+            "balance_after": txn.balance_after,
+            "description": txn.description,
+            "metadata": txn.metadata_json,
+            "created_at": txn.created_at,
+            "inquiry": inquiry_info
+        })
+
+    return response_data
+
+
+@router.get("/admin/api/credits/stats")
+async def get_credit_stats(
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth)
+):
+    from app.models.credit import SupplierCreditTransaction, CreditTransactionType
+    from app.models.user import Supplier
+    from sqlalchemy import func
+
+    # 1. Total purchased credits
+    purchased_query = select(func.sum(SupplierCreditTransaction.amount)).where(
+        SupplierCreditTransaction.transaction_type == CreditTransactionType.purchase
+    )
+    total_purchased = (await session.execute(purchased_query)).scalar() or 0
+
+    # 2. Total revenue (INR)
+    from app.models.credit import SupplierPaymentTransaction, PaymentStatus
+    revenue_query = select(func.sum(SupplierPaymentTransaction.amount)).where(
+        SupplierPaymentTransaction.status == PaymentStatus.success
+    )
+    total_revenue = float((await session.execute(revenue_query)).scalar() or 0.0)
+
+    # 3. Total credits spent (deductions)
+    deductions_query = select(func.sum(SupplierCreditTransaction.amount)).where(
+        SupplierCreditTransaction.transaction_type == CreditTransactionType.deduction
+    )
+    total_spent = abs((await session.execute(deductions_query)).scalar() or 0)
+
+    # 4. Total outstanding balance
+    balance_query = select(func.sum(Supplier.credit_balance))
+    total_balance = (await session.execute(balance_query)).scalar() or 0
+
+    return {
+        "total_purchased": int(total_purchased),
+        "total_revenue": total_revenue,
+        "total_spent": int(total_spent),
+        "total_outstanding_balance": int(total_balance)
+    }
+

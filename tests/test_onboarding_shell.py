@@ -28,16 +28,16 @@ def test_main_menu_role_aware() -> None:
     buyer_menu = service._main_menu(buyer_user)
     assert "Welcome back to Yaar!" in buyer_menu.body
     assert "Send your sourcing requirement" in buyer_menu.body
-    assert [row.id for row in buyer_menu.rows] == ["buyer_start", "main_help", "main_feedback", "supplier_start"]
-    assert [row.title for row in buyer_menu.rows] == ["New Sourcing Inquiry", "Help", "Feedback", "Switch to Supplier"]
+    assert [row.id for row in buyer_menu.rows] == ["buyer_start", "main_help", "main_feedback"]
+    assert [row.title for row in buyer_menu.rows] == ["New Sourcing Inquiry", "Help", "Feedback"]
 
     # Supplier role
     supplier_user = User(phone="919999999999", role=UserRole.supplier)
     supplier_menu = service._main_menu(supplier_user)
     assert "Welcome back to Yaar!" in supplier_menu.body
     assert "Type \"inbox\" to view active pending inquiries" in supplier_menu.body
-    assert [row.id for row in supplier_menu.rows] == ["supplier_pending", "supplier_start", "main_help", "main_feedback", "buyer_start"]
-    assert [row.title for row in supplier_menu.rows] == ["Inbox (Pending)", "Supplier Profile", "Help", "Feedback", "Switch to Buyer"]
+    assert [row.id for row in supplier_menu.rows] == ["supplier_pending", "supplier_start", "main_help", "main_feedback"]
+    assert [row.title for row in supplier_menu.rows] == ["Inbox (Pending)", "Supplier Profile", "Help", "Feedback"]
 
 
 def test_help_menu_has_about_feedback_and_back() -> None:
@@ -83,7 +83,7 @@ def test_interactive_fallback_uses_words_not_numbers() -> None:
     assert "Reply 1" not in fallback
 
 
-def test_set_role_preserves_both_side_user() -> None:
+def test_set_role_value_ignores_when_already_set() -> None:
     service = WorkflowOrchestrator()
     user = User(phone="919999999999", role=UserRole.buyer)
     conversation = Conversation(user_id="user-1", current_state="registered", metadata_json={})
@@ -91,7 +91,7 @@ def test_set_role_preserves_both_side_user() -> None:
     service._set_role_value(user, UserRole.supplier)
     service._reset_conversation(conversation)
 
-    assert user.role == UserRole.both
+    assert user.role == UserRole.buyer
 
 
 def test_supplier_inquiry_text_includes_code_and_quote_instruction() -> None:
@@ -436,6 +436,108 @@ def test_buyer_inquiry_location_first_flow() -> None:
     
     assert conversation.metadata_json.get("awaiting_inquiry_location") is None
     assert inquiry.location == "Sanand"
+
+
+def test_buyer_onboarding_location_accepts_text_and_skip() -> None:
+    from unittest.mock import AsyncMock
+    import asyncio
+    from app.services.workflow_orchestrator import WorkflowOrchestrator
+    from app.models.user import User, Buyer, UserRole
+    from app.models.conversation import Conversation
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+
+    user = User(phone="919999999999", role=UserRole.buyer)
+    buyer = Buyer(id="buyer-1", user_id="user-1")
+    service._ensure_buyer = AsyncMock(return_value=buyer)
+
+    # 1. Simulate text location name input
+    conversation = Conversation(user_id="user-1", current_state="buyer_onboarding_location")
+    message = {"body_text": "Sanand"}
+    
+    result = asyncio.run(service._handle_buyer_onboarding(session, user, conversation, message))
+
+    assert conversation.current_state == "registered"
+    assert buyer.location == "Sanand"
+    assert "Buyer profile ready" in result.response_text
+
+    # 2. Simulate "skip" input
+    buyer.location = None
+    conversation = Conversation(user_id="user-1", current_state="buyer_onboarding_location")
+    message = {"body_text": "skip"}
+    
+    result = asyncio.run(service._handle_buyer_onboarding(session, user, conversation, message))
+
+    assert conversation.current_state == "registered"
+    assert buyer.location == "not specified"
+    assert "Buyer profile ready" in result.response_text
+
+
+def test_unknown_user_sends_new_inquiry_auto_registers() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import asyncio
+    from app.services.workflow_orchestrator import WorkflowOrchestrator
+    from app.models.user import User, Buyer, UserRole
+    from app.models.conversation import Conversation
+    from app.models.inquiry import InquiryStatus
+    from app.agentic.router_agent import MessageRouterAgent, RouterAgentOutput, MessageIntent
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+
+    mock_res = MagicMock()
+    mock_res.scalars.return_value.all.return_value = []
+    mock_res.scalar_one_or_none.return_value = None
+    async def mock_execute(stmt, *args, **kwargs):
+        return mock_res
+    session.execute.side_effect = mock_execute
+
+    user = User(phone="919999999999", role=UserRole.unknown, language="en")
+    buyer = Buyer(id="buyer-1", user_id="user-1")
+    
+    # Mock database lookup for buyer profile, user, and conversation to return mock objects
+    session.execute.side_effect = None
+    async def mock_execute_buyer(stmt, *args, **kwargs):
+        from app.models.user import Buyer, User
+        from app.models.conversation import Conversation
+        stmt_str = str(stmt)
+        if "users" in stmt_str:
+            mock_user_res = MagicMock()
+            mock_user_res.scalar_one_or_none.return_value = user
+            return mock_user_res
+        if "buyers" in stmt_str:
+            mock_buyer_res = MagicMock()
+            mock_buyer_res.scalar_one_or_none.return_value = buyer
+            return mock_buyer_res
+        if "conversation" in stmt_str:
+            mock_conv_res = MagicMock()
+            mock_conv_res.scalar_one_or_none.return_value = conversation
+            return mock_conv_res
+        return mock_res
+    session.execute.side_effect = mock_execute_buyer
+
+    session.add = MagicMock()
+    session.flush = AsyncMock()
+    session.commit = AsyncMock()
+
+    service.router.classify = AsyncMock(return_value=RouterAgentOutput(
+        intent=MessageIntent.new_inquiry, confidence=0.9, reason="User needs bolts"
+    ))
+
+    conversation = Conversation(user_id="user-1", current_state="registered")
+    message = {"body_text": "i need bolts"}
+
+    result = asyncio.run(service.handle_inbound_message(session, message))
+
+    # Assert user role updated
+    assert user.role == UserRole.buyer
+    # Assert conversation status updated
+    assert conversation.current_state == InquiryStatus.missing_specs.value
+    # Assert location is requested for the new inquiry
+    assert conversation.metadata_json.get("awaiting_inquiry_location") is True
+    assert "Please share your current WhatsApp location" in result.response_location_request
+
 
 
 

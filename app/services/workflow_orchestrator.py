@@ -305,6 +305,11 @@ class WorkflowOrchestrator:
         return conversation
 
     async def _register_buyer(self, session: AsyncSession, user: User, conversation: Conversation) -> WorkflowResult:
+        if user.role in {UserRole.supplier, UserRole.both}:
+            return WorkflowResult(
+                handled=True,
+                response_text="You are already registered as a supplier. Mode switching is disabled.",
+            )
         # Buyer onboarding starts with a real name before asking for WhatsApp GPS.
         self._set_role_value(user, UserRole.buyer)
         buyer = (await session.execute(select(Buyer).where(Buyer.user_id == user.id))).scalar_one_or_none()
@@ -319,6 +324,11 @@ class WorkflowOrchestrator:
         )
 
     async def _register_supplier(self, session: AsyncSession, user: User, conversation: Conversation) -> WorkflowResult:
+        if user.role in {UserRole.buyer, UserRole.both}:
+            return WorkflowResult(
+                handled=True,
+                response_text="You are already registered as a buyer. Mode switching is disabled.",
+            )
         # Supplier onboarding creates an in-review profile before admin verification.
         self._set_role_value(user, UserRole.supplier)
         supplier = (await session.execute(select(Supplier).where(Supplier.user_id == user.id))).scalar_one_or_none()
@@ -371,15 +381,25 @@ class WorkflowOrchestrator:
 
         if conversation.current_state == "buyer_onboarding_location":
             location = message.get("location")
-            if not location:
+            body_text = (message.get("body_text") or "").strip()
+            
+            if location:
+                buyer.location = self._location_label(location)
+                buyer.metadata_json = {**(buyer.metadata_json or {}), "gps": location, "match_radius_km": 50}
+            elif body_text:
+                body_lower = body_text.lower()
+                if body_lower == "skip":
+                    buyer.location = "not specified"
+                else:
+                    buyer.location = body_text
+            else:
                 return WorkflowResult(
                     handled=True,
                     response_location_request=(
-                        "Please share your current WhatsApp location so Yaar can match nearby suppliers within 50 km."
+                        "Please share your current WhatsApp location so Yaar can match nearby suppliers within 50 km. "
+                        "Or reply with your city/location name (type 'skip' to skip)."
                     ),
                 )
-            buyer.location = self._location_label(location)
-            buyer.metadata_json = {**(buyer.metadata_json or {}), "gps": location, "match_radius_km": 50}
             self._reset_conversation(conversation)
             return WorkflowResult(
                 handled=True,
@@ -427,18 +447,34 @@ class WorkflowOrchestrator:
 
         if conversation.current_state == "supplier_onboarding_location":
             location = message.get("location")
-            if not location:
+            body_text = (message.get("body_text") or "").strip()
+            
+            if location:
+                supplier.location = self._location_label(location)
+                supplier.metadata_json = {
+                    **(supplier.metadata_json or {}),
+                    "gps": location,
+                    "match_radius_km": 50,
+                    "verification_status": "in_review",
+                }
+            elif body_text:
+                body_lower = body_text.lower()
+                if body_lower == "skip":
+                    supplier.location = "not specified"
+                else:
+                    supplier.location = body_text
+                supplier.metadata_json = {
+                    **(supplier.metadata_json or {}),
+                    "verification_status": "in_review",
+                }
+            else:
                 return WorkflowResult(
                     handled=True,
-                    response_location_request="Please share your current shop location from WhatsApp."
+                    response_location_request=(
+                        "Please share your current shop location from WhatsApp. "
+                        "Or reply with your city/location name (type 'skip' to skip)."
+                    ),
                 )
-            supplier.location = self._location_label(location)
-            supplier.metadata_json = {
-                **(supplier.metadata_json or {}),
-                "gps": location,
-                "match_radius_km": 50,
-                "verification_status": "in_review",
-            }
             conversation.current_state = "supplier_onboarding_categories"
             return WorkflowResult(
                 handled=True,
@@ -626,6 +662,8 @@ class WorkflowOrchestrator:
                     loc_val = buyer.location or "not specified"
                 elif ans_clean:
                     loc_val = ans_clean
+                    if not buyer.location or buyer.location == "not specified":
+                        buyer.location = loc_val
 
             if loc_val:
                 # Save location to inquiry
@@ -1067,7 +1105,9 @@ class WorkflowOrchestrator:
         from app.cloud.vertex_ai_service import GeminiService
         
         inquiry_vector = None
+        buyer = None
         if inquiry:
+            buyer = await session.get(Buyer, inquiry.buyer_id)
             # Build search text for inquiry
             product_name = (inquiry.structured_json or {}).get("product", "")
             cat = (inquiry.metadata_json or {}).get("product_category", "")
@@ -1085,6 +1125,8 @@ class WorkflowOrchestrator:
             .join(User, User.id == Supplier.user_id)
             .where(Supplier.is_active.is_(True))
         )
+        if buyer:
+            stmt = stmt.where(Supplier.user_id != buyer.user_id)
         
         if inquiry_vector:
             # Sort by cosine distance.
@@ -1738,7 +1780,7 @@ class WorkflowOrchestrator:
             InquiryStatus.ready_to_route.value,
         }:
             return True
-        if user.role in {UserRole.buyer, UserRole.both} and routed.intent in {
+        if user.role in {UserRole.buyer, UserRole.both, UserRole.unknown} and routed.intent in {
             MessageIntent.new_inquiry,
             MessageIntent.clarification_answer,
         }:
@@ -1826,14 +1868,8 @@ class WorkflowOrchestrator:
         return WorkflowResult(handled=True, response_text=response)
 
     def _set_role_value(self, user: User, role: UserRole) -> None:
-        # A phone number can be both buyer and supplier without losing prior profile data.
-        if user.role in {UserRole.buyer, UserRole.supplier} and user.role != role:
-            user.role = UserRole.both
-        elif user.role == UserRole.unknown:
-            user.role = role
-        elif user.role == UserRole.both:
-            user.role = UserRole.both
-        else:
+        # Mode switching is disabled, so we only allow setting the role if it's currently unknown.
+        if user.role == UserRole.unknown:
             user.role = role
 
     def _reset_conversation(self, conversation: Conversation) -> None:
@@ -1857,7 +1893,6 @@ class WorkflowOrchestrator:
                 ListRow(id="buyer_start", title="New Sourcing Inquiry", description="Start a new sourcing request"),
                 ListRow(id="main_help", title="Help", description="See options and about Yaar"),
                 ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
-                ListRow(id="supplier_start", title="Switch to Supplier", description="Register or update supplier profile"),
             ]
         elif role == UserRole.supplier.value:
             body = (
@@ -1870,7 +1905,6 @@ class WorkflowOrchestrator:
                 ListRow(id="supplier_start", title="Supplier Profile", description="Update your categories, MOQ, or details"),
                 ListRow(id="main_help", title="Help", description="See options and about Yaar"),
                 ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
-                ListRow(id="buyer_start", title="Switch to Buyer", description="Source hardware through Yaar"),
             ]
         elif role == UserRole.both.value:
             body = (
