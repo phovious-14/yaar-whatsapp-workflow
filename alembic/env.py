@@ -8,7 +8,9 @@ from app.core.database import Base
 from app import models  # noqa: F401
 
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.sync_database_url)
+# Alembic's ConfigParser treats `%` as interpolation syntax. Supabase URLs
+# commonly percent-encode passwords, so escape it only for this config value.
+config.set_main_option("sqlalchemy.url", settings.sync_database_url.replace("%", "%%"))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
@@ -43,4 +45,3 @@ if context.is_offline_mode():
     run_migrations_offline()
 else:
     run_migrations_online()
-
