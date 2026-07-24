@@ -82,6 +82,16 @@ https://yaar-backend-staging-a6jdmepbia-el.a.run.app/api/v1/webhooks/whatsapp
 
 The verify token is stored in `staging-WHATSAPP_VERIFY_TOKEN` and `production-WHATSAPP_VERIFY_TOKEN`.
 
+Reserved staging test numbers:
+
+```text
+919974628189
+916355236068
+919276818825
+```
+
+These are registered in `STAGING_TEST_NUMBERS`. The current backend does not yet contain the shared webhook gateway, so this allowlist is configuration only until Meta points to a router that forwards these senders to staging and defaults all other senders to production.
+
 ## Admin app
 
 Run locally:
