@@ -19,10 +19,11 @@ class Settings(BaseSettings):
     secret_key: str = "yaar-admin-session-secret-key-change-me-in-env"
 
 
-    # Local Docker defaults; override in `.env` for different ports or credentials.
+    # Supabase PostgreSQL URLs in staging/production; local Docker defaults locally.
     database_url: str = "postgresql+asyncpg://yaar:yaar@localhost:5432/yaar_whatsapp"
     sync_database_url: str = "postgresql://yaar:yaar@localhost:5432/yaar_whatsapp"
     redis_url: str = "redis://localhost:6379/0"
+    supabase_url: str = ""
 
     # WhatsApp Business Cloud API credentials from Meta.
     whatsapp_verify_token: str = "replace-me"
@@ -71,32 +72,12 @@ class Settings(BaseSettings):
     cloud_tasks_oidc_service_account: str = ""
     cloud_storage_bucket: str = ""
     vertex_ai_location: str = "asia-south1"
-    cloud_sql_instance_connection_name: str = ""
 
 
 @lru_cache
 def get_settings() -> Settings:
     # Cache settings so every import does not re-read `.env`.
     s = Settings()
-    if s.cloud_sql_instance_connection_name:
-        from sqlalchemy.engine.url import make_url
-        try:
-            url = make_url(s.database_url)
-            s.database_url = str(url.set(
-                host="",
-                query={**url.query, "host": f"/cloudsql/{s.cloud_sql_instance_connection_name}"}
-            ))
-        except Exception:
-            pass
-        try:
-            url_sync = make_url(s.sync_database_url)
-            s.sync_database_url = str(url_sync.set(
-                host="",
-                query={**url_sync.query, "host": f"/cloudsql/{s.cloud_sql_instance_connection_name}"}
-            ))
-        except Exception:
-            pass
-
     if s.use_vertex_ai and s.gcp_project_id and not s.gemini_model.startswith("projects/"):
         loc = s.vertex_ai_location or "asia-south1"
         s.gemini_model = f"projects/{s.gcp_project_id}/locations/{loc}/publishers/google/models/{s.gemini_model}"
@@ -105,4 +86,3 @@ def get_settings() -> Settings:
 
 
 settings = get_settings()
-

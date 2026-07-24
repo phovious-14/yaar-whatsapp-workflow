@@ -1,7 +1,7 @@
 from app.core.config import settings
 
-if settings.app_env == "production":
-    # Production uses Pub/Sub and Cloud Tasks, not Redis/RQ
+if settings.app_env in {"staging", "production"}:
+    # Managed environments use Pub/Sub and Cloud Tasks, not local Redis/RQ.
     redis_conn = None
     inbound_queue = None
     outbound_queue = None
@@ -12,4 +12,3 @@ else:
     # Separate queues keep webhook ingestion fast and outbound WhatsApp sends async.
     inbound_queue = Queue("inbound", connection=redis_conn, default_timeout=300)
     outbound_queue = Queue("outbound", connection=redis_conn, default_timeout=300)
-

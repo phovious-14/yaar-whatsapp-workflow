@@ -2,6 +2,8 @@
 
 This guide deploys the Python FastAPI backend for Yaar as a production-ready MVP on Google Cloud.
 
+> Database note: Yaar uses Supabase PostgreSQL. The Cloud SQL commands and Cloud SQL socket examples later in this historical document are obsolete. Use the current `cloudbuild.yaml`, `deploy/setup-gcp.sh`, and environment templates; inject Supabase `DATABASE_URL` and `SYNC_DATABASE_URL` through the environment-scoped Secret Manager secrets.
+
 ## Agentic Complexity
 
 Yes. The prototype uses a multi-step agentic workflow behind `AGENTIC_WORKFLOW_ENABLED`.
@@ -25,7 +27,7 @@ WhatsApp Business Cloud API
   -> Cloud Run FastAPI webhook /api/v1/webhooks/whatsapp
   -> Pub/Sub whatsapp-inbound-events
   -> workflow processor on Cloud Run
-  -> Cloud SQL PostgreSQL for users, suppliers, inquiries, quotes, logs
+  -> Supabase PostgreSQL for users, suppliers, inquiries, quotes, logs
   -> Memorystore Redis for cache, idempotency locks, rate limits, sessions
   -> Cloud Tasks supplier-followup-queue and inquiry-expiry-queue
   -> Vertex AI Gemini for parsing, matching assistance, quote parsing, summaries

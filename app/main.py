@@ -7,7 +7,7 @@ from app.core.logging import configure_logging
 
 def run_migrations() -> None:
     import os
-    if os.getenv("APP_ENV") == "production":
+    if os.getenv("APP_ENV", settings.app_env) in {"staging", "production"}:
         import alembic.config
         import alembic.command
         import structlog
@@ -26,7 +26,7 @@ def create_app() -> FastAPI:
     # Configure JSON logs before routes start handling webhook traffic.
     configure_logging()
 
-    # Run database migrations on startup in production
+    # Run database migrations on startup in managed environments.
     run_migrations()
 
     # Keep the app factory small so tests and workers can import it safely.

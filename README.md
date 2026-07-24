@@ -38,7 +38,7 @@ Google ADK proposes actions. Yaar's state machine decides what actions are allow
 ## Stack
 
 - FastAPI
-- PostgreSQL
+- Supabase PostgreSQL
 - Redis
 - RQ workers
 - SQLAlchemy 2 async ORM
@@ -56,6 +56,22 @@ cp .env.example .env
 docker compose up --build
 docker compose exec api alembic upgrade head
 ```
+
+The environment contract is explicit:
+
+- `local`: Docker Compose, local PostgreSQL/Redis, no GCP services.
+- `staging`: the existing dummy-data Cloud Run deployment, with a staging-only Supabase project, GCP messaging resources, and secrets.
+- `production`: a separate Cloud Run service, Supabase project, messaging resources, Meta app configuration, and secrets.
+
+Provision staging resources with `YAAR_ENV=staging sh deploy/setup-gcp.sh`, then deploy with:
+
+```bash
+YAAR_ENV=staging \
+YAAR_BASE_URL=https://placeholder.example \
+sh deploy/deploy.sh
+```
+
+For production, use `YAAR_ENV=production`, a separate Supabase project, separate GCP messaging resources, and production-only Meta credentials. Store each Supabase connection string in the environment-scoped Secret Manager secrets before deploying. The placeholder base URL is replaced by the Cloud Build post-deploy step with the actual Cloud Run URL.
 
 API docs run at `http://localhost:8000/docs`.
 
