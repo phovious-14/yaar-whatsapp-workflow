@@ -6,6 +6,7 @@ from app.schemas.interaction import OutboundInteraction, ReplyButton
 from app.services.workflow_orchestrator import OutboundMessage, WorkflowOrchestrator, WorkflowResult
 from app.workers import tasks
 from app.workers.tasks import _interactive_fallback_text
+from app.core.config import settings
 
 
 def test_main_menu_has_production_options() -> None:
@@ -18,6 +19,16 @@ def test_main_menu_has_production_options() -> None:
     assert menu.buttons is None
     assert [row.id for row in menu.rows] == ["buyer_start", "supplier_start", "main_help", "main_feedback"]
     assert [row.title for row in menu.rows] == ["Buy / Source", "Supply", "Help", "Feedback"]
+
+
+def test_environment_command_reports_current_environment(monkeypatch) -> None:
+    service = WorkflowOrchestrator()
+    monkeypatch.setattr(settings, "app_env", "staging")
+
+    result = service._environment_status()
+
+    assert result.handled is True
+    assert result.response_text == "Current environment: staging"
 
 
 def test_main_menu_role_aware() -> None:
@@ -537,7 +548,6 @@ def test_unknown_user_sends_new_inquiry_auto_registers() -> None:
     # Assert location is requested for the new inquiry
     assert conversation.metadata_json.get("awaiting_inquiry_location") is True
     assert "Please share your current WhatsApp location" in result.response_location_request
-
 
 
 

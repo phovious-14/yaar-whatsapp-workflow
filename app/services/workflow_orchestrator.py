@@ -100,6 +100,10 @@ class WorkflowOrchestrator:
         conversation = await self._get_or_create_conversation(session, user)
         body = self._normalized_body(message)
 
+        # Keep environment diagnostics available during any conversation flow.
+        if body in {"env", "environment"}:
+            return self._environment_status()
+
         # Feedback capture is stateful because the next free-text message is the feedback body.
         if conversation.current_state == "awaiting_feedback":
             return await self._handle_feedback_capture(session, user, conversation, message)
@@ -1997,6 +2001,10 @@ class WorkflowOrchestrator:
         # Treat greeting as a safe fresh entry point into the product.
         return body in {"hi", "hello", "hey", "menu", "start", "restart", "reset"}
 
+    def _environment_status(self) -> WorkflowResult:
+        environment = (settings.app_env or "unknown").strip().lower()
+        return WorkflowResult(handled=True, response_text=f"Current environment: {environment}")
+
     def _normalized_body(self, message: dict) -> str:
         # Prefer interactive IDs; fall back to typed text.
         text = message.get("interactive_id") or message.get("body_text") or ""
@@ -2352,5 +2360,4 @@ class WorkflowOrchestrator:
         except (ValueError, TypeError):
             qty_val = 1
         return float(price) * qty_val
-
 
