@@ -15,6 +15,7 @@ else
 fi
 SERVICE="${YAAR_SERVICE:-${DEFAULT_SERVICE}}"
 BASE_URL="${YAAR_BASE_URL:-}"
+STAGING_WEBHOOK_URL="${YAAR_STAGING_WEBHOOK_URL:-https://yaar-backend-staging-1760994582.asia-south1.run.app}"
 
 # Allow environment or parameter overrides
 if [ -n "$1" ]; then
@@ -50,7 +51,7 @@ gcloud builds submit \
   --project="${PROJECT_ID}" \
   --service-account="projects/${PROJECT_ID}/serviceAccounts/yaar-cloudbuild-deployer@${PROJECT_ID}.iam.gserviceaccount.com" \
   --config=cloudbuild.yaml \
-  --substitutions=_REGION="${REGION}",_ENV="${ENVIRONMENT}",_SERVICE="${SERVICE}",_BASE_URL="${BASE_URL}",_STAGING_WEBHOOK_URL="${BASE_URL}"
+  --substitutions=_REGION="${REGION}",_ENV="${ENVIRONMENT}",_SERVICE="${SERVICE}",_BASE_URL="${BASE_URL}",_STAGING_WEBHOOK_URL="${STAGING_WEBHOOK_URL}"
 
 echo "Deployment pipeline completed!"
 echo "Check your Cloud Run dashboard for the live URL of ${SERVICE}."
