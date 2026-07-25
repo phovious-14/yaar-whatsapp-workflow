@@ -1366,6 +1366,7 @@ def create_app() -> FastAPI:
 </html>"""
         return HTMLResponse(content=html_content)
 
+    @app.get("/health", tags=["system"])
     @app.get("/healthz", tags=["system"])
     async def healthz() -> dict[str, str]:
         # Lightweight health check for Docker/local tunnel verification.
