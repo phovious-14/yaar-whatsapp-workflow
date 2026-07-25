@@ -34,6 +34,17 @@ def _decode_pubsub_envelope(envelope: dict) -> dict:
     return json.loads(base64.b64decode(data))
 
 
+def _is_staging_phone(phone: str | None) -> bool:
+    if not phone:
+        return False
+    staging_numbers = {
+        value.strip().lstrip("+")
+        for value in settings.staging_test_numbers.split(",")
+        if value.strip()
+    }
+    return phone.strip().lstrip("+") in staging_numbers
+
+
 async def _message_already_processed(session: AsyncSession, message: dict) -> bool:
     """Idempotency check — Meta can retry webhooks and Pub/Sub can redeliver."""
     provider_message_id = message.get("provider_message_id")
@@ -165,6 +176,16 @@ async def handle_inbound_push(
         from_phone=message.get("from_phone"),
         message_type=message.get("message_type"),
     )
+
+    # Defense in depth: stale subscriptions, retries, or manual publishes must
+    # never let a staging test phone mutate the production database.
+    if settings.app_env == "production" and _is_staging_phone(message.get("from_phone")):
+        logger.warning(
+            "pubsub_skip_staging_message",
+            provider_message_id=message.get("provider_message_id"),
+            from_phone=message.get("from_phone"),
+        )
+        return {"status": "staging_routed_elsewhere"}
 
     if await _message_already_processed(session, message):
         logger.info("pubsub_skip_duplicate", provider_message_id=message.get("provider_message_id"))

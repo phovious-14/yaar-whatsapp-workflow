@@ -3,8 +3,9 @@ substitutions:
   _REPOSITORY: yaar
   _ENV: staging
   _SERVICE: yaar-backend-staging
-  _BASE_URL: ""
-  _SECRET_PREFIX: staging-
+  _BASE_URL: https://yaar-backend-staging-1760994582.asia-south1.run.app
+  _STAGING_TEST_NUMBERS: 919974628189,916355236068,919276818825
+  _STAGING_WEBHOOK_URL: https://yaar-backend-staging-1760994582.asia-south1.run.app
 
 steps:
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
@@ -47,16 +48,17 @@ steps:
       - --cpu=1
       - --memory=512Mi
       - --timeout=60
-      - --set-env-vars=APP_ENV=${_ENV},GCP_PROJECT_ID=${PROJECT_ID},GCP_REGION=${_REGION},CLOUD_RUN_SERVICE_NAME=${_SERVICE},USE_PUBSUB=true,USE_CLOUD_TASKS=true,USE_VERTEX_AI=true,AGENTIC_WORKFLOW_ENABLED=true,CLOUD_TASKS_OIDC_SERVICE_ACCOUNT=yaar-runtime@${PROJECT_ID}.iam.gserviceaccount.com,CLOUD_RUN_BASE_URL=${_BASE_URL},PUBSUB_WHATSAPP_INBOUND_TOPIC=${_ENV}-whatsapp-inbound-events,PUBSUB_AGENT_WORKFLOW_TOPIC=${_ENV}-whatsapp-agent-workflow-events,PUBSUB_SUPPLIER_REPLY_TOPIC=${_ENV}-whatsapp-supplier-reply-events,SUPPLIER_FOLLOWUP_QUEUE=${_ENV}-supplier-followup-queue,INQUIRY_EXPIRY_QUEUE=${_ENV}-inquiry-expiry-queue
-      - --update-secrets=WHATSAPP_ACCESS_TOKEN=${_SECRET_PREFIX}WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_VERIFY_TOKEN=${_SECRET_PREFIX}WHATSAPP_VERIFY_TOKEN:latest,WHATSAPP_APP_SECRET=${_SECRET_PREFIX}WHATSAPP_APP_SECRET:latest,WHATSAPP_PHONE_NUMBER_ID=${_SECRET_PREFIX}WHATSAPP_PHONE_NUMBER_ID:latest,DATABASE_URL=${_SECRET_PREFIX}DATABASE_URL:latest,SYNC_DATABASE_URL=${_SECRET_PREFIX}SYNC_DATABASE_URL:latest,ADMIN_USERNAME=${_SECRET_PREFIX}ADMIN_USERNAME:latest,ADMIN_PASSWORD=${_SECRET_PREFIX}ADMIN_PASSWORD:latest,SECRET_KEY=${_SECRET_PREFIX}SECRET_KEY:latest,GEMINI_API_KEY=${_SECRET_PREFIX}GEMINI_API_KEY:latest
+      - --set-env-vars=^|^APP_ENV=${_ENV}|GCP_PROJECT_ID=${PROJECT_ID}|GCP_REGION=${_REGION}|CLOUD_RUN_SERVICE_NAME=${_SERVICE}|USE_PUBSUB=true|USE_CLOUD_TASKS=true|USE_VERTEX_AI=true|AGENTIC_WORKFLOW_ENABLED=true|CLOUD_TASKS_OIDC_SERVICE_ACCOUNT=yaar-runtime@${PROJECT_ID}.iam.gserviceaccount.com|CLOUD_RUN_BASE_URL=${_BASE_URL}|STAGING_TEST_NUMBERS=${_STAGING_TEST_NUMBERS}|STAGING_WEBHOOK_URL=${_STAGING_WEBHOOK_URL}|PUBSUB_WHATSAPP_INBOUND_TOPIC=${_ENV}-whatsapp-inbound-events|PUBSUB_AGENT_WORKFLOW_TOPIC=${_ENV}-whatsapp-agent-workflow-events|PUBSUB_SUPPLIER_REPLY_TOPIC=${_ENV}-whatsapp-supplier-reply-events|SUPPLIER_FOLLOWUP_QUEUE=${_ENV}-supplier-followup-queue|INQUIRY_EXPIRY_QUEUE=${_ENV}-inquiry-expiry-queue
+      - --update-secrets=WHATSAPP_ACCESS_TOKEN=${_ENV}-WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_VERIFY_TOKEN=${_ENV}-WHATSAPP_VERIFY_TOKEN:latest,WHATSAPP_APP_SECRET=${_ENV}-WHATSAPP_APP_SECRET:latest,WHATSAPP_PHONE_NUMBER_ID=${_ENV}-WHATSAPP_PHONE_NUMBER_ID:latest,DATABASE_URL=${_ENV}-DATABASE_URL:latest,SYNC_DATABASE_URL=${_ENV}-SYNC_DATABASE_URL:latest,ADMIN_USERNAME=${_ENV}-ADMIN_USERNAME:latest,ADMIN_PASSWORD=${_ENV}-ADMIN_PASSWORD:latest,SECRET_KEY=${_ENV}-SECRET_KEY:latest,GEMINI_API_KEY=${_ENV}-GEMINI_API_KEY:latest
 
   - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
     entrypoint: bash
     args:
       - -c
       - |
-        BASE_URL=$(gcloud run services describe "${_SERVICE}" --region="${_REGION}" --format='value(status.url)')
-        gcloud run services update "${_SERVICE}" --region="${_REGION}" --update-env-vars="CLOUD_RUN_BASE_URL=$${BASE_URL}"
+        if [ -n "${_BASE_URL}" ]; then
+          gcloud run services update "${_SERVICE}" --region="${_REGION}" --update-env-vars="CLOUD_RUN_BASE_URL=${_BASE_URL}"
+        fi
 
 images:
   - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:latest
