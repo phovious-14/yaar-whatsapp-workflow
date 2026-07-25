@@ -29,7 +29,7 @@ steps:
       - run
       - jobs
       - deploy
-      - ${_SERVICE}-migrate
+      - yaar-migrate-${BUILD_ID}
       - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${BUILD_ID}
       - --region=${_REGION}
       - --service-account=yaar-${_ENV}-runtime@${PROJECT_ID}.iam.gserviceaccount.com
@@ -47,7 +47,7 @@ steps:
       - run
       - jobs
       - execute
-      - ${_SERVICE}-migrate
+      - yaar-migrate-${BUILD_ID}
       - --region=${_REGION}
       - --wait
 
