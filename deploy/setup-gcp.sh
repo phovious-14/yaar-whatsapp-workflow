@@ -132,6 +132,12 @@ gcloud pubsub topics describe "$DLQ_TOPIC" >/dev/null 2>&1 ||
 gcloud pubsub topics add-iam-policy-binding "$DLQ_TOPIC" \
   --member="serviceAccount:${PUBSUB_AGENT}" \
   --role="roles/pubsub.publisher" >/dev/null
+DLQ_SUBSCRIPTION="${ENVIRONMENT}-whatsapp-inbound-dead-letter-retention"
+gcloud pubsub subscriptions describe "$DLQ_SUBSCRIPTION" >/dev/null 2>&1 ||
+  gcloud pubsub subscriptions create "$DLQ_SUBSCRIPTION" \
+    --topic="$DLQ_TOPIC" \
+    --message-retention-duration=7d \
+    --expiration-period=never
 
 if [ -z "$BASE_URL" ]; then
   BASE_URL="$(gcloud run services describe "$SERVICE" \

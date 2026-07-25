@@ -46,6 +46,14 @@ def test_pubsub_empty_payload(client) -> None:
     assert response.json() == {"status": "ignored"}
 
 
+def test_pubsub_invalid_message_data_returns_400(client) -> None:
+    response = client.post(
+        "/pubsub/inbound-message",
+        json={"message": {"data": "not-valid-base64"}},
+    )
+    assert response.status_code == 400
+
+
 def test_pubsub_message_processing(client) -> None:
     message = {
         "provider_message_id": "msg-123",

@@ -9,7 +9,7 @@ import base64
 import json
 
 import structlog
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,7 +31,14 @@ def _decode_pubsub_envelope(envelope: dict) -> dict:
     data = message.get("data", "")
     if not data:
         return {}
-    return json.loads(base64.b64decode(data))
+    try:
+        decoded = json.loads(base64.b64decode(data, validate=True))
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        logger.warning("pubsub_invalid_message_data", error=type(exc).__name__)
+        raise HTTPException(status_code=400, detail="Invalid Pub/Sub message data") from exc
+    if not isinstance(decoded, dict):
+        raise HTTPException(status_code=400, detail="Pub/Sub message must be an object")
+    return decoded
 
 
 def _is_staging_phone(phone: str | None) -> bool:
