@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     whatsapp_phone_number_id: str = "replace-me"
     whatsapp_business_account_id: str = "replace-me"
     whatsapp_api_version: str = "v20.0"
+    # Comma-separated E.164 numbers reserved for staging traffic at the webhook router.
+    staging_test_numbers: str = ""
 
     # PayU merchant credentials and settings.
     payu_merchant_key: str = ""
