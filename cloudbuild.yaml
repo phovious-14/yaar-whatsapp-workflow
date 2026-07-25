@@ -3,7 +3,7 @@ substitutions:
   _REPOSITORY: yaar
   _ENV: staging
   _SERVICE: yaar-backend-staging
-  _BASE_URL: ""
+  _BASE_URL: https://yaar-backend-staging-1760994582.asia-south1.run.app
   _SECRET_PREFIX: staging-
   _STAGING_TEST_NUMBERS: 919974628189,916355236068,919276818825
   _STAGING_WEBHOOK_URL: https://yaar-backend-staging-1760994582.asia-south1.run.app
@@ -57,8 +57,9 @@ steps:
     args:
       - -c
       - |
-        BASE_URL=$(gcloud run services describe "${_SERVICE}" --region="${_REGION}" --format='value(status.url)')
-        gcloud run services update "${_SERVICE}" --region="${_REGION}" --update-env-vars="CLOUD_RUN_BASE_URL=$${BASE_URL}"
+        if [ -n "${_BASE_URL}" ]; then
+          gcloud run services update "${_SERVICE}" --region="${_REGION}" --update-env-vars="CLOUD_RUN_BASE_URL=${_BASE_URL}"
+        fi
 
 images:
   - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:latest
