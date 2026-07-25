@@ -1,5 +1,5 @@
 # Stage 1: Build dependencies
-FROM python:3.12-slim AS builder
+FROM python:3.12-slim-bookworm AS builder
 
 WORKDIR /app
 
@@ -10,18 +10,16 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r requirements.txt
 
 # Stage 2: Clean runtime environment
-FROM python:3.12-slim AS runner
+FROM python:3.12-slim-bookworm AS runner
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
-# Upgrade all base packages, install curl and tesseract-ocr, and purge perl to fix scanned vulnerabilities
-RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
+# Install only runtime packages. Base-image updates are picked up by regular rebuilds.
+RUN apt-get update && apt-get install -y --no-install-recommends \
     curl tesseract-ocr && \
-    apt-get purge -y --allow-remove-essential perl perl-base && \
-    apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy installed Python packages and binaries from the builder stage
@@ -38,10 +36,7 @@ RUN rm -rf /usr/local/lib/python3.12/ensurepip && \
 RUN groupadd -g 999 appgroup && \
     useradd -r -u 999 -g appgroup appuser
 
-COPY . .
-
-# Grant ownership to the restricted user
-RUN chown -R appuser:appgroup /app
+COPY --chown=appuser:appgroup . .
 
 # Run container as the restricted user
 USER appuser
@@ -50,4 +45,3 @@ HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD curl -f http://localhost:${PORT:-8000}/healthz || exit 1
 
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
-

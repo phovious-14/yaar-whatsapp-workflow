@@ -120,6 +120,8 @@ async def receive_whatsapp_webhook(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, str]:
     body = await request.body()
+    if len(body) > settings.max_webhook_body_bytes:
+        raise HTTPException(status_code=413, detail="Webhook payload too large")
 
     # Verify signature if whatsapp_app_secret is configured
     if settings.whatsapp_app_secret:

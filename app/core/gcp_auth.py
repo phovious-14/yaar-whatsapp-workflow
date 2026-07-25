@@ -30,7 +30,7 @@ async def verify_gcp_oidc_token(
             requests.Request(),
             audience=None
         )
-        # Verify token issuer is Google
+        # Verify token issuer and bind callbacks to our explicit runtime identity.
         if claim.get("iss") not in {"accounts.google.com", "https://accounts.google.com"}:
             raise ValueError("Wrong issuer")
             
@@ -38,9 +38,20 @@ async def verify_gcp_oidc_token(
         base_url = settings.cloud_run_base_url
         if not aud or not (aud == base_url or aud.startswith(base_url + "/")):
             raise ValueError(f"Audience mismatch: expected {base_url}, got {aud}")
-            
+
+        allowed_accounts = {
+            value.strip().lower()
+            for value in (
+                settings.gcp_oidc_allowed_service_accounts
+                or settings.cloud_tasks_oidc_service_account
+            ).split(",")
+            if value.strip()
+        }
+        email = str(claim.get("email") or "").lower()
+        if not claim.get("email_verified") or email not in allowed_accounts:
+            raise ValueError("Service account identity is not allowed")
+
         logger.info("gcp_oidc_token_verified", email=claim.get("email"))
     except Exception as e:
         logger.warning("gcp_oidc_verification_failed", error=str(e))
         raise HTTPException(status_code=403, detail="Invalid GCP OIDC Token")
-

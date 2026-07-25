@@ -1,1 +1,10 @@
 .env
+.env.*
+!.env.example
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+public/downloads/*.csv

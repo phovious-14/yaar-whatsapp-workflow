@@ -8,60 +8,75 @@ substitutions:
   _STAGING_WEBHOOK_URL: https://yaar-backend-staging-1760994582.asia-south1.run.app
 
 steps:
-  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
-    entrypoint: gcloud
-    args:
-      - artifacts
-      - repositories
-      - create
-      - ${_REPOSITORY}
-      - --repository-format=docker
-      - --location=${_REGION}
-      - --description=Yaar container images
-    allowFailure: true
-
-  - name: gcr.io/cloud-builders/docker
+  - id: build
+    name: gcr.io/cloud-builders/docker
     args:
       - build
       - -t
-      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:latest
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${BUILD_ID}
       - .
 
-  - name: gcr.io/cloud-builders/docker
+  - id: push
+    name: gcr.io/cloud-builders/docker
     args:
       - push
-      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:latest
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${BUILD_ID}
 
-  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+  - id: configure-migration-job
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - jobs
+      - deploy
+      - ${_SERVICE}-migrate
+      - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${BUILD_ID}
+      - --region=${_REGION}
+      - --service-account=yaar-${_ENV}-runtime@${PROJECT_ID}.iam.gserviceaccount.com
+      - --command=alembic
+      - --args=upgrade,head
+      - --max-retries=0
+      - --task-timeout=10m
+      - --set-env-vars=^|^APP_ENV=${_ENV}|GCP_PROJECT_ID=${PROJECT_ID}|CLOUD_RUN_BASE_URL=${_BASE_URL}|CLOUD_TASKS_OIDC_SERVICE_ACCOUNT=yaar-${_ENV}-runtime@${PROJECT_ID}.iam.gserviceaccount.com|GCP_OIDC_ALLOWED_SERVICE_ACCOUNTS=yaar-${_ENV}-runtime@${PROJECT_ID}.iam.gserviceaccount.com|PAYU_ENABLED=false
+      - --set-secrets=WHATSAPP_ACCESS_TOKEN=${_ENV}-WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_VERIFY_TOKEN=${_ENV}-WHATSAPP_VERIFY_TOKEN:latest,WHATSAPP_APP_SECRET=${_ENV}-WHATSAPP_APP_SECRET:latest,WHATSAPP_PHONE_NUMBER_ID=${_ENV}-WHATSAPP_PHONE_NUMBER_ID:latest,DATABASE_URL=${_ENV}-DATABASE_URL:latest,SYNC_DATABASE_URL=${_ENV}-SYNC_DATABASE_URL:latest,ADMIN_USERNAME=${_ENV}-ADMIN_USERNAME:latest,ADMIN_PASSWORD=${_ENV}-ADMIN_PASSWORD:latest,SECRET_KEY=${_ENV}-SECRET_KEY:latest
+
+  - id: migrate
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - jobs
+      - execute
+      - ${_SERVICE}-migrate
+      - --region=${_REGION}
+      - --wait
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
     entrypoint: gcloud
     args:
       - run
       - deploy
       - ${_SERVICE}
-      - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:latest
+      - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${BUILD_ID}
       - --region=${_REGION}
       - --platform=managed
       - --allow-unauthenticated
-      - --service-account=yaar-runtime@${PROJECT_ID}.iam.gserviceaccount.com
+      - --ingress=all
+      - --service-account=yaar-${_ENV}-runtime@${PROJECT_ID}.iam.gserviceaccount.com
       - --min-instances=0
-      - --max-instances=3
+      - --max-instances=10
+      - --concurrency=40
       - --cpu=1
       - --memory=512Mi
       - --timeout=60
-      - --set-env-vars=^|^APP_ENV=${_ENV}|GCP_PROJECT_ID=${PROJECT_ID}|GCP_REGION=${_REGION}|CLOUD_RUN_SERVICE_NAME=${_SERVICE}|USE_PUBSUB=true|USE_CLOUD_TASKS=true|USE_VERTEX_AI=true|AGENTIC_WORKFLOW_ENABLED=true|CLOUD_TASKS_OIDC_SERVICE_ACCOUNT=yaar-runtime@${PROJECT_ID}.iam.gserviceaccount.com|CLOUD_RUN_BASE_URL=${_BASE_URL}|STAGING_TEST_NUMBERS=${_STAGING_TEST_NUMBERS}|STAGING_WEBHOOK_URL=${_STAGING_WEBHOOK_URL}|PUBSUB_WHATSAPP_INBOUND_TOPIC=${_ENV}-whatsapp-inbound-events|PUBSUB_AGENT_WORKFLOW_TOPIC=${_ENV}-whatsapp-agent-workflow-events|PUBSUB_SUPPLIER_REPLY_TOPIC=${_ENV}-whatsapp-supplier-reply-events|SUPPLIER_FOLLOWUP_QUEUE=${_ENV}-supplier-followup-queue|INQUIRY_EXPIRY_QUEUE=${_ENV}-inquiry-expiry-queue
-      - --update-secrets=WHATSAPP_ACCESS_TOKEN=${_ENV}-WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_VERIFY_TOKEN=${_ENV}-WHATSAPP_VERIFY_TOKEN:latest,WHATSAPP_APP_SECRET=${_ENV}-WHATSAPP_APP_SECRET:latest,WHATSAPP_PHONE_NUMBER_ID=${_ENV}-WHATSAPP_PHONE_NUMBER_ID:latest,DATABASE_URL=${_ENV}-DATABASE_URL:latest,SYNC_DATABASE_URL=${_ENV}-SYNC_DATABASE_URL:latest,ADMIN_USERNAME=${_ENV}-ADMIN_USERNAME:latest,ADMIN_PASSWORD=${_ENV}-ADMIN_PASSWORD:latest,SECRET_KEY=${_ENV}-SECRET_KEY:latest,GEMINI_API_KEY=${_ENV}-GEMINI_API_KEY:latest
-
-  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
-    entrypoint: bash
-    args:
-      - -c
-      - |
-        if [ -n "${_BASE_URL}" ]; then
-          gcloud run services update "${_SERVICE}" --region="${_REGION}" --update-env-vars="CLOUD_RUN_BASE_URL=${_BASE_URL}"
-        fi
+      - --set-env-vars=^|^APP_ENV=${_ENV}|GCP_PROJECT_ID=${PROJECT_ID}|GCP_REGION=${_REGION}|CLOUD_RUN_SERVICE_NAME=${_SERVICE}|USE_PUBSUB=true|USE_CLOUD_TASKS=true|USE_VERTEX_AI=true|AGENTIC_WORKFLOW_ENABLED=true|RUN_MIGRATIONS_ON_STARTUP=false|CLOUD_TASKS_OIDC_SERVICE_ACCOUNT=yaar-${_ENV}-runtime@${PROJECT_ID}.iam.gserviceaccount.com|GCP_OIDC_ALLOWED_SERVICE_ACCOUNTS=yaar-${_ENV}-runtime@${PROJECT_ID}.iam.gserviceaccount.com|CLOUD_RUN_BASE_URL=${_BASE_URL}|STAGING_TEST_NUMBERS=${_STAGING_TEST_NUMBERS}|STAGING_WEBHOOK_URL=${_STAGING_WEBHOOK_URL}|PUBSUB_WHATSAPP_INBOUND_TOPIC=${_ENV}-whatsapp-inbound-events|PUBSUB_AGENT_WORKFLOW_TOPIC=${_ENV}-whatsapp-agent-workflow-events|PUBSUB_SUPPLIER_REPLY_TOPIC=${_ENV}-whatsapp-supplier-reply-events|SUPPLIER_FOLLOWUP_QUEUE=${_ENV}-supplier-followup-queue|INQUIRY_EXPIRY_QUEUE=${_ENV}-inquiry-expiry-queue|PAYU_ENABLED=false|LOG_PII=false|DB_POOL_SIZE=5|DB_MAX_OVERFLOW=5|DB_POOL_TIMEOUT_SECONDS=15|DB_POOL_RECYCLE_SECONDS=300
+      - --set-secrets=WHATSAPP_ACCESS_TOKEN=${_ENV}-WHATSAPP_ACCESS_TOKEN:latest,WHATSAPP_VERIFY_TOKEN=${_ENV}-WHATSAPP_VERIFY_TOKEN:latest,WHATSAPP_APP_SECRET=${_ENV}-WHATSAPP_APP_SECRET:latest,WHATSAPP_PHONE_NUMBER_ID=${_ENV}-WHATSAPP_PHONE_NUMBER_ID:latest,DATABASE_URL=${_ENV}-DATABASE_URL:latest,SYNC_DATABASE_URL=${_ENV}-SYNC_DATABASE_URL:latest,ADMIN_USERNAME=${_ENV}-ADMIN_USERNAME:latest,ADMIN_PASSWORD=${_ENV}-ADMIN_PASSWORD:latest,SECRET_KEY=${_ENV}-SECRET_KEY:latest,GEMINI_API_KEY=${_ENV}-GEMINI_API_KEY:latest
 
 images:
-  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:latest
+  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${BUILD_ID}
 
 options:
   logging: CLOUD_LOGGING_ONLY
+
+timeout: 1200s

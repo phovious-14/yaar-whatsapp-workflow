@@ -10,6 +10,7 @@ from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRo
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.models.credit import SupplierCreditTransaction, CreditTransactionType, SupplierPaymentTransaction, PaymentStatus
 from app.models.system_setting import SystemSetting
+from app.models.outbox import OutboundMessageOutbox, OutboxStatus
 
 __all__ = [
     "AgentRun",
@@ -37,4 +38,6 @@ __all__ = [
     "SupplierPaymentTransaction",
     "PaymentStatus",
     "SystemSetting",
+    "OutboundMessageOutbox",
+    "OutboxStatus",
 ]

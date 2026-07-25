@@ -160,6 +160,16 @@ class WhatsAppClient:
         metadata_response = await client.get(f"{self.base_url}/{media_id}", headers=headers, timeout=30)
         metadata_response.raise_for_status()
         metadata = metadata_response.json()
-        media_response = await client.get(metadata["url"], headers=headers, timeout=30)
-        media_response.raise_for_status()
-        return media_response.content, metadata.get("mime_type"), metadata.get("filename")
+        chunks: list[bytes] = []
+        total = 0
+        async with client.stream("GET", metadata["url"], headers=headers, timeout=30) as media_response:
+            media_response.raise_for_status()
+            content_length = int(media_response.headers.get("content-length") or 0)
+            if content_length > settings.max_media_bytes:
+                raise ValueError("WhatsApp media exceeds configured size limit")
+            async for chunk in media_response.aiter_bytes():
+                total += len(chunk)
+                if total > settings.max_media_bytes:
+                    raise ValueError("WhatsApp media exceeds configured size limit")
+                chunks.append(chunk)
+        return b"".join(chunks), metadata.get("mime_type"), metadata.get("filename")

@@ -11,5 +11,4 @@ __pycache__
 tests/
 Dockerfile
 docker-compose.yml
-alembic.ini
-alembic/
+public/downloads/

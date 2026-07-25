@@ -23,7 +23,17 @@ def test_app() -> FastAPI:
 
 @pytest.fixture
 def client(test_app) -> TestClient:
-    return TestClient(test_app)
+    class CsrfTestClient(TestClient):
+        def request(self, method, url, **kwargs):
+            if method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+                csrf = self.cookies.get("admin_csrf")
+                if csrf:
+                    headers = dict(kwargs.pop("headers", {}) or {})
+                    headers.setdefault("X-CSRF-Token", csrf)
+                    kwargs["headers"] = headers
+            return super().request(method, url, **kwargs)
+
+    return CsrfTestClient(test_app)
 
 @pytest.fixture(autouse=True)
 def mock_outbound_queue():
@@ -567,5 +577,4 @@ async def test_admin_update_credit_system_setting(client) -> None:
     mock_session.commit.assert_called_once()
     
     client.app.dependency_overrides.clear()
-
 

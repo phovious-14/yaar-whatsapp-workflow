@@ -25,6 +25,7 @@ class CloudTasksService:
         payload: dict[str, Any],
         delay_minutes: int = 0,
         oidc_service_account: str | None = None,
+        task_id: str | None = None,
     ) -> dict[str, Any]:
         run_at = datetime.now(UTC) + timedelta(minutes=delay_minutes)
         if not self.enabled or settings.app_env == "local":
@@ -34,6 +35,7 @@ class CloudTasksService:
                 "url": url,
                 "payload": payload,
                 "schedule_time": run_at.isoformat(),
+                "task_id": task_id,
             }
             logger.info("cloud_tasks_local_fallback", queue=queue_id, url=url)
             return task
@@ -42,6 +44,7 @@ class CloudTasksService:
             raise RuntimeError("GCP_PROJECT_ID is required when Cloud Tasks is enabled.")
 
         try:
+            from google.api_core.exceptions import AlreadyExists
             from google.protobuf import timestamp_pb2
 
             client = self._tasks_client()
@@ -57,25 +60,56 @@ class CloudTasksService:
                 },
                 "schedule_time": timestamp,
             }
+            if task_id:
+                task["name"] = client.task_path(
+                    self.project_id,
+                    self.location,
+                    queue_id,
+                    task_id,
+                )
             service_account = oidc_service_account or settings.cloud_tasks_oidc_service_account
             if service_account:
                 task["http_request"]["oidc_token"] = {
                     "service_account_email": service_account,
                     "audience": settings.cloud_run_base_url,
                 }
-            response = client.create_task(request={"parent": parent, "task": task})
+            try:
+                response = client.create_task(request={"parent": parent, "task": task})
+            except AlreadyExists:
+                logger.info("cloud_task_already_exists", queue=queue_id, task_id=task_id)
+                return {
+                    "name": task["name"],
+                    "schedule_time": run_at.isoformat(),
+                    "already_exists": True,
+                }
             logger.info("cloud_task_created", queue=queue_id, task_name=response.name)
             return {"name": response.name, "schedule_time": run_at.isoformat()}
         except Exception as exc:
             logger.exception("cloud_task_create_failed", queue=queue_id, error=str(exc))
             raise
 
-    def schedule_supplier_followup(self, inquiry_id: str, supplier_id: str, delay_minutes: int = 10) -> dict[str, Any]:
+    def schedule_supplier_followup(
+        self,
+        inquiry_id: str,
+        supplier_id: str,
+        delay_minutes: int = 10,
+        retry_number: int = 0,
+        generation: str = "initial",
+    ) -> dict[str, Any]:
         return self.create_http_task(
             settings.supplier_followup_queue,
             f"{settings.cloud_run_base_url}{settings.api_v1_prefix}/tasks/supplier-followup",
-            {"inquiry_id": inquiry_id, "supplier_id": supplier_id},
+            {
+                "inquiry_id": inquiry_id,
+                "supplier_id": supplier_id,
+                "retry_number": retry_number,
+                "generation": generation,
+            },
             delay_minutes=delay_minutes,
+            task_id=(
+                f"supplier-followup-{inquiry_id}-{supplier_id}-"
+                f"{generation}-{retry_number}"
+            ),
         )
 
     def schedule_inquiry_expiry(self, inquiry_id: str, delay_minutes: int = 30) -> dict[str, Any]:
@@ -84,6 +118,7 @@ class CloudTasksService:
             f"{settings.cloud_run_base_url}{settings.api_v1_prefix}/tasks/inquiry-expiry",
             {"inquiry_id": inquiry_id},
             delay_minutes=delay_minutes,
+            task_id=f"inquiry-expiry-{inquiry_id}",
         )
 
     def _tasks_client(self):

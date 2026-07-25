@@ -1,5 +1,5 @@
 import asyncio
-from unittest.mock import AsyncMock, patch, MagicMock, ANY
+from unittest.mock import AsyncMock, patch, MagicMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -166,8 +166,8 @@ def test_quote_confirmation_deducts_credits() -> None:
     assert added_txn.transaction_type == CreditTransactionType.deduction
 
 
-@patch("app.api.routes.payu._send_buyer_message")
-def test_payu_checkout_and_callback(mock_send, client) -> None:
+@patch("app.api.routes.payu.deliver_pending_outbox", new_callable=AsyncMock)
+def test_payu_checkout_and_callback(mock_deliver, client) -> None:
     from app.core.database import get_session
 
     mock_db = AsyncMock()
@@ -220,15 +220,14 @@ def test_payu_checkout_and_callback(mock_send, client) -> None:
     assert mock_txn.status == PaymentStatus.success
 
     # Verify transaction added to DB
-    mock_db.add.assert_called_once()
-    added_txn = mock_db.add.call_args[0][0]
+    assert mock_db.add.call_count == 2
+    added_txn = mock_db.add.call_args_list[0][0][0]
     assert isinstance(added_txn, SupplierCreditTransaction)
     assert added_txn.amount == 50
     assert added_txn.balance_after == 55
     assert added_txn.transaction_type == CreditTransactionType.purchase
 
-    # Verify WhatsApp notification was sent to supplier
-    mock_send.assert_called_once_with("919999999999", ANY)
+    mock_deliver.assert_awaited_once_with(mock_db, "payu:TXN_MOCK123")
 
 
 def test_credit_system_disabled_bypasses_check() -> None:
@@ -308,4 +307,3 @@ def test_credit_system_disabled_bypasses_deduction() -> None:
     assert "credits_deducted" not in (mock_quote.structured_json or {})
     # No transaction added to session
     session.add.assert_not_called()
-

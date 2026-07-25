@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,11 +13,14 @@ class Settings(BaseSettings):
     app_env: str = "local"
     api_v1_prefix: str = "/api/v1"
     log_level: str = "INFO"
+    run_migrations_on_startup: bool = False
 
     # Admin Panel Settings
     admin_username: str = "admin"
     admin_password: str = "change-me-in-env"
     secret_key: str = "yaar-admin-session-secret-key-change-me-in-env"
+    admin_login_max_attempts: int = 5
+    admin_login_window_seconds: int = 900
 
 
     # Supabase PostgreSQL URLs in staging/production; local Docker defaults locally.
@@ -24,6 +28,10 @@ class Settings(BaseSettings):
     sync_database_url: str = "postgresql://yaar:yaar@localhost:5432/yaar_whatsapp"
     redis_url: str = "redis://localhost:6379/0"
     supabase_url: str = ""
+    db_pool_size: int = 5
+    db_max_overflow: int = 5
+    db_pool_timeout_seconds: int = 15
+    db_pool_recycle_seconds: int = 300
 
     # WhatsApp Business Cloud API credentials from Meta.
     whatsapp_verify_token: str = "replace-me"
@@ -39,6 +47,7 @@ class Settings(BaseSettings):
     # PayU merchant credentials and settings.
     payu_merchant_key: str = ""
     payu_merchant_salt: str = ""
+    payu_enabled: bool = False
     payu_sandbox: bool = True
 
     # Local Docker defaults; override in `.env` for different ports or credentials.
@@ -73,8 +82,49 @@ class Settings(BaseSettings):
     supplier_followup_queue: str = "supplier-followup-queue"
     inquiry_expiry_queue: str = "inquiry-expiry-queue"
     cloud_tasks_oidc_service_account: str = ""
+    gcp_oidc_allowed_service_accounts: str = ""
     cloud_storage_bucket: str = ""
     vertex_ai_location: str = "asia-south1"
+    max_webhook_body_bytes: int = 1_048_576
+    max_media_bytes: int = 16_777_216
+    log_pii: bool = False
+
+    @model_validator(mode="after")
+    def validate_managed_environment(self) -> "Settings":
+        if self.app_env not in {"staging", "production"}:
+            return self
+
+        required = {
+            "DATABASE_URL": self.database_url,
+            "SYNC_DATABASE_URL": self.sync_database_url,
+            "WHATSAPP_ACCESS_TOKEN": self.whatsapp_access_token,
+            "WHATSAPP_VERIFY_TOKEN": self.whatsapp_verify_token,
+            "WHATSAPP_APP_SECRET": self.whatsapp_app_secret,
+            "WHATSAPP_PHONE_NUMBER_ID": self.whatsapp_phone_number_id,
+            "ADMIN_USERNAME": self.admin_username,
+            "ADMIN_PASSWORD": self.admin_password,
+            "SECRET_KEY": self.secret_key,
+            "GCP_PROJECT_ID": self.gcp_project_id,
+            "CLOUD_RUN_BASE_URL": self.cloud_run_base_url,
+            "CLOUD_TASKS_OIDC_SERVICE_ACCOUNT": self.cloud_tasks_oidc_service_account,
+        }
+        missing = [
+            name
+            for name, value in required.items()
+            if not value or value in {"replace-me", "change-me-in-env"}
+        ]
+        if missing:
+            raise ValueError(f"Missing managed-environment configuration: {', '.join(missing)}")
+        if len(self.admin_password) < 16:
+            raise ValueError("ADMIN_PASSWORD must be at least 16 characters in managed environments")
+        if len(self.secret_key) < 32:
+            raise ValueError("SECRET_KEY must be at least 32 characters in managed environments")
+        if self.payu_enabled:
+            if not self.payu_merchant_key or not self.payu_merchant_salt:
+                raise ValueError("PayU is enabled but PAYU_MERCHANT_KEY/PAYU_MERCHANT_SALT are missing")
+            if self.app_env == "production" and self.payu_sandbox:
+                raise ValueError("PAYU_SANDBOX must be false when PayU is enabled in production")
+        return self
 
 
 @lru_cache

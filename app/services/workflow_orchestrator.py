@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha1
 from math import asin, cos, radians, sin, sqrt
+from uuid import uuid4
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -948,6 +949,7 @@ class WorkflowOrchestrator:
             supplier_candidate = supplier_by_id.get(match.supplier_id)
             if not supplier_candidate or not supplier_candidate.phone:
                 continue
+            followup_generation = uuid4().hex
             route = InquirySupplierRoute(
                 inquiry_id=inquiry.id,
                 supplier_id=match.supplier_id,
@@ -957,18 +959,17 @@ class WorkflowOrchestrator:
                     "short_code": self._inquiry_code(inquiry),
                     "score": match.score,
                     "reasons": match.reasons,
+                    "followup_generation": followup_generation,
                 },
             )
             session.add(route)
-            try:
-                from app.cloud.cloud_tasks_service import CloudTasksService
-                CloudTasksService().schedule_supplier_followup(
-                    inquiry_id=inquiry.id,
-                    supplier_id=match.supplier_id,
-                    delay_minutes=30,
-                )
-            except Exception:
-                pass
+            from app.cloud.cloud_tasks_service import CloudTasksService
+            CloudTasksService().schedule_supplier_followup(
+                inquiry_id=inquiry.id,
+                supplier_id=match.supplier_id,
+                delay_minutes=30,
+                generation=followup_generation,
+            )
             route_messages.append(
                 OutboundMessage(
                     to_phone=supplier_candidate.phone,
@@ -2360,4 +2361,3 @@ class WorkflowOrchestrator:
         except (ValueError, TypeError):
             qty_val = 1
         return float(price) * qty_val
-

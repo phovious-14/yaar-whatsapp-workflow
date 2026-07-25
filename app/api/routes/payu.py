@@ -1,5 +1,7 @@
 import hashlib
-from decimal import Decimal
+import hmac
+from decimal import Decimal, InvalidOperation
+from html import escape
 import structlog
 from fastapi import APIRouter, Depends, Form, Request, HTTPException
 from fastapi.responses import HTMLResponse
@@ -15,15 +17,21 @@ from app.models.credit import (
     CreditTransactionType
 )
 from app.models.user import Supplier, User
-from app.workers.tasks import _send_buyer_message
+from app.services.outbox import deliver_pending_outbox, queue_outbox_message
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter()
 
 
+def _require_payments_enabled() -> None:
+    if settings.app_env != "local" and not settings.payu_enabled:
+        raise HTTPException(status_code=503, detail="Payments are temporarily unavailable")
+
+
 @router.get("/checkout", response_class=HTMLResponse)
 async def payu_checkout(request: Request, txnid: str, db: AsyncSession = Depends(get_session)):
+    _require_payments_enabled()
     stmt = select(SupplierPaymentTransaction).where(SupplierPaymentTransaction.txnid == txnid)
     res = await db.execute(stmt)
     txn = res.scalar_one_or_none()
@@ -40,8 +48,10 @@ async def payu_checkout(request: Request, txnid: str, db: AsyncSession = Depends
     amount_str = f"{txn.amount:.2f}"
     productinfo = f"{txn.credits} Credits Package"
 
-    # If key/salt are not configured, display the mock checkout simulator
+    # The mock simulator is local-only. Managed environments always fail closed.
     if not settings.payu_merchant_key or not settings.payu_merchant_salt:
+        if settings.app_env != "local":
+            raise HTTPException(status_code=503, detail="Payment gateway is not configured")
         html = f"""
         <!DOCTYPE html>
         <html>
@@ -128,18 +138,18 @@ async def payu_checkout(request: Request, txnid: str, db: AsyncSession = Depends
                 <h1>PayU Billing Sandbox</h1>
                 <p style="color: #94a3b8; margin-bottom: 24px;">Complete your simulated payment for Yaar Credits.</p>
                 <div class="details">
-                    <div class="row"><span class="label">Txn ID:</span><span class="val">{txnid}</span></div>
+                    <div class="row"><span class="label">Txn ID:</span><span class="val">{escape(txnid)}</span></div>
                     <div class="row"><span class="label">Credits:</span><span class="val">{txn.credits} Credits</span></div>
                     <div class="row"><span class="label">Amount:</span><span class="val">Rs. {amount_str}</span></div>
                 </div>
                 
                 <form action="/api/v1/payu/callback" method="POST">
                     <input type="hidden" name="status" value="success">
-                    <input type="hidden" name="txnid" value="{txnid}">
+                    <input type="hidden" name="txnid" value="{escape(txnid, quote=True)}">
                     <input type="hidden" name="amount" value="{amount_str}">
-                    <input type="hidden" name="productinfo" value="{productinfo}">
-                    <input type="hidden" name="firstname" value="{firstname}">
-                    <input type="hidden" name="email" value="{email}">
+                    <input type="hidden" name="productinfo" value="{escape(productinfo, quote=True)}">
+                    <input type="hidden" name="firstname" value="{escape(firstname, quote=True)}">
+                    <input type="hidden" name="email" value="{escape(email, quote=True)}">
                     <input type="hidden" name="key" value="mock-key">
                     <input type="hidden" name="hash" value="mock-hash">
                     <button type="submit" class="btn btn-success">Simulate Success</button>
@@ -147,11 +157,11 @@ async def payu_checkout(request: Request, txnid: str, db: AsyncSession = Depends
 
                 <form action="/api/v1/payu/callback" method="POST">
                     <input type="hidden" name="status" value="failure">
-                    <input type="hidden" name="txnid" value="{txnid}">
+                    <input type="hidden" name="txnid" value="{escape(txnid, quote=True)}">
                     <input type="hidden" name="amount" value="{amount_str}">
-                    <input type="hidden" name="productinfo" value="{productinfo}">
-                    <input type="hidden" name="firstname" value="{firstname}">
-                    <input type="hidden" name="email" value="{email}">
+                    <input type="hidden" name="productinfo" value="{escape(productinfo, quote=True)}">
+                    <input type="hidden" name="firstname" value="{escape(firstname, quote=True)}">
+                    <input type="hidden" name="email" value="{escape(email, quote=True)}">
                     <input type="hidden" name="key" value="mock-key">
                     <input type="hidden" name="hash" value="mock-hash">
                     <button type="submit" class="btn btn-fail">Simulate Failure</button>
@@ -182,15 +192,15 @@ async def payu_checkout(request: Request, txnid: str, db: AsyncSession = Depends
     <body onload="document.forms['payu_form'].submit();">
         <p>Please wait, redirecting to payment gateway...</p>
         <form name="payu_form" action="{gateway_url}" method="POST">
-            <input type="hidden" name="key" value="{key}">
-            <input type="hidden" name="txnid" value="{txnid}">
+            <input type="hidden" name="key" value="{escape(key, quote=True)}">
+            <input type="hidden" name="txnid" value="{escape(txnid, quote=True)}">
             <input type="hidden" name="amount" value="{amount_str}">
-            <input type="hidden" name="productinfo" value="{productinfo}">
-            <input type="hidden" name="firstname" value="{firstname}">
-            <input type="hidden" name="email" value="{email}">
-            <input type="hidden" name="phone" value="{phone}">
-            <input type="hidden" name="surl" value="{callback_url}">
-            <input type="hidden" name="furl" value="{callback_url}">
+            <input type="hidden" name="productinfo" value="{escape(productinfo, quote=True)}">
+            <input type="hidden" name="firstname" value="{escape(firstname, quote=True)}">
+            <input type="hidden" name="email" value="{escape(email, quote=True)}">
+            <input type="hidden" name="phone" value="{escape(phone, quote=True)}">
+            <input type="hidden" name="surl" value="{escape(callback_url, quote=True)}">
+            <input type="hidden" name="furl" value="{escape(callback_url, quote=True)}">
             <input type="hidden" name="hash" value="{req_hash}">
         </form>
     </body>
@@ -201,6 +211,7 @@ async def payu_checkout(request: Request, txnid: str, db: AsyncSession = Depends
 
 @router.post("/callback", response_class=HTMLResponse)
 async def payu_callback(request: Request, db: AsyncSession = Depends(get_session)):
+    _require_payments_enabled()
     form_data = await request.form()
     status = form_data.get("status")
     txnid = form_data.get("txnid")
@@ -213,7 +224,14 @@ async def payu_callback(request: Request, db: AsyncSession = Depends(get_session
 
     logger.info("payu_callback_received", status=status, txnid=txnid, amount=amount)
 
-    stmt = select(SupplierPaymentTransaction).where(SupplierPaymentTransaction.txnid == txnid)
+    if not all([status, txnid, amount, productinfo, firstname, email, posted_hash, key]):
+        raise HTTPException(status_code=400, detail="Incomplete payment callback")
+
+    stmt = (
+        select(SupplierPaymentTransaction)
+        .where(SupplierPaymentTransaction.txnid == txnid)
+        .with_for_update()
+    )
     res = await db.execute(stmt)
     txn = res.scalar_one_or_none()
     if not txn:
@@ -221,23 +239,46 @@ async def payu_callback(request: Request, db: AsyncSession = Depends(get_session
 
     supplier = await db.get(Supplier, txn.supplier_id)
     supplier_user = await db.get(User, supplier.user_id) if supplier else None
+    if not supplier:
+        raise HTTPException(status_code=409, detail="Payment transaction has no supplier")
 
     is_valid = False
-
     if not settings.payu_merchant_key or not settings.payu_merchant_salt:
-        is_valid = True
+        is_valid = settings.app_env == "local"
     else:
         salt = settings.payu_merchant_salt
         udf10 = udf9 = udf8 = udf7 = udf6 = udf5 = udf4 = udf3 = udf2 = udf1 = ""
-        amount_val = f"{float(amount):.2f}"
+        try:
+            callback_amount = Decimal(str(amount)).quantize(Decimal("0.01"))
+            transaction_amount = Decimal(str(txn.amount)).quantize(Decimal("0.01"))
+        except (InvalidOperation, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid payment amount")
+        expected_product = f"{txn.credits} Credits Package"
+        if (
+            key != settings.payu_merchant_key
+            or callback_amount != transaction_amount
+            or productinfo != expected_product
+        ):
+            raise HTTPException(status_code=400, detail="Payment callback does not match transaction")
+        amount_val = f"{callback_amount:.2f}"
         hash_string = f"{salt}|{status}|{udf10}|{udf9}|{udf8}|{udf7}|{udf6}|{udf5}|{udf4}|{udf3}|{udf2}|{udf1}|{email}|{firstname}|{productinfo}|{amount_val}|{txnid}|{key}"
         calculated_hash = hashlib.sha512(hash_string.encode('utf-8')).hexdigest().lower()
-        if calculated_hash == posted_hash:
+        if hmac.compare_digest(calculated_hash, str(posted_hash).lower()):
             is_valid = True
         else:
-            logger.warning("payu_callback_hash_mismatch", calculated=calculated_hash, posted=posted_hash)
+            logger.warning("payu_callback_hash_mismatch", txnid=txnid)
 
-    if is_valid and status == "success" and txn.status == PaymentStatus.pending:
+    if not is_valid:
+        raise HTTPException(status_code=400, detail="Invalid payment callback signature")
+
+    if status == "success" and txn.status == PaymentStatus.success:
+        await deliver_pending_outbox(db, f"payu:{txnid}")
+        return HTMLResponse(
+            "<!doctype html><html><body><h1>Payment already processed</h1>"
+            "<p>Your credits were previously added to your account.</p></body></html>"
+        )
+
+    if status == "success" and txn.status == PaymentStatus.pending:
         txn.status = PaymentStatus.success
         supplier.credit_balance += txn.credits
 
@@ -250,8 +291,6 @@ async def payu_callback(request: Request, db: AsyncSession = Depends(get_session
             metadata_json={"payu_txnid": txnid, "amount": float(txn.amount)}
         )
         db.add(cred_txn)
-        await db.commit()
-
         if supplier_user and supplier_user.phone:
             notif_body = (
                 f"💳 **Credits Purchased Successfully!**\n\n"
@@ -261,11 +300,16 @@ async def payu_callback(request: Request, db: AsyncSession = Depends(get_session
                 f"Your updated balance is **{supplier.credit_balance} Credits**.\n\n"
                 f"Thank you for using Yaar!"
             )
-            try:
-                _send_buyer_message(supplier_user.phone, notif_body)
-                logger.info("payu_whatsapp_notification_sent", supplier_phone=supplier_user.phone)
-            except Exception as e:
-                logger.exception("payu_whatsapp_notification_failed", error=str(e))
+            queue_outbox_message(
+                db,
+                source_message_id=f"payu:{txnid}",
+                index=0,
+                to_phone=supplier_user.phone,
+                kind="text",
+                body=notif_body,
+            )
+        await db.commit()
+        await deliver_pending_outbox(db, f"payu:{txnid}")
 
         html = f"""
         <!DOCTYPE html>
@@ -320,7 +364,7 @@ async def payu_callback(request: Request, db: AsyncSession = Depends(get_session
         """
         return HTMLResponse(content=html)
     else:
-        if txn.status == PaymentStatus.pending:
+        if status != "success" and txn.status == PaymentStatus.pending:
             txn.status = PaymentStatus.failed
             await db.commit()
 

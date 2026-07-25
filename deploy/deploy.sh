@@ -8,9 +8,13 @@ set -e
 PROJECT_ID=$(gcloud config get-value project 2>/dev/null || echo "yaar-498914")
 REGION="${YAAR_REGION:-asia-south1}"
 ENVIRONMENT="${YAAR_ENV:-staging}"
-SERVICE="${YAAR_SERVICE:-yaar-backend-${ENVIRONMENT}}"
+if [ "$ENVIRONMENT" = "production" ]; then
+  DEFAULT_SERVICE="yaar-backend"
+else
+  DEFAULT_SERVICE="yaar-backend-staging"
+fi
+SERVICE="${YAAR_SERVICE:-${DEFAULT_SERVICE}}"
 BASE_URL="${YAAR_BASE_URL:-}"
-SECRET_PREFIX="${YAAR_SECRET_PREFIX:-${ENVIRONMENT}-}"
 
 # Allow environment or parameter overrides
 if [ -n "$1" ]; then
@@ -19,6 +23,17 @@ fi
 
 if [ "$ENVIRONMENT" != "staging" ] && [ "$ENVIRONMENT" != "production" ]; then
   echo "Error: YAAR_ENV must be staging or production."
+  exit 1
+fi
+
+if [ -z "$BASE_URL" ]; then
+  BASE_URL=$(gcloud run services describe "${SERVICE}" \
+    --project="${PROJECT_ID}" \
+    --region="${REGION}" \
+    --format='value(status.url)' 2>/dev/null || true)
+fi
+if [ -z "$BASE_URL" ]; then
+  echo "Error: set YAAR_BASE_URL for the first deployment of ${SERVICE}."
   exit 1
 fi
 
@@ -33,8 +48,9 @@ fi
 echo "Submitting build and deployment pipeline to Google Cloud Build..."
 gcloud builds submit \
   --project="${PROJECT_ID}" \
+  --service-account="projects/${PROJECT_ID}/serviceAccounts/yaar-cloudbuild-deployer@${PROJECT_ID}.iam.gserviceaccount.com" \
   --config=cloudbuild.yaml \
-  --substitutions=_REGION="${REGION}",_ENV="${ENVIRONMENT}",_SERVICE="${SERVICE}",_BASE_URL="${BASE_URL}",_SECRET_PREFIX="${SECRET_PREFIX}"
+  --substitutions=_REGION="${REGION}",_ENV="${ENVIRONMENT}",_SERVICE="${SERVICE}",_BASE_URL="${BASE_URL}",_STAGING_WEBHOOK_URL="${BASE_URL}"
 
 echo "Deployment pipeline completed!"
 echo "Check your Cloud Run dashboard for the live URL of ${SERVICE}."

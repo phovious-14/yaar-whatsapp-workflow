@@ -1,25 +1,25 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.router import api_router
 from app.core.config import settings
+from app.core.database import engine
 from app.core.logging import configure_logging
 
 
 def run_migrations() -> None:
-    import os
-    if os.getenv("APP_ENV", settings.app_env) in {"staging", "production"}:
+    if settings.run_migrations_on_startup:
         import alembic.config
         import alembic.command
         import structlog
 
         logger = structlog.get_logger(__name__)
-        logger.info("production_env_detected_running_migrations")
-        try:
-            alembic_cfg = alembic.config.Config("alembic.ini")
-            alembic.command.upgrade(alembic_cfg, "head")
-            logger.info("migrations_completed_successfully")
-        except Exception as e:
-            logger.exception("migrations_failed", error=str(e))
+        logger.warning("startup_migrations_enabled")
+        alembic_cfg = alembic.config.Config("alembic.ini")
+        alembic.command.upgrade(alembic_cfg, "head")
+        logger.info("migrations_completed_successfully")
 
 
 def create_app() -> FastAPI:
@@ -30,7 +30,28 @@ def create_app() -> FastAPI:
     run_migrations()
 
     # Keep the app factory small so tests and workers can import it safely.
-    app = FastAPI(title=settings.app_name, version="0.1.0")
+    managed = settings.app_env in {"staging", "production"}
+    app = FastAPI(
+        title=settings.app_name,
+        version="0.1.0",
+        docs_url=None if managed else "/docs",
+        redoc_url=None if managed else "/redoc",
+        openapi_url=None if managed else "/openapi.json",
+    )
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=["*.run.app", "localhost", "127.0.0.1", "testserver"],
+    )
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Cache-Control"] = "no-store"
+        return response
     app.include_router(api_router, prefix=settings.api_v1_prefix)
 
 
@@ -1349,6 +1370,15 @@ def create_app() -> FastAPI:
     async def healthz() -> dict[str, str]:
         # Lightweight health check for Docker/local tunnel verification.
         return {"status": "ok", "service": settings.app_name}
+
+    @app.get("/readyz", tags=["system"])
+    async def readyz():
+        try:
+            async with engine.connect() as connection:
+                await connection.execute(text("SELECT 1"))
+        except Exception:
+            return JSONResponse({"status": "not_ready"}, status_code=503)
+        return {"status": "ready", "service": settings.app_name}
 
     return app
 

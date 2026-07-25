@@ -1,10 +1,16 @@
 from datetime import datetime, UTC, timezone, timedelta
+import asyncio
+from collections import defaultdict, deque
 import hmac
 import hashlib
 import json
+import secrets
+import time
 from typing import Any
+from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select, and_, or_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
@@ -37,6 +43,13 @@ from app.agentic.inquiry_extractor import InquiryExtractorAgent, InquiryExtracti
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
+_login_attempts: dict[str, deque[float]] = defaultdict(deque)
+_login_attempts_lock = asyncio.Lock()
+
+
+class AdminLoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=512)
 
 # Custom secure signature methods for session cookies without external itsdangerous dependency
 def sign_data(data: str, secret: str) -> str:
@@ -70,6 +83,18 @@ def check_admin_auth(request: Request) -> bool:
             raise HTTPException(status_code=401, detail="Session expired")
             
         if data.get("admin_authenticated") is True:
+            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                csrf_cookie = request.cookies.get("admin_csrf")
+                csrf_header = request.headers.get("X-CSRF-Token")
+                session_csrf = data.get("csrf")
+                if (
+                    not csrf_cookie
+                    or not csrf_header
+                    or not session_csrf
+                    or not hmac.compare_digest(csrf_cookie, csrf_header)
+                    or not hmac.compare_digest(csrf_cookie, session_csrf)
+                ):
+                    raise HTTPException(status_code=403, detail="Invalid CSRF token")
             return True
     except HTTPException:
         raise
@@ -80,15 +105,30 @@ def check_admin_auth(request: Request) -> bool:
 
 # API Routes
 @router.post("/admin/api/login")
-async def admin_login(request: Request, data: dict):
-    username = data.get("username")
-    password = data.get("password")
-    if username == settings.admin_username and password == settings.admin_password:
+async def admin_login(request: Request, data: AdminLoginRequest):
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    async with _login_attempts_lock:
+        attempts = _login_attempts[client_ip]
+        window_start = now - settings.admin_login_window_seconds
+        while attempts and attempts[0] < window_start:
+            attempts.popleft()
+        if len(attempts) >= settings.admin_login_max_attempts:
+            raise HTTPException(status_code=429, detail="Too many login attempts")
+
+    username_ok = hmac.compare_digest(data.username, settings.admin_username)
+    password_ok = hmac.compare_digest(data.password, settings.admin_password)
+    if username_ok and password_ok:
+        async with _login_attempts_lock:
+            _login_attempts.pop(client_ip, None)
         # Set session duration to 12 hours
         expiration = datetime.now(UTC) + timedelta(hours=12)
+        csrf_token = secrets.token_urlsafe(32)
         session_str = json.dumps({
             "admin_authenticated": True,
-            "exp": expiration.timestamp()
+            "exp": expiration.timestamp(),
+            "csrf": csrf_token,
+            "nonce": secrets.token_urlsafe(16),
         })
         signed_cookie = sign_data(session_str, settings.secret_key)
         
@@ -97,16 +137,33 @@ async def admin_login(request: Request, data: dict):
             key="admin_session",
             value=signed_cookie,
             httponly=True,
-            samesite="lax",
-            secure=settings.app_env != "local"
+            samesite="strict",
+            secure=settings.app_env != "local",
+            max_age=12 * 60 * 60,
+            path="/",
+        )
+        response.set_cookie(
+            key="admin_csrf",
+            value=csrf_token,
+            httponly=False,
+            samesite="strict",
+            secure=settings.app_env != "local",
+            max_age=12 * 60 * 60,
+            path="/",
         )
         return response
+    async with _login_attempts_lock:
+        _login_attempts[client_ip].append(now)
     raise HTTPException(status_code=401, detail="Invalid credentials")
 
 @router.post("/admin/api/logout")
-async def admin_logout(request: Request):
+async def admin_logout(
+    request: Request,
+    authenticated: bool = Depends(check_admin_auth),
+):
     response = JSONResponse({"status": "success"})
-    response.delete_cookie("admin_session")
+    response.delete_cookie("admin_session", path="/")
+    response.delete_cookie("admin_csrf", path="/")
     return response
 
 @router.get("/admin/api/check-auth")
@@ -518,13 +575,15 @@ async def route_suppliers(
         from app.cloud.cloud_tasks_service import CloudTasksService
         tasks_service = CloudTasksService()
         
+        followup_generation = uuid4().hex
         if existing_route:
             existing_route.status = InquirySupplierRouteStatus.sent
             existing_route.sent_at = datetime.now(UTC)
             existing_route.retry_count = 0
             existing_route.metadata_json = {
                 **(existing_route.metadata_json or {}),
-                "short_code": code
+                "short_code": code,
+                "followup_generation": followup_generation,
             }
         else:
             route = InquirySupplierRoute(
@@ -534,15 +593,18 @@ async def route_suppliers(
                 sent_at=datetime.now(UTC),
                 retry_count=0,
                 metadata_json={
-                    "short_code": code
+                    "short_code": code,
+                    "followup_generation": followup_generation,
                 }
             )
             session.add(route)
             
-        try:
-            tasks_service.schedule_supplier_followup(inquiry_id=id, supplier_id=supplier_id, delay_minutes=30)
-        except Exception:
-            pass
+        tasks_service.schedule_supplier_followup(
+            inquiry_id=id,
+            supplier_id=supplier_id,
+            delay_minutes=30,
+            generation=followup_generation,
+        )
             
         supplier = await session.get(Supplier, supplier_id)
         if supplier:
