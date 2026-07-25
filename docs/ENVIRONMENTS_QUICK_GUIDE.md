@@ -2,87 +2,41 @@
 
 ## Environments
 
-| Environment | Backend | Database | Meta credentials |
+| Environment | Backend | Database | Deployment |
 | --- | --- | --- | --- |
-| Local | Docker Compose | Local PostgreSQL | Local/test values from `.env` |
-| Staging | `yaar-backend-staging` | Staging Supabase project | Same Meta credentials as production |
-| Production | `yaar-backend-production` | Production Supabase project | Same Meta credentials as staging |
+| Local | Local application processes | `yaar` Supabase | Manual |
+| Staging | `yaar-backend-staging` | `yaar` Supabase | Automatic from `master` |
+| Production | `yaar-backend` | `yaar-whatsapp` Supabase | Manual promotion |
 
-## Staging
+Staging and production share the Meta WhatsApp app and credentials. They do not
+share databases, queues, Pub/Sub topics, Cloud Run identities, or application
+secrets.
 
-Backend URL:
-
-```text
-https://yaar-backend-staging-a6jdmepbia-el.a.run.app
-```
-
-Webhook endpoints:
+## Service URLs
 
 ```text
-GET  https://yaar-backend-staging-a6jdmepbia-el.a.run.app/api/v1/webhooks/whatsapp
-POST https://yaar-backend-staging-a6jdmepbia-el.a.run.app/api/v1/webhooks/whatsapp
+Staging:   https://yaar-backend-staging-1760994582.asia-south1.run.app
+Production: https://yaar-backend-1760994582.asia-south1.run.app
 ```
 
-Admin app configuration:
-
-```env
-NEXT_PUBLIC_APP_ENV=staging
-NEXT_PUBLIC_API_URL=https://yaar-backend-staging-a6jdmepbia-el.a.run.app
-```
-
-Unified admin panel:
+Health checks:
 
 ```text
-https://yaar-admin-a6jdmepbia-el.a.run.app
+GET /health
+GET /readyz
 ```
 
-Use the environment switch in the admin sidebar to route the panel to staging or production.
+## WhatsApp Routing
 
-## Staging deployment
-
-Push backend changes to the `master` branch. The `deploy-staging-from-master` Cloud Build trigger deploys `yaar-backend-staging` automatically.
-
-## Production
-
-Before deploying production, add the production Supabase URLs. Do not reuse staging database credentials:
-
-```powershell
-$prodAsyncUrl = "postgresql+asyncpg://..."
-$prodSyncUrl = "postgresql://..."
-$prodAsyncUrl | gcloud.cmd secrets versions add production-DATABASE_URL --data-file=-
-$prodSyncUrl | gcloud.cmd secrets versions add production-SYNC_DATABASE_URL --data-file=-
-```
-
-Then deploy:
-
-```powershell
-gcloud.cmd builds submit `
-  --project=yaar-498914 `
-  --config=cloudbuild.yaml `
-  --substitutions=_REGION=asia-south1,_ENV=production,_SERVICE=yaar-backend-production,_BASE_URL=,_SECRET_PREFIX=production-
-```
-
-After deployment, get the production URL:
-
-```powershell
-gcloud.cmd run services describe yaar-backend-production `
-  --region=asia-south1 `
-  --format="value(status.url)"
-```
-
-## Meta webhook setup
-
-Because Meta is shared, configure the same WhatsApp app and phone number against one environment at a time during testing. The callback URL and verify token must match the environment currently being tested. Do not point the same Meta webhook at staging and production simultaneously unless a deliberate routing strategy is added.
-
-For staging, use:
+Meta sends every webhook to the production callback:
 
 ```text
-https://yaar-backend-staging-a6jdmepbia-el.a.run.app/api/v1/webhooks/whatsapp
+https://yaar-backend-1760994582.asia-south1.run.app/api/v1/webhooks/whatsapp
 ```
 
-The verify token is stored in `staging-WHATSAPP_VERIFY_TOKEN` and `production-WHATSAPP_VERIFY_TOKEN`.
-
-Reserved staging test numbers:
+The production ingress verifies the Meta signature once. Messages from these
+normalized phone numbers are forwarded to staging; every other sender stays in
+production:
 
 ```text
 919974628189
@@ -90,14 +44,45 @@ Reserved staging test numbers:
 919276818825
 ```
 
-These are registered in `STAGING_TEST_NUMBERS`. The current backend does not yet contain the shared webhook gateway, so this allowlist is configuration only until Meta points to a router that forwards these senders to staging and defaults all other senders to production.
+The staging and production Pub/Sub consumers repeat the environment check before
+running a workflow. This prevents a routing or publishing mistake from writing a
+staging sender to production. Sending `env` in WhatsApp returns the environment
+that processed the message.
 
-## Admin app
+## Deployments
 
-Run locally:
+Push backend changes to `master` to trigger `deploy-staging-from-master`. Verify
+staging before promoting the same commit to production:
 
-```powershell
-npm run dev
+```bash
+YAAR_ENV=production \
+YAAR_BASE_URL=https://yaar-backend-1760994582.asia-south1.run.app \
+YAAR_STAGING_WEBHOOK_URL=https://yaar-backend-staging-1760994582.asia-south1.run.app \
+sh deploy/deploy.sh
 ```
 
-Use the admin credentials stored in the backend environment's `ADMIN_USERNAME` and `ADMIN_PASSWORD` secrets. The frontend must only contain `NEXT_PUBLIC_API_URL`; it must not contain admin credentials.
+The deployment builds an immutable image, runs the Alembic migration job, and
+only updates Cloud Run after migrations succeed.
+
+## Admin App
+
+There is one hosted `yaar-admin` application. Its server-side deployment
+configuration must contain:
+
+```env
+BACKEND_STAGING_URL=https://yaar-backend-staging-1760994582.asia-south1.run.app
+BACKEND_PRODUCTION_URL=https://yaar-backend-1760994582.asia-south1.run.app
+```
+
+Use the sidebar environment toggle. Switching environment clears the current
+admin session, then requires login with that environment's credentials. Backend
+URLs and credentials must remain server-side.
+
+Retrieve an admin password when needed:
+
+```bash
+gcloud secrets versions access latest --secret=staging-ADMIN_PASSWORD
+gcloud secrets versions access latest --secret=production-ADMIN_PASSWORD
+```
+
+See `deploy/README.md` for setup, verification, rollback, and troubleshooting.
