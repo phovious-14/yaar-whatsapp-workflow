@@ -1,3 +1,9 @@
+import copy
+import hashlib
+import hmac
+import json
+
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +19,86 @@ from app.services.webhook_parser import parse_status_updates, parse_whatsapp_mes
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
+
+
+def _staging_test_numbers() -> set[str]:
+    return {
+        value.strip().lstrip("+")
+        for value in settings.staging_test_numbers.split(",")
+        if value.strip()
+    }
+
+
+def _is_staging_phone(phone: str | None) -> bool:
+    if not phone:
+        return False
+    return phone.strip().lstrip("+") in _staging_test_numbers()
+
+
+def _filter_payload_for_staging(payload: dict, staging: bool) -> dict:
+    """Keep only message/status events for one environment."""
+    filtered = copy.deepcopy(payload)
+    entries = []
+    for entry in filtered.get("entry", []):
+        changes = []
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+            messages = value.get("messages", [])
+            statuses = value.get("statuses", [])
+            selected_messages = [
+                message for message in messages
+                if _is_staging_phone(message.get("from")) == staging
+            ]
+            selected_statuses = [
+                status for status in statuses
+                if _is_staging_phone(status.get("recipient_id")) == staging
+            ]
+            if not selected_messages and not selected_statuses:
+                continue
+            value["messages"] = selected_messages
+            value["statuses"] = selected_statuses
+            if "contacts" in value:
+                selected_phones = {
+                    message.get("from") for message in selected_messages
+                }
+                value["contacts"] = [
+                    contact for contact in value["contacts"]
+                    if contact.get("wa_id") in selected_phones
+                ]
+            change["value"] = value
+            changes.append(change)
+        if changes:
+            entry["changes"] = changes
+            entries.append(entry)
+    filtered["entry"] = entries
+    return filtered
+
+
+def _payload_has_events(payload: dict) -> bool:
+    return any(
+        change.get("value", {}).get("messages")
+        or change.get("value", {}).get("statuses")
+        for entry in payload.get("entry", [])
+        for change in entry.get("changes", [])
+    )
+
+
+async def _forward_to_staging(payload: dict) -> None:
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    signature = None
+    if settings.whatsapp_app_secret:
+        digest = hmac.new(settings.whatsapp_app_secret.encode(), body, hashlib.sha256).hexdigest()
+        signature = f"sha256={digest}"
+    headers = {"Content-Type": "application/json", "X-Yaar-Routed-From": "production"}
+    if signature:
+        headers["X-Hub-Signature-256"] = signature
+    url = f"{settings.staging_webhook_url.rstrip('/')}/api/v1/webhooks/whatsapp"
+    async with httpx.AsyncClient(timeout=10) as client:
+        response = await client.post(url, content=body, headers=headers)
+    if response.status_code >= 300:
+        logger.error("staging_webhook_forward_failed", status=response.status_code, response=response.text[:300])
+        raise HTTPException(status_code=502, detail="Staging webhook forwarding failed")
+    logger.info("staging_webhook_forwarded")
 
 
 @router.get("/whatsapp")
@@ -42,6 +128,15 @@ async def receive_whatsapp_webhook(
             raise HTTPException(status_code=403, detail="Invalid signature")
 
     payload = json.loads(body.decode("utf-8"))
+
+    # Production is the single Meta callback. Route the allowlisted test phones
+    # to staging before publishing any production workflow events.
+    if settings.app_env == "production" and settings.staging_webhook_url:
+        staging_payload = _filter_payload_for_staging(payload, staging=True)
+        if _payload_has_events(staging_payload):
+            await _forward_to_staging(staging_payload)
+            payload = _filter_payload_for_staging(payload, staging=False)
+
     messages = parse_whatsapp_messages(payload)
     statuses = parse_status_updates(payload)
 

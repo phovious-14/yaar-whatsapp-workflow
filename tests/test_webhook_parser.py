@@ -1,4 +1,6 @@
 from app.services.webhook_parser import parse_whatsapp_messages, parse_status_updates
+from app.api.routes.webhooks import _filter_payload_for_staging
+from app.core.config import settings
 
 
 def test_parse_whatsapp_messages() -> None:
@@ -29,6 +31,36 @@ def test_parse_whatsapp_messages() -> None:
     assert messages[0]["provider_message_id"] == "wamid.1"
     assert messages[0]["from_phone"] == "919999999999"
     assert messages[0]["body_text"].startswith("Need M8")
+
+
+def test_staging_payload_filter_separates_test_numbers(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "staging_test_numbers", "919974628189")
+    payload = {
+        "entry": [{
+            "changes": [{
+                "value": {
+                    "contacts": [
+                        {"wa_id": "919974628189"},
+                        {"wa_id": "919999999999"},
+                    ],
+                    "messages": [
+                        {"id": "stage", "from": "919974628189"},
+                        {"id": "prod", "from": "919999999999"},
+                    ],
+                }
+            }]
+        }]
+    }
+
+    staging = _filter_payload_for_staging(payload, staging=True)
+    production = _filter_payload_for_staging(payload, staging=False)
+
+    assert staging["entry"][0]["changes"][0]["value"]["messages"] == [
+        {"id": "stage", "from": "919974628189"}
+    ]
+    assert production["entry"][0]["changes"][0]["value"]["messages"] == [
+        {"id": "prod", "from": "919999999999"}
+    ]
 
 
 def test_parse_status_updates() -> None:
