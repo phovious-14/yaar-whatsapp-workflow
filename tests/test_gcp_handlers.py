@@ -69,7 +69,9 @@ def test_pubsub_message_processing(
     # Set up DB session mock
     mock_session = AsyncMock()
     from app.core.database import get_session
+    from app.core.gcp_auth import verify_gcp_oidc_token
     client.app.dependency_overrides[get_session] = lambda: mock_session
+    client.app.dependency_overrides[verify_gcp_oidc_token] = lambda: {"email": "pubsub@test"}
 
     res = client.post("/pubsub/inbound-message", json=envelope)
 
@@ -95,12 +97,43 @@ def test_pubsub_duplicate_message(mock_already_processed, client) -> None:
 
     mock_session = AsyncMock()
     from app.core.database import get_session
+    from app.core.gcp_auth import verify_gcp_oidc_token
     client.app.dependency_overrides[get_session] = lambda: mock_session
+    client.app.dependency_overrides[verify_gcp_oidc_token] = lambda: {"email": "pubsub@test"}
 
     res = client.post("/pubsub/inbound-message", json=envelope)
 
     assert res.status_code == 200
     assert res.json() == {"status": "duplicate"}
+
+    client.app.dependency_overrides.clear()
+
+
+@patch("app.api.routes.pubsub_handlers.settings.app_env", "production")
+@patch("app.api.routes.pubsub_handlers.settings.staging_test_numbers", "919974628189")
+@patch("app.api.routes.pubsub_handlers.WorkflowOrchestrator")
+def test_production_pubsub_skips_staging_phone(mock_orchestrator, client) -> None:
+    inner_payload = {
+        "provider_message_id": "staging-msg-1",
+        "from_phone": "919974628189",
+        "message_type": "text",
+        "body_text": "hi",
+    }
+    encoded_data = base64.b64encode(json.dumps(inner_payload).encode("utf-8")).decode("utf-8")
+    envelope = {"message": {"data": encoded_data}}
+
+    mock_session = AsyncMock()
+    from app.core.database import get_session
+    from app.core.gcp_auth import verify_gcp_oidc_token
+    client.app.dependency_overrides[get_session] = lambda: mock_session
+    client.app.dependency_overrides[verify_gcp_oidc_token] = lambda: {"email": "pubsub@test"}
+
+    res = client.post("/pubsub/inbound-message", json=envelope)
+
+    assert res.status_code == 200
+    assert res.json() == {"status": "staging_routed_elsewhere"}
+    mock_orchestrator.assert_not_called()
+    mock_session.commit.assert_not_called()
 
     client.app.dependency_overrides.clear()
 
