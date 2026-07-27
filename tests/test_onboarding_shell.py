@@ -411,12 +411,33 @@ def test_buyer_inquiry_location_first_flow() -> None:
     )
     session.get.return_value = inquiry
     location_msg = {"location": {"latitude": 23.0225, "longitude": 72.5714}}
+    original_metadata = conversation.metadata_json
+    from app.agentic.spec_templates import ProductSpecCatalog, ProductTemplate, SpecField
+    service.inquiry_extractor._get_catalog = AsyncMock(
+        return_value=ProductSpecCatalog.from_templates(
+            [
+                ProductTemplate(
+                    category_key="fasteners",
+                    product_key="bolts",
+                    label="Bolts",
+                    required_fields=["diameter", "length", "material", "quantity"],
+                    fields=[
+                        SpecField(key="diameter", label="Diameter", question="What diameter?"),
+                        SpecField(key="length", label="Length", question="What length?"),
+                        SpecField(key="material", label="Material", question="What material?"),
+                        SpecField(key="quantity", label="Quantity", question="How many pieces?"),
+                    ],
+                )
+            ]
+        )
+    )
     
     result = asyncio.run(service._apply_missing_spec_answer(
         session, user, buyer, conversation, inquiry, "", location_msg
     ))
 
     assert conversation.metadata_json.get("awaiting_inquiry_location") is None
+    assert conversation.metadata_json is not original_metadata
     assert inquiry.location == "23.0225,72.5714"
     assert inquiry.structured_json["location"] == "23.0225,72.5714"
     
@@ -447,6 +468,71 @@ def test_buyer_inquiry_location_first_flow() -> None:
     
     assert conversation.metadata_json.get("awaiting_inquiry_location") is None
     assert inquiry.location == "Sanand"
+
+
+def test_location_step_recovers_legacy_inquiry_without_product_key() -> None:
+    from unittest.mock import AsyncMock
+
+    from app.agentic.spec_templates import ProductSpecCatalog, ProductTemplate, SpecField
+    from app.models.conversation import Conversation
+    from app.models.inquiry import Inquiry, InquiryStatus
+    from app.models.user import Buyer, User
+    from app.services.workflow_orchestrator import WorkflowOrchestrator
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    user = User(phone="919999999999", language="en")
+    buyer = Buyer(id="buyer-1", user_id="user-1", location="Odhav")
+    conversation = Conversation(
+        user_id="user-1",
+        current_state=InquiryStatus.missing_specs.value,
+        metadata_json={"awaiting_inquiry_location": True},
+    )
+    inquiry = Inquiry(
+        id="inq-legacy",
+        buyer_id="buyer-1",
+        raw_message="Bearing",
+        structured_json={},
+        metadata_json={"product_key": None, "product_name": None},
+        status=InquiryStatus.missing_specs,
+    )
+    bearing = ProductTemplate(
+        category_key="bearings",
+        product_key="bearings",
+        label="Bearings",
+        aliases=["bearing", "bearings"],
+        required_fields=["type", "bearing_number", "quantity"],
+        fields=[
+            SpecField(key="type", label="Bearing type", question="Which bearing type?"),
+            SpecField(
+                key="bearing_number",
+                label="Bearing number",
+                question="What bearing number?",
+            ),
+            SpecField(key="quantity", label="Quantity", question="How many pieces?"),
+        ],
+    )
+    service.inquiry_extractor._get_catalog = AsyncMock(
+        return_value=ProductSpecCatalog.from_templates([bearing])
+    )
+
+    result = asyncio.run(
+        service._apply_missing_spec_answer(
+            session,
+            user,
+            buyer,
+            conversation,
+            inquiry,
+            "skip",
+            {},
+        )
+    )
+
+    assert inquiry.metadata_json["product_key"] == "bearings"
+    assert inquiry.metadata_json["product_name"] == "Bearings"
+    assert conversation.metadata_json["next_field"] == "type"
+    assert conversation.metadata_json.get("awaiting_inquiry_location") is None
+    assert result.response_text == "Which bearing type?"
 
 
 def test_buyer_onboarding_location_accepts_text_and_skip() -> None:
@@ -548,6 +634,3 @@ def test_unknown_user_sends_new_inquiry_auto_registers() -> None:
     # Assert location is requested for the new inquiry
     assert conversation.metadata_json.get("awaiting_inquiry_location") is True
     assert "Please share your current WhatsApp location" in result.response_location_request
-
-
-

@@ -126,7 +126,7 @@ def test_extractor_runs_fallback_research() -> None:
     session.execute.return_value = MagicMock(scalar_one_or_none=lambda: None, scalars=lambda: MagicMock(all=lambda: []))
     
     with patch("app.agentic.research_agent.is_live_agent_enabled", return_value=False):
-        # Message without quantity -> should trigger research and ask for quantity
+        # Generic fallback must collect an identifying specification before quantity.
         plan = asyncio.run(agent.build_intake_plan(
             InquiryExtractionInput(raw_message="Need abrasives near Odhav"),
             session=session
@@ -135,13 +135,98 @@ def test_extractor_runs_fallback_research() -> None:
         assert plan.ready_to_route is False
         assert plan.missing_spec_plan is not None
         assert plan.missing_spec_plan.product_key == "abrasives"
-        assert plan.missing_spec_plan.missing_fields == ["quantity"]
-        assert plan.missing_spec_plan.next_field == "quantity"
+        assert plan.missing_spec_plan.missing_fields == ["specification", "quantity"]
+        assert plan.missing_spec_plan.next_field == "specification"
 
-        # Message with quantity -> should trigger research and be ready to route
+        # Quantity alone must not make an unknown product ready to route.
         plan_with_qty = asyncio.run(agent.build_intake_plan(
             InquiryExtractionInput(raw_message="Need abrasives 500 pcs near Odhav"),
             session=session
         ))
-        assert plan_with_qty.ready_to_route is True
+        assert plan_with_qty.ready_to_route is False
+        assert plan_with_qty.missing_spec_plan.missing_fields == ["specification"]
 
+
+def test_unknown_fastener_triggers_category_research() -> None:
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.agentic.spec_templates import ProductTemplate, SpecField
+
+    agent = InquiryExtractorAgent(catalog=ProductSpecCatalog.from_templates([]))
+    session = AsyncMock()
+    session.execute.return_value = MagicMock(
+        scalar_one_or_none=lambda: None,
+        scalars=lambda: MagicMock(all=lambda: []),
+    )
+    researched = ProductTemplate(
+        category_key="fasteners",
+        product_key="rivets",
+        label="Rivets",
+        required_fields=["diameter", "length", "material", "quantity"],
+        fields=[
+            SpecField(key="diameter", label="Diameter", question="What diameter?"),
+            SpecField(key="length", label="Length", question="What length?"),
+            SpecField(key="material", label="Material", question="What material?"),
+            SpecField(key="quantity", label="Quantity", question="How many pieces?"),
+        ],
+    )
+
+    with patch(
+        "app.agentic.research_agent.HardwareResearchAgent.get_specification",
+        new_callable=AsyncMock,
+        return_value=researched,
+    ) as research:
+        plan = asyncio.run(
+            agent.build_intake_plan(
+                InquiryExtractionInput(raw_message="Need 500 blind rivets"),
+                session=session,
+            )
+        )
+
+    research.assert_awaited_once_with(
+        session,
+        "rivets",
+        category_key="fasteners",
+    )
+    assert plan.extraction.product_category == "fasteners"
+    assert plan.extraction.product_key == "rivets"
+    assert plan.extraction.structured_json["quantity"] == 500
+    assert plan.missing_spec_plan.next_field == "diameter"
+
+
+def test_live_extraction_normalizes_known_fastener_category() -> None:
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.agentic.inquiry_extractor import InquiryExtractionOutput
+
+    agent = InquiryExtractorAgent(catalog=ProductSpecCatalog.from_templates([]))
+    llm_output = InquiryExtractionOutput(
+        product_category="tools",
+        product_key="blind_rivet",
+        product_name="Blind Rivet",
+        structured_json={"quantity": 500},
+        confidence=0.9,
+        needs_human_review=False,
+        reason="LLM classification",
+    )
+
+    with patch(
+        "app.agentic.inquiry_extractor.is_live_agent_enabled",
+        return_value=True,
+    ), patch(
+        "app.agentic.inquiry_extractor.load_google_adk_agent_class",
+        return_value=MagicMock(),
+    ), patch(
+        "app.agentic.inquiry_extractor.run_adk_agent",
+        new_callable=AsyncMock,
+        return_value=llm_output,
+    ):
+        extraction = asyncio.run(
+            agent.extract(
+                InquiryExtractionInput(raw_message="Need 500 blind rivets")
+            )
+        )
+
+    assert extraction.product_category == "fasteners"
+    assert extraction.product_key == "rivets"
+    assert extraction.product_name == "Rivets"
