@@ -216,8 +216,9 @@ async def test_orchestrator_skips_feedback_spec_inbound() -> None:
     # Send "Skip" message
     message = {
         "from": "919999999999",
-        "body_text": "Skip",
-        "interactive_id": "feedback_skip"
+        "body_text": "feedback_skip",
+        "interactive_id": "feedback_skip",
+        "interactive_title": "Skip",
     }
     
     # This should bypass the router and transition the state directly
@@ -266,4 +267,3 @@ async def test_manual_route_matching_on_reply() -> None:
     assert found_route is not None
     assert found_route.inquiry_id == "inq-100"
     assert found_route.supplier_id == "sup-100"
-

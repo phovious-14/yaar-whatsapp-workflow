@@ -649,7 +649,9 @@ class WorkflowOrchestrator:
         answer: str,
         message: dict | None = None,
     ) -> WorkflowResult:
-        metadata = conversation.metadata_json or {}
+        # Always work on a new dict. JSONB columns are not mutable-tracked, so
+        # in-place pop/update operations can disappear after the transaction.
+        metadata = dict(conversation.metadata_json or {})
 
         # Intercept if we are awaiting the inquiry location
         if metadata.get("awaiting_inquiry_location"):
@@ -684,6 +686,16 @@ class WorkflowOrchestrator:
                 product_key = inquiry.metadata_json.get("product_key")
                 catalog = await self.inquiry_extractor._get_catalog(session)
                 template = catalog.first_template(product_key) if product_key else None
+                if not template:
+                    template = catalog.identify(inquiry.raw_message, product_key)
+                if template:
+                    product_key = template.product_key
+                    inquiry.metadata_json = {
+                        **(inquiry.metadata_json or {}),
+                        "product_category": template.category_key,
+                        "product_key": template.product_key,
+                        "product_name": template.label,
+                    }
                 missing_plan = catalog.plan_missing_specs(template, structured) if template else None
                 inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
 
@@ -701,6 +713,19 @@ class WorkflowOrchestrator:
                     await session.flush()
                     return self._missing_spec_response_from_plan(
                         missing_plan.question, missing_plan.next_label, missing_plan.options
+                    )
+
+                if not template:
+                    inquiry.status = InquiryStatus.human_review
+                    conversation.current_state = InquiryStatus.human_review.value
+                    conversation.metadata_json = {}
+                    await session.flush()
+                    return WorkflowResult(
+                        handled=True,
+                        response_text=(
+                            "I could not determine the required product specifications safely. "
+                            "I have sent this inquiry to the Yaar team for review instead of routing incomplete details."
+                        ),
                     )
 
                 if not metadata.get("feedback_prompted"):

@@ -213,6 +213,60 @@ def test_research_agent_get_specification_cached() -> None:
     assert spec.fields[0].key == "diameter"
 
 
+def test_quantity_only_catalog_row_requires_product_specification() -> None:
+    from app.agentic.research_agent import HardwareResearchAgent
+    from app.models.product_spec import ProductSpecification
+
+    row = ProductSpecification(
+        category_key="imported",
+        product_key="unknown_tool",
+        product_name="Unknown Tool",
+        aliases=["unknown tool"],
+        required_fields=["quantity"],
+        fields=[
+            {
+                "key": "quantity",
+                "label": "Quantity",
+                "question": "How many pieces do you need?",
+                "options": [],
+            }
+        ],
+    )
+
+    template = HardwareResearchAgent()._template_from_row(row)
+
+    assert template.required_fields == ["specification", "quantity"]
+    assert template.fields[0].key == "specification"
+    assert "size, material, grade, model" in template.fields[0].question
+
+
+def test_fastener_research_fallback_is_not_quantity_only() -> None:
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.agentic.research_agent import HardwareResearchAgent
+
+    session = AsyncMock()
+    session.execute.return_value = MagicMock(scalar_one_or_none=lambda: None)
+
+    with patch("app.agentic.research_agent.is_live_agent_enabled", return_value=False):
+        template = asyncio.run(
+            HardwareResearchAgent()._research_new_product_spec(
+                session,
+                "rivets",
+                category_key="fasteners",
+            )
+        )
+
+    assert template.category_key == "fasteners"
+    assert template.required_fields == [
+        "type_or_standard",
+        "size",
+        "material",
+        "quantity",
+    ]
+    assert template.fields[0].question == "What fastener type or standard do you need?"
+
+
 def test_research_agent_adjusts_specification() -> None:
     from unittest.mock import AsyncMock, MagicMock
     from app.agentic.research_agent import HardwareResearchAgent
@@ -492,6 +546,4 @@ def test_orchestrator_edit_inquiry_formatted_spec() -> None:
     assert inquiry.structured_json["finish"] == "zinc plated"
     assert conversation.current_state == InquiryStatus.ready_to_route.value
     assert "Finish: zinc plated" in result.response_interaction.body
-
-
 

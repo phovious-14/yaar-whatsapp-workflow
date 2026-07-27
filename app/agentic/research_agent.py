@@ -1,6 +1,7 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
+import structlog
 
 from app.agentic.adk_adapter import is_live_agent_enabled, load_google_adk_agent_class, run_adk_agent
 from app.agentic.spec_templates import ProductTemplate, SpecField
@@ -8,6 +9,8 @@ from app.models.product_spec import ProductSpecification
 from app.core.config import settings
 
 from pydantic import BaseModel, Field, model_validator
+
+logger = structlog.get_logger(__name__)
 
 class ResearchSpecificationOutput(BaseModel):
     product_name: str = Field(description="Display label/name for the product, e.g., Hydraulic Jacks")
@@ -25,6 +28,40 @@ class ResearchSpecificationOutput(BaseModel):
                     combined.append(f)
             self.required_fields = combined
             self.optional_fields = []
+
+        deduplicated_fields: list[SpecField] = []
+        seen: set[str] = set()
+        for field in self.fields:
+            if field.key not in seen:
+                deduplicated_fields.append(field)
+                seen.add(field.key)
+        self.fields = deduplicated_fields
+
+        for key in self.required_fields:
+            if key not in seen:
+                label = key.replace("_", " ").title()
+                self.fields.append(
+                    SpecField(
+                        key=key,
+                        label=label,
+                        question=f"What {label.lower()} do you need?",
+                    )
+                )
+                seen.add(key)
+
+        if "quantity" not in self.required_fields:
+            self.required_fields.append("quantity")
+        if "quantity" not in seen:
+            self.fields.append(
+                SpecField(
+                    key="quantity",
+                    label="Quantity",
+                    question="How many pieces do you need?",
+                )
+            )
+
+        if not any(key != "quantity" for key in self.required_fields):
+            raise ValueError("Research must return at least one identifying specification")
         return self
 
 
@@ -32,45 +69,65 @@ class HardwareResearchAgent:
     def __init__(self) -> None:
         pass
 
-    async def get_specification(self, session: AsyncSession, product_key: str) -> ProductTemplate | None:
+    async def get_specification(
+        self,
+        session: AsyncSession,
+        product_key: str,
+        category_key: str | None = None,
+    ) -> ProductTemplate | None:
         stmt = select(ProductSpecification).where(ProductSpecification.product_key == product_key)
         res = await session.execute(stmt)
         row = res.scalar_one_or_none()
         if row:
             if list(row.required_fields or []) == ["quantity"]:
                 # If it's a placeholder fallback template, try to run research again to heal/populate it
-                healed = await self._research_new_product_spec(session, product_key)
+                healed = await self._research_new_product_spec(
+                    session,
+                    product_key,
+                    category_key=row.category_key,
+                )
                 if healed and list(healed.required_fields) != ["quantity"]:
                     return healed
-            return ProductTemplate(
-                category_key=row.category_key,
-                product_key=row.product_key,
-                label=row.product_name,
-                aliases=row.aliases or [],
-                required_fields=row.required_fields or [],
-                optional_fields=row.optional_fields or [],
-                fields=[SpecField(**f) for f in (row.fields or [])]
-            )
+            return self._template_from_row(row)
 
         # Cache miss: Research new product specification
-        return await self._research_new_product_spec(session, product_key)
+        return await self._research_new_product_spec(
+            session,
+            product_key,
+            category_key=category_key,
+        )
 
     async def get_all_specifications(self, session: AsyncSession) -> list[ProductTemplate]:
         stmt = select(ProductSpecification)
         res = await session.execute(stmt)
         rows = res.scalars().all()
-        return [
-            ProductTemplate(
-                category_key=row.category_key,
-                product_key=row.product_key,
-                label=row.product_name,
-                aliases=row.aliases or [],
-                required_fields=row.required_fields or [],
-                optional_fields=row.optional_fields or [],
-                fields=[SpecField(**f) for f in (row.fields or [])]
-            )
-            for row in rows
-        ]
+        return [self._template_from_row(row) for row in rows]
+
+    def _template_from_row(self, row: ProductSpecification) -> ProductTemplate:
+        required_fields = list(row.required_fields or [])
+        fields = [SpecField(**field) for field in (row.fields or [])]
+        if required_fields == ["quantity"]:
+            required_fields = ["specification", "quantity"]
+            fields = [
+                SpecField(
+                    key="specification",
+                    label="Product specification",
+                    question=(
+                        "Please share the size, material, grade, model, or other specification "
+                        "needed to identify this product."
+                    ),
+                ),
+                *fields,
+            ]
+        return ProductTemplate(
+            category_key=row.category_key,
+            product_key=row.product_key,
+            label=row.product_name,
+            aliases=row.aliases or [],
+            required_fields=required_fields,
+            optional_fields=row.optional_fields or [],
+            fields=fields,
+        )
 
     async def import_specifications_from_external_source(self, session: AsyncSession, source_data: dict) -> None:
         if "categories" in source_data:
@@ -174,7 +231,12 @@ class HardwareResearchAgent:
             session.add(row)
         await session.flush()
 
-    async def _research_new_product_spec(self, session: AsyncSession, product_key: str) -> ProductTemplate:
+    async def _research_new_product_spec(
+        self,
+        session: AsyncSession,
+        product_key: str,
+        category_key: str | None = None,
+    ) -> ProductTemplate:
         # If live AI agent is enabled, use Vertex/Gemini via google-adk to research product specifications
         if is_live_agent_enabled():
             try:
@@ -184,7 +246,8 @@ class HardwareResearchAgent:
                     model=settings.gemini_model,
                     instruction=(
                         f"You are an industrial hardware and tools research agent. "
-                        f"Research the specification details for the product: '{product_key}'. "
+                        f"Research the specification details for the product: '{product_key}' "
+                        f"in category '{category_key or 'industrial_hardware'}'. "
                         f"Identify what attributes/specifications are required to buy or sell this item "
                         f"in an industrial sourcing context. Provide a clear question and a list of common options "
                         f"for each specification field."
@@ -196,7 +259,7 @@ class HardwareResearchAgent:
                     # Construct ProductTemplate
                     combined_required = list(dict.fromkeys(list(research_result.required_fields or []) + list(research_result.optional_fields or [])))
                     template = ProductTemplate(
-                        category_key="tools",  # default category
+                    category_key=category_key or "tools",
                         product_key=product_key,
                         label=research_result.product_name,
                         aliases=research_result.aliases,
@@ -231,9 +294,25 @@ class HardwareResearchAgent:
                         )
                         session.add(row)
                     await session.flush()
+                    logger.info(
+                        "product_spec_research_succeeded",
+                        product_key=product_key,
+                        category_key=template.category_key,
+                        required_field_count=len(template.required_fields),
+                    )
                     return template
-            except Exception:
-                pass
+                logger.warning(
+                    "product_spec_research_empty",
+                    product_key=product_key,
+                    category_key=category_key,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "product_spec_research_failed",
+                    product_key=product_key,
+                    category_key=category_key,
+                    error_type=type(exc).__name__,
+                )
 
         # Fallback heuristic spec templates
         if product_key == "hydraulic_jacks":
@@ -250,17 +329,58 @@ class HardwareResearchAgent:
                     SpecField(key="brand", label="Brand", question="Any preferred brand?", options=[])
                 ]
             )
-        else:
+        elif category_key == "fasteners":
             label = product_key.replace("_", " ").title()
             template = ProductTemplate(
-                category_key="imported",
+                category_key="fasteners",
                 product_key=product_key,
                 label=label,
                 aliases=[product_key.lower().replace("_", " ")],
-                required_fields=["quantity"],
+                required_fields=["type_or_standard", "size", "material", "quantity"],
                 optional_fields=[],
                 fields=[
-                    SpecField(key="quantity", label="Quantity", question="How many pieces do you need?", options=[])
+                    SpecField(
+                        key="type_or_standard",
+                        label="Type or standard",
+                        question="What fastener type or standard do you need?",
+                    ),
+                    SpecField(
+                        key="size",
+                        label="Size",
+                        question="What diameter and length or size do you need?",
+                    ),
+                    SpecField(
+                        key="material",
+                        label="Material",
+                        question="What material or grade do you need?",
+                    ),
+                    SpecField(
+                        key="quantity",
+                        label="Quantity",
+                        question="How many pieces do you need?",
+                    ),
+                ],
+            )
+        else:
+            label = product_key.replace("_", " ").title()
+            template = ProductTemplate(
+                category_key=category_key or "imported",
+                product_key=product_key,
+                label=label,
+                aliases=[product_key.lower().replace("_", " ")],
+                required_fields=["specification", "quantity"],
+                optional_fields=[],
+                fields=[
+                    SpecField(
+                        key="specification",
+                        label="Product specification",
+                        question=(
+                            "Please share the size, material, grade, model, or other specification "
+                            "needed to identify this product."
+                        ),
+                        options=[],
+                    ),
+                    SpecField(key="quantity", label="Quantity", question="How many pieces do you need?", options=[]),
                 ]
             )
 

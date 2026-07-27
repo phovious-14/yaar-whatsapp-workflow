@@ -3,10 +3,24 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
+import structlog
 
 from app.agentic.adk_adapter import load_google_adk_agent_class, is_live_agent_enabled, run_adk_agent
 from app.agentic.spec_templates import MissingSpecPlan, ProductTemplate, ProductSpecCatalog
 from app.core.config import settings
+
+logger = structlog.get_logger(__name__)
+
+FASTENER_PRODUCTS = {
+    "rivets": ("Rivets", ("rivet", "rivets", "pop rivet", "blind rivet", "solid rivet")),
+    "anchors": ("Anchors", ("anchor", "anchors", "anchor fastener", "wedge anchor", "sleeve anchor")),
+    "studs": ("Studs", ("stud", "studs", "threaded stud", "stud bolt")),
+    "threaded_rods": ("Threaded Rods", ("threaded rod", "threaded rods", "all thread rod")),
+    "circlips": ("Circlips", ("circlip", "circlips", "retaining ring", "retaining rings")),
+    "cotter_pins": ("Cotter Pins", ("cotter pin", "cotter pins", "split pin", "split pins")),
+    "dowel_pins": ("Dowel Pins", ("dowel pin", "dowel pins")),
+    "clevis_pins": ("Clevis Pins", ("clevis pin", "clevis pins")),
+}
 
 
 class InquiryExtractionInput(BaseModel):
@@ -82,7 +96,11 @@ class InquiryExtractorAgent:
             # Fallback to research agent to research this new product key dynamically!
             from app.agentic.research_agent import HardwareResearchAgent
             research = HardwareResearchAgent()
-            template = await research.get_specification(session, product_key)
+            template = await research.get_specification(
+                session,
+                product_key,
+                category_key=extraction.product_category,
+            )
             catalog = await self._get_catalog(session)
 
         missing_plan = catalog.plan_missing_specs(template, extraction.structured_json) if template else None
@@ -122,7 +140,9 @@ class InquiryExtractorAgent:
                     instruction = (
                         "You are Yaar's industrial hardware inquiry extractor.\n"
                         "Identify the product name (e.g. 'Hydraulic Jacks') and suggest a snake_case key (e.g. 'hydraulic_jacks') "
-                        "for the product under `product_name` and `product_key`.\n"
+                        "for the product under `product_name` and `product_key`. "
+                        "Classify rivets, anchors, studs, threaded rods, circlips, retaining rings, cotter pins, "
+                        "split pins, dowel pins, and clevis pins under product_category='fasteners'.\n"
                         "Extract any specifications (like quantity, location, urgency, or other attributes) into `structured_json`.\n"
                         "Return strict JSON matching the schema InquiryExtractionOutput."
                     )
@@ -136,6 +156,11 @@ class InquiryExtractorAgent:
                 )
                 extracted_output = await run_adk_agent(agent, raw)
                 if extracted_output:
+                    fastener = self._identify_unknown_fastener(raw.lower())
+                    if fastener:
+                        extracted_output.product_key = fastener[0]
+                        extracted_output.product_name = fastener[1]
+                        extracted_output.product_category = "fasteners"
                     return extracted_output
             except Exception:
                 pass
@@ -156,6 +181,15 @@ class InquiryExtractorAgent:
             reason = "Could not match a product template deterministically."
 
             normalized_raw = raw.lower()
+            fastener = self._identify_unknown_fastener(normalized_raw)
+            if fastener:
+                product_key, product_name = fastener
+                product_category = "fasteners"
+                confidence = 0.7
+                reason = (
+                    f"Identified unknown fastener '{product_name}' for specification research."
+                )
+
             buy_terms = ["need", "want", "require", "looking for", "source", "buy", "chahiye", "joiye", "joie"]
             found_buy_term = None
             for term in buy_terms:
@@ -164,7 +198,7 @@ class InquiryExtractorAgent:
                     found_buy_term = term
                     break
 
-            if found_buy_term:
+            if found_buy_term and not product_key:
                 idx = normalized_raw.find(found_buy_term)
                 rem = raw[idx + len(found_buy_term):].strip()
                 rem = re.sub(r"\bnear\s+.*$", "", rem, flags=re.IGNORECASE).strip()
@@ -200,6 +234,13 @@ class InquiryExtractorAgent:
             needs_human_review=template is None,
             reason=reason,
         )
+
+    def _identify_unknown_fastener(self, normalized_raw: str) -> tuple[str, str] | None:
+        for product_key, (label, aliases) in FASTENER_PRODUCTS.items():
+            for alias in aliases:
+                if re.search(rf"\b{re.escape(alias)}\b", normalized_raw):
+                    return product_key, label
+        return None
 
     def create_adk_agent(self):
         # Lazy factory so imports keep working until google-adk is installed in Docker.
