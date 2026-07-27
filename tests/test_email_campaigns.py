@@ -75,6 +75,33 @@ def test_campaign_renderer_escapes_user_visible_html(monkeypatch) -> None:
     assert "Your feedback matters." in text_body
 
 
+def test_visual_campaign_renderer_enforces_unsubscribe(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "email_unsubscribe_secret", "s" * 64)
+    visual_campaign = campaign()
+    visual_campaign.html_body = (
+        "<html><body><h1>Hello {{first_name}}</h1><p>{{email}}</p></body></html>"
+    )
+    visual_campaign.plain_text = "Hello {{first_name}}"
+    recipient = EmailCampaignRecipient(
+        id="8ccace53-e47d-4609-b167-124cf3f6e0c0",
+        campaign_id=visual_campaign.id,
+        contact_id=contact().id,
+        email=contact().email,
+        name="<Person>",
+        status="queued",
+        attempts=0,
+    )
+
+    html_body, text_body, _ = render_campaign_email(
+        visual_campaign, recipient, contact()
+    )
+
+    assert "Hello &lt;Person&gt;" in html_body
+    assert "Unsubscribe" in html_body
+    assert html_body.index("Unsubscribe") < html_body.index("</body>")
+    assert "Hello <Person>" in text_body
+
+
 def test_resend_webhook_signature(monkeypatch) -> None:
     raw_secret = b"webhook-signing-secret"
     encoded_secret = base64.b64encode(raw_secret).decode().rstrip("=")

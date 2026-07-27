@@ -3,14 +3,50 @@ import hashlib
 import hmac
 import html
 import json
+import re
 import time
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from urllib.parse import quote
 
 import httpx
 
 from app.core.config import settings
 from app.models.email_campaign import EmailCampaign, EmailCampaignRecipient, WaitlistContact
+
+
+class _PlainTextParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        value = data.strip()
+        if value:
+            self.parts.append(value)
+
+
+def _html_to_text(value: str) -> str:
+    parser = _PlainTextParser()
+    parser.feed(value)
+    return "\n\n".join(parser.parts)
+
+
+def _personalize(
+    value: str,
+    recipient: EmailCampaignRecipient,
+    *,
+    escape_values: bool = True,
+) -> str:
+    name = recipient.name or "there"
+    email_address = recipient.email
+    if escape_values:
+        name = html.escape(name)
+        email_address = html.escape(email_address)
+    return (
+        value.replace("{{first_name}}", name)
+        .replace("{{email}}", email_address)
+    )
 
 
 def create_unsubscribe_token(contact: WaitlistContact) -> str:
@@ -55,6 +91,33 @@ def render_campaign_email(
         f"{settings.email_public_base_url.rstrip('/')}/unsubscribe"
         f"?token={quote(create_unsubscribe_token(contact))}"
     )
+    if campaign.html_body:
+        visual_html = _personalize(campaign.html_body, recipient)
+        footer = (
+            '<table role="presentation" width="100%" cellspacing="0" cellpadding="0">'
+            '<tr><td align="center" style="padding:20px;color:#71717a;font:12px Arial,sans-serif">'
+            "You joined the Yaar early-access waitlist. "
+            f'<a href="{html.escape(unsubscribe_url, quote=True)}" style="color:#52525b">'
+            "Unsubscribe</a></td></tr></table>"
+        )
+        if re.search(r"</body\s*>", visual_html, flags=re.IGNORECASE):
+            visual_html = re.sub(
+                r"</body\s*>",
+                footer + "</body>",
+                visual_html,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+        else:
+            visual_html += footer
+        plain = _personalize(
+            campaign.plain_text or _html_to_text(campaign.html_body),
+            recipient,
+            escape_values=False,
+        )
+        plain += f"\n\nUnsubscribe: {unsubscribe_url}"
+        return visual_html, plain, unsubscribe_url
+
     greeting = f"Hi {recipient.name.strip()}," if recipient.name else "Hello,"
     paragraphs = [
         f"<p style=\"margin:0 0 18px;color:#3f3f46;line-height:1.7\">"

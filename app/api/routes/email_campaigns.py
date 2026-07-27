@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 import secrets
 import time
@@ -77,16 +78,37 @@ class CampaignDraftRequest(BaseModel):
     name: str = Field(min_length=2, max_length=160)
     subject: str = Field(min_length=2, max_length=240)
     preview_text: str | None = Field(default=None, max_length=240)
-    headline: str = Field(min_length=2, max_length=240)
-    body_text: str = Field(min_length=2, max_length=20_000)
+    headline: str = Field(default="Yaar update", min_length=2, max_length=240)
+    body_text: str = Field(default="View this email in an HTML-capable client.", max_length=100_000)
     cta_label: str | None = Field(default=None, max_length=80)
     cta_url: str | None = Field(default=None, max_length=2000)
+    design_json: dict[str, Any] | None = None
+    html_body: str | None = Field(default=None, max_length=1_000_000)
+    plain_text: str | None = Field(default=None, max_length=100_000)
 
     @field_validator("cta_url")
     @classmethod
     def validate_cta_url(cls, value: str | None) -> str | None:
         if value and not value.startswith(("https://", "http://")):
             raise ValueError("CTA URL must start with https:// or http://")
+        return value
+
+    @field_validator("html_body")
+    @classmethod
+    def validate_html_body(cls, value: str | None) -> str | None:
+        if not value:
+            return value
+        lowered = value.lower()
+        blocked = ("<script", "<iframe", "<object", "<embed", "<form", "javascript:")
+        if any(token in lowered for token in blocked):
+            raise ValueError("Email HTML contains blocked active content")
+        return value
+
+    @field_validator("design_json")
+    @classmethod
+    def validate_design_size(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None and len(json.dumps(value)) > 2_000_000:
+            raise ValueError("Email design is too large")
         return value
 
 
@@ -308,6 +330,9 @@ async def create_campaign(
         body_text=payload.body_text.strip(),
         cta_label=payload.cta_label.strip() if payload.cta_label else None,
         cta_url=payload.cta_url,
+        design_json=payload.design_json,
+        html_body=payload.html_body,
+        plain_text=payload.plain_text,
         status="draft",
         audience_filter={},
         from_name=settings.email_from_name,
@@ -325,6 +350,42 @@ async def create_campaign(
             event_name="email_campaign_created",
             description=campaign.name,
             metadata_json={},
+        )
+    )
+    await session.commit()
+    return _campaign_json(campaign, {})
+
+
+@router.put("/admin/api/email/campaigns/{campaign_id}")
+async def update_campaign(
+    campaign_id: str,
+    payload: CampaignDraftRequest,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+) -> dict[str, Any]:
+    _require_production_admin()
+    campaign = await session.get(EmailCampaign, campaign_id)
+    if not campaign or campaign.status != "draft":
+        raise HTTPException(status_code=404, detail="Draft campaign not found")
+    campaign.name = payload.name.strip()
+    campaign.subject = payload.subject.strip()
+    campaign.preview_text = payload.preview_text.strip() if payload.preview_text else None
+    campaign.headline = payload.headline.strip()
+    campaign.body_text = payload.body_text.strip()
+    campaign.cta_label = payload.cta_label.strip() if payload.cta_label else None
+    campaign.cta_url = payload.cta_url
+    campaign.design_json = payload.design_json
+    campaign.html_body = payload.html_body
+    campaign.plain_text = payload.plain_text
+    campaign.test_sent_at = None
+    session.add(
+        AuditLog(
+            actor_user_id=None,
+            entity_type="email_campaign",
+            entity_id=campaign.id,
+            event_name="email_campaign_updated",
+            description=campaign.name,
+            metadata_json={"visual_builder": bool(payload.design_json)},
         )
     )
     await session.commit()
@@ -646,6 +707,9 @@ def _campaign_json(campaign: EmailCampaign, status_counts: dict[str, int]) -> di
         "body_text": campaign.body_text,
         "cta_label": campaign.cta_label,
         "cta_url": campaign.cta_url,
+        "design_json": campaign.design_json,
+        "html_body": campaign.html_body,
+        "plain_text": campaign.plain_text,
         "status": campaign.status,
         "recipient_count": campaign.recipient_count,
         "status_counts": status_counts,
