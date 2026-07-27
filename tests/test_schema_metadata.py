@@ -8,6 +8,9 @@ def test_agentic_schema_tables_are_clean() -> None:
         "audit_logs",
         "buyers",
         "conversation_state",
+        "email_campaign_recipients",
+        "email_campaigns",
+        "email_delivery_events",
         "inquiries",
         "inquiry_supplier_routes",
         "message_logs",
@@ -20,6 +23,7 @@ def test_agentic_schema_tables_are_clean() -> None:
         "suppliers",
         "system_settings",
         "users",
+        "waitlist",
     ]
 
 

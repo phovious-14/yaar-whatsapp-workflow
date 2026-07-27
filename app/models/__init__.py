@@ -11,6 +11,12 @@ from app.models.user import Buyer, Supplier, User, UserRole
 from app.models.credit import SupplierCreditTransaction, CreditTransactionType, SupplierPaymentTransaction, PaymentStatus
 from app.models.system_setting import SystemSetting
 from app.models.outbox import OutboundMessageOutbox, OutboxStatus
+from app.models.email_campaign import (
+    EmailCampaign,
+    EmailCampaignRecipient,
+    EmailDeliveryEvent,
+    WaitlistContact,
+)
 
 __all__ = [
     "AgentRun",
@@ -40,4 +46,8 @@ __all__ = [
     "SystemSetting",
     "OutboundMessageOutbox",
     "OutboxStatus",
+    "EmailCampaign",
+    "EmailCampaignRecipient",
+    "EmailDeliveryEvent",
+    "WaitlistContact",
 ]

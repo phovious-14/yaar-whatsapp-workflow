@@ -59,6 +59,8 @@ def create_app() -> FastAPI:
     # Mount admin panel pages and api routes at root level
     from app.api.routes.admin import router as admin_router
     app.include_router(admin_router)
+    from app.api.routes.email_campaigns import router as email_campaigns_router
+    app.include_router(email_campaigns_router)
 
     from fastapi.responses import HTMLResponse
 

@@ -81,6 +81,7 @@ class Settings(BaseSettings):
     cloud_tasks_location: str = "asia-south1"
     supplier_followup_queue: str = "supplier-followup-queue"
     inquiry_expiry_queue: str = "inquiry-expiry-queue"
+    email_campaign_queue: str = "email-campaign-queue"
     cloud_tasks_oidc_service_account: str = ""
     gcp_oidc_allowed_service_accounts: str = ""
     cloud_storage_bucket: str = ""
@@ -88,6 +89,18 @@ class Settings(BaseSettings):
     max_webhook_body_bytes: int = 1_048_576
     max_media_bytes: int = 16_777_216
     log_pii: bool = False
+
+    # Production waitlist email campaigns. Delivery remains disabled until the
+    # provider and unsubscribe secrets are explicitly configured.
+    email_campaigns_enabled: bool = False
+    resend_api_key: str = ""
+    resend_webhook_secret: str = ""
+    email_unsubscribe_secret: str = ""
+    email_from_name: str = "Yaar"
+    email_from_address: str = "updates@yaar.buzz"
+    email_reply_to: str = "krishn@yaar.buzz"
+    email_public_base_url: str = "https://yaar.buzz"
+    email_max_campaign_recipients: int = 5000
 
     @model_validator(mode="after")
     def validate_managed_environment(self) -> "Settings":
@@ -124,6 +137,22 @@ class Settings(BaseSettings):
                 raise ValueError("PayU is enabled but PAYU_MERCHANT_KEY/PAYU_MERCHANT_SALT are missing")
             if self.app_env == "production" and self.payu_sandbox:
                 raise ValueError("PAYU_SANDBOX must be false when PayU is enabled in production")
+        if self.email_campaigns_enabled:
+            email_required = {
+                "RESEND_API_KEY": self.resend_api_key,
+                "RESEND_WEBHOOK_SECRET": self.resend_webhook_secret,
+                "EMAIL_UNSUBSCRIBE_SECRET": self.email_unsubscribe_secret,
+            }
+            email_missing = [name for name, value in email_required.items() if not value]
+            if email_missing:
+                raise ValueError(
+                    "Email campaigns are enabled but configuration is missing: "
+                    + ", ".join(email_missing)
+                )
+            if self.app_env != "production":
+                raise ValueError("Email campaigns may only be enabled in production")
+            if len(self.email_unsubscribe_secret) < 32:
+                raise ValueError("EMAIL_UNSUBSCRIBE_SECRET must be at least 32 characters")
         return self
 
 

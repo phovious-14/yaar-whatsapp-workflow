@@ -121,6 +121,19 @@ class CloudTasksService:
             task_id=f"inquiry-expiry-{inquiry_id}",
         )
 
+    def schedule_email_recipient(
+        self,
+        recipient_id: str,
+        delay_minutes: int = 0,
+    ) -> dict[str, Any]:
+        return self.create_http_task(
+            settings.email_campaign_queue,
+            f"{settings.cloud_run_base_url}{settings.api_v1_prefix}/tasks/email-recipient",
+            {"recipient_id": recipient_id},
+            delay_minutes=delay_minutes,
+            task_id=f"email-recipient-{recipient_id}",
+        )
+
     def _tasks_client(self):
         if self._client is None:
             from google.cloud import tasks_v2

@@ -77,6 +77,7 @@ done
 QUEUES=(
   "${ENVIRONMENT}-supplier-followup-queue"
   "${ENVIRONMENT}-inquiry-expiry-queue"
+  "${ENVIRONMENT}-email-campaign-queue"
 )
 for queue in "${QUEUES[@]}"; do
   gcloud tasks queues describe "$queue" --location="$REGION" >/dev/null 2>&1 ||
@@ -98,6 +99,9 @@ SECRETS=(
   ADMIN_PASSWORD
   SECRET_KEY
   GEMINI_API_KEY
+  RESEND_API_KEY
+  RESEND_WEBHOOK_SECRET
+  EMAIL_UNSUBSCRIBE_SECRET
 )
 for suffix in "${SECRETS[@]}"; do
   secret="${ENVIRONMENT}-${suffix}"

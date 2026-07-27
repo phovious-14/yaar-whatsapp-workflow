@@ -61,6 +61,38 @@ gcloud secrets versions access latest --secret=staging-ADMIN_PASSWORD
 gcloud secrets versions access latest --secret=production-ADMIN_PASSWORD
 ```
 
+## Waitlist email campaigns
+
+The public waitlist sends signups to the backend selected by Vercel:
+
+- production deployments use `yaar-backend` and the production Supabase project
+- previews and local development use `yaar-backend-staging` and the staging Supabase project
+- `YAAR_BACKEND_URL` can override this mapping for local testing
+
+Campaign operations appear only while the existing admin is switched to
+Production. A campaign must be saved as a draft, sent successfully to a test
+address, assigned an explicit recipient selection, and confirmed with `SEND`
+before Cloud Tasks queues delivery. Unsubscribes, bounces, and complaints
+suppress future sends.
+
+Before enabling delivery, verify `updates@yaar.buzz` in Resend and set:
+
+```bash
+gcloud secrets versions add production-RESEND_API_KEY --data-file=-
+gcloud secrets versions add production-RESEND_WEBHOOK_SECRET --data-file=-
+gcloud secrets versions add production-EMAIL_UNSUBSCRIBE_SECRET --data-file=-
+```
+
+Configure the Resend webhook as:
+
+```text
+https://yaar-backend-1760994582.asia-south1.run.app/api/v1/email/resend-webhook
+```
+
+Then deploy production with `YAAR_EMAIL_CAMPAIGNS_ENABLED=true`. Leave the flag
+false until the sender domain, webhook signature, test send, and unsubscribe
+flow have all been verified.
+
 ## Rollback
 
 Cloud Run retains prior revisions. Route traffic back only after checking that
