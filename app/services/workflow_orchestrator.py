@@ -1756,23 +1756,41 @@ class WorkflowOrchestrator:
             "length": "Length",
             "material": "Material",
             "quantity": "Qty",
-            "location": "Location",
             "urgency": "Urgency",
+        }
+        private_location_keys = {
+            "address",
+            "buyer_location",
+            "coordinates",
+            "delivery_address",
+            "delivery_location",
+            "destination",
+            "gps",
+            "lat",
+            "latitude",
+            "lng",
+            "location",
+            "longitude",
+            "shipping_address",
+            "shipping_location",
         }
 
         # Preserve every buyer-confirmed specification instead of dropping fields
-        # that are not part of a fixed, product-agnostic allowlist.
+        # that are not part of a fixed, product-agnostic allowlist. Buyer location
+        # remains stored for matching but is intentionally excluded from suppliers.
         for key, value in structured.items():
-            if key in {"location", "urgency"} or not value:
+            normalized_key = key.strip().lower()
+            is_private_location = normalized_key in private_location_keys or normalized_key.endswith(
+                ("_address", "_coordinates", "_latitude", "_location", "_longitude")
+            )
+            if is_private_location or normalized_key == "urgency" or not value:
                 continue
-            label = standard_labels.get(key) or key.replace("_", " ").title()
+            label = standard_labels.get(normalized_key) or normalized_key.replace("_", " ").title()
             lines.append(f"{label}: {value}")
 
-        for key in ("location", "urgency"):
-            value = structured.get(key) or getattr(inquiry, key, None)
-            if value:
-                label = standard_labels[key]
-                lines.append(f"{label}: {value}")
+        urgency = structured.get("urgency") or inquiry.urgency
+        if urgency:
+            lines.append(f"Urgency: {urgency}")
         lines.append("")
         lines.append(f"Can you quote {self._inquiry_code(inquiry)}?")
         lines.append("Reply with price, stock, ETA, and MOQ.")

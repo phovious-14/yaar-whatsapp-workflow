@@ -122,7 +122,11 @@ def test_supplier_inquiry_text_includes_code_and_quote_instruction() -> None:
             "head_type": "Countersunk",
             "thread_type": "Full Thread",
             "location": "Odhav",
+            "delivery_location": "Vatva GIDC",
+            "latitude": 22.9559652,
+            "longitude": 72.6592701,
         },
+        location="Odhav",
         metadata_json={"short_code": "YQ-ABC123", "product_key": "bolts", "product_name": "Bolts"},
     )
 
@@ -136,7 +140,13 @@ def test_supplier_inquiry_text_includes_code_and_quote_instruction() -> None:
     assert "Standard: ISO" in text
     assert "Head Type: Countersunk" in text
     assert "Thread Type: Full Thread" in text
-    assert text.index("Location: Odhav") > text.index("Thread Type: Full Thread")
+    assert "Location:" not in text
+    assert "Odhav" not in text
+    assert "Vatva GIDC" not in text
+    assert "22.9559652" not in text
+    assert "72.6592701" not in text
+    assert inquiry.structured_json["location"] == "Odhav"
+    assert inquiry.location == "Odhav"
 
 
 def test_supplier_quick_reply_ids_are_detected() -> None:
