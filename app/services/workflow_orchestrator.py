@@ -340,22 +340,54 @@ class WorkflowOrchestrator:
         return conversation
 
     async def _register_buyer(self, session: AsyncSession, user: User, conversation: Conversation) -> WorkflowResult:
-        if user.role in {UserRole.supplier, UserRole.both}:
+        if user.role == UserRole.supplier:
             return WorkflowResult(
                 handled=True,
                 response_text="You are already registered as a supplier. Mode switching is disabled.",
             )
-        # Buyer onboarding starts with a real name before asking for WhatsApp GPS.
+
         self._set_role_value(user, UserRole.buyer)
         buyer = (await session.execute(select(Buyer).where(Buyer.user_id == user.id))).scalar_one_or_none()
         if not buyer:
             session.add(Buyer(user_id=user.id, metadata_json={}))
-        conversation.current_state = "buyer_onboarding_name"
-        conversation.active_inquiry_id = None
-        conversation.metadata_json = {}
+            conversation.current_state = "buyer_onboarding_name"
+            conversation.active_inquiry_id = None
+            conversation.metadata_json = {}
+            return WorkflowResult(
+                handled=True,
+                response_text="Let's set up your buyer profile.\n\nWhat name should Yaar use for you?",
+            )
+
+        if not (user.display_name or "").strip():
+            conversation.current_state = "buyer_onboarding_name"
+            conversation.active_inquiry_id = None
+            conversation.metadata_json = {}
+            return WorkflowResult(
+                handled=True,
+                response_text="Let's finish your buyer profile.\n\nWhat name should Yaar use for you?",
+            )
+
+        if not (buyer.location or "").strip():
+            conversation.current_state = "buyer_onboarding_location"
+            conversation.active_inquiry_id = None
+            conversation.metadata_json = {}
+            return WorkflowResult(
+                handled=True,
+                response_location_request=(
+                    "Please share your current WhatsApp location so Yaar can match suppliers within 50 km. "
+                    "Yaar uses this for matching, not delivery."
+                ),
+            )
+
+        # A returning buyer starts a new inquiry without overwriting their saved profile.
+        self._reset_conversation(conversation)
         return WorkflowResult(
             handled=True,
-            response_text="Let's set up your buyer profile.\n\nWhat name should Yaar use for you?",
+            response_text=(
+                "Ready for a new sourcing inquiry.\n\n"
+                "Send the item and requirement in one message, for example:\n"
+                "Need M8 x 40 SS bolts, 500 pcs."
+            ),
         )
 
     async def _register_supplier(self, session: AsyncSession, user: User, conversation: Conversation) -> WorkflowResult:

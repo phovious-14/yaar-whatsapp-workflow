@@ -53,6 +53,81 @@ def test_main_menu_role_aware() -> None:
     assert [row.title for row in supplier_menu.rows] == ["Inbox (Pending)", "Supplier Profile", "Help", "Feedback"]
 
 
+def test_registered_buyer_start_does_not_restart_profile_onboarding() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import asyncio
+    from app.models.user import Buyer
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    session.add = MagicMock()
+    user = User(id="user-1", phone="919999999999", name="Krishn", role=UserRole.buyer)
+    buyer = Buyer(id="buyer-1", user_id=user.id, location="Ahmedabad")
+    conversation = Conversation(
+        user_id=user.id,
+        current_state="registered",
+        active_inquiry_id="old-inquiry",
+        metadata_json={"temporary": True},
+    )
+    result_proxy = MagicMock()
+    result_proxy.scalar_one_or_none.return_value = buyer
+    session.execute.return_value = result_proxy
+
+    result = asyncio.run(service._register_buyer(session, user, conversation))
+
+    assert conversation.current_state == "registered"
+    assert conversation.active_inquiry_id is None
+    assert conversation.metadata_json == {}
+    assert user.display_name == "Krishn"
+    assert buyer.location == "Ahmedabad"
+    assert "Ready for a new sourcing inquiry" in result.response_text
+    assert "set up your buyer profile" not in result.response_text
+    session.add.assert_not_called()
+
+
+def test_incomplete_buyer_start_resumes_at_missing_location() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import asyncio
+    from app.models.user import Buyer
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    user = User(id="user-1", phone="919999999999", name="Krishn", role=UserRole.buyer)
+    buyer = Buyer(id="buyer-1", user_id=user.id, location=None)
+    conversation = Conversation(user_id=user.id, current_state="registered", metadata_json={})
+    result_proxy = MagicMock()
+    result_proxy.scalar_one_or_none.return_value = buyer
+    session.execute.return_value = result_proxy
+
+    result = asyncio.run(service._register_buyer(session, user, conversation))
+
+    assert conversation.current_state == "buyer_onboarding_location"
+    assert result.response_location_request is not None
+    assert "share your current WhatsApp location" in result.response_location_request
+    assert result.response_text is None
+
+
+def test_both_role_can_start_buyer_inquiry() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import asyncio
+    from app.models.user import Buyer
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    user = User(id="user-1", phone="919999999999", name="Krishn", role=UserRole.both)
+    buyer = Buyer(id="buyer-1", user_id=user.id, location="Ahmedabad")
+    conversation = Conversation(user_id=user.id, current_state="registered", metadata_json={})
+    result_proxy = MagicMock()
+    result_proxy.scalar_one_or_none.return_value = buyer
+    session.execute.return_value = result_proxy
+
+    result = asyncio.run(service._register_buyer(session, user, conversation))
+
+    assert conversation.current_state == "registered"
+    assert "Ready for a new sourcing inquiry" in result.response_text
+    assert "Mode switching is disabled" not in result.response_text
+
+
 def test_help_menu_has_about_feedback_and_back() -> None:
     service = WorkflowOrchestrator()
     user = User(phone="919999999999", role=UserRole.unknown)
