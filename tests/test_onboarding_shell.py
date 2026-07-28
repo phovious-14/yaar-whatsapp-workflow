@@ -85,6 +85,37 @@ def test_registered_buyer_start_does_not_restart_profile_onboarding() -> None:
     session.add.assert_not_called()
 
 
+def test_greeting_recovers_buyer_from_stale_onboarding_state() -> None:
+    from unittest.mock import AsyncMock
+    import asyncio
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    user = User(id="user-1", phone="919999999999", name="Krishn", role=UserRole.buyer)
+    conversation = Conversation(
+        user_id=user.id,
+        current_state="buyer_onboarding_name",
+        active_inquiry_id="old-inquiry",
+        metadata_json={"temporary": True},
+    )
+    service._get_or_create_user = AsyncMock(return_value=user)
+    service._get_or_create_conversation = AsyncMock(return_value=conversation)
+
+    result = asyncio.run(
+        service.handle_inbound_message(
+            session,
+            {"from_phone": user.phone, "body_text": "hi", "message_type": "text"},
+        )
+    )
+
+    assert conversation.current_state == "registered"
+    assert conversation.active_inquiry_id is None
+    assert conversation.metadata_json == {}
+    assert user.display_name == "Krishn"
+    assert result.response_interaction is not None
+    assert "Welcome back to Yaar!" in result.response_interaction.body
+
+
 def test_incomplete_buyer_start_resumes_at_missing_location() -> None:
     from unittest.mock import AsyncMock, MagicMock
     import asyncio

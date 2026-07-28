@@ -139,6 +139,11 @@ class WorkflowOrchestrator:
         if conversation.current_state == "awaiting_feedback":
             return await self._handle_feedback_capture(session, user, conversation, message)
 
+        # A greeting always exits stale temporary flow state and restores the role-aware menu.
+        if self._is_greeting(body):
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_interaction=self._main_menu(user))
+
         # Registration flows collect profile details before normal routing.
         if conversation.current_state.startswith("buyer_onboarding_"):
             return await self._handle_buyer_onboarding(session, user, conversation, message)
@@ -161,11 +166,6 @@ class WorkflowOrchestrator:
                     response_text="💳 The credit billing system is currently disabled. You can submit quotes and receive inquiries for free!"
                 )
             return await self._process_credit_purchase_selection(session, user, conversation, body)
-
-        # Greetings intentionally reset only temporary flow state, not profiles or history.
-        if self._is_greeting(body):
-            self._reset_conversation(conversation)
-            return WorkflowResult(handled=True, response_interaction=self._main_menu(user))
 
         # Interactive replies should work even if WhatsApp delivers only the row/button ID.
         if body in {"buyer_start", "buy", "buyer", "source", "buy_source", "new_inquiry"}:
