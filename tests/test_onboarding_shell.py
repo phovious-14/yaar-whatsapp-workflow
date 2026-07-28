@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 from app.models.user import User, UserRole
 from app.models.conversation import Conversation
 from app.models.inquiry import Inquiry, InquiryStatus
@@ -92,6 +94,134 @@ def test_interactive_fallback_uses_words_not_numbers() -> None:
     assert "Type supply for Supply" in fallback
     assert "Type help for Help" in fallback
     assert "Reply 1" not in fallback
+
+
+def test_new_user_receives_privacy_link_and_consent_gate() -> None:
+    from unittest.mock import AsyncMock
+    import asyncio
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    user = User(id="user-1", phone="919999999999", role=UserRole.unknown)
+    conversation = Conversation(user_id=user.id, current_state="registered", metadata_json={})
+    service._get_or_create_user = AsyncMock(return_value=user)
+    service._get_or_create_conversation = AsyncMock(return_value=conversation)
+
+    result = asyncio.run(
+        service.handle_inbound_message(
+            session,
+            {"from_phone": user.phone, "body_text": "hi", "message_type": "text"},
+        )
+    )
+
+    assert user.role == UserRole.unknown
+    assert result.extra_outbound_messages is not None
+    policy_interaction = result.extra_outbound_messages[0].interaction
+    assert policy_interaction is not None
+    assert policy_interaction.cta_url == "https://www.yaar.buzz/privacy-policy"
+    assert policy_interaction.cta_label == "View Privacy Policy"
+    assert result.response_interaction is not None
+    assert [button.id for button in result.response_interaction.buttons] == [
+        "privacy_agree",
+        "privacy_not_now",
+    ]
+
+
+def test_privacy_agreement_is_persisted_and_audited() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import asyncio
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    session.add = MagicMock()
+    user = User(id="user-1", phone="919999999999", role=UserRole.unknown)
+    conversation = Conversation(user_id=user.id, current_state="registered", metadata_json={})
+    service._get_or_create_user = AsyncMock(return_value=user)
+    service._get_or_create_conversation = AsyncMock(return_value=conversation)
+
+    result = asyncio.run(
+        service.handle_inbound_message(
+            session,
+            {
+                "from_phone": user.phone,
+                "body_text": "Agree & Continue",
+                "interactive_id": "privacy_agree",
+                "message_type": "interactive",
+                "provider_message_id": "wamid.consent-1",
+            },
+        )
+    )
+
+    assert user.privacy_consent_at is not None
+    assert user.privacy_policy_version == "2026-07-28"
+    assert user.privacy_consent_source == "whatsapp_registration"
+    audit = session.add.call_args.args[0]
+    assert audit.event_name == "privacy_policy_accepted"
+    assert audit.metadata_json["provider_message_id"] == "wamid.consent-1"
+    assert result.response_interaction is not None
+    assert "Privacy choices saved" in result.response_interaction.body
+
+
+def test_unconsented_media_is_not_sent_to_ocr() -> None:
+    from unittest.mock import AsyncMock
+    import asyncio
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    user = User(id="user-1", phone="919999999999", role=UserRole.unknown)
+    conversation = Conversation(user_id=user.id, current_state="registered", metadata_json={})
+    service._get_or_create_user = AsyncMock(return_value=user)
+    service._get_or_create_conversation = AsyncMock(return_value=conversation)
+    service._process_image_ocr = AsyncMock(return_value="M8 bolt")
+
+    result = asyncio.run(
+        service.handle_inbound_message(
+            session,
+            {
+                "from_phone": user.phone,
+                "message_type": "image",
+                "media": {"type": "image", "id": "media-1"},
+            },
+        )
+    )
+
+    service._process_image_ocr.assert_not_awaited()
+    assert result.response_interaction is not None
+    assert result.response_interaction.buttons[0].id == "privacy_agree"
+
+
+def test_worker_enqueues_native_cta_url_message(monkeypatch) -> None:
+    enqueued = []
+
+    class FakeQueue:
+        def enqueue(self, *args):
+            enqueued.append(args)
+
+    monkeypatch.setattr(tasks, "outbound_queue", FakeQueue())
+    workflow = WorkflowResult(
+        handled=True,
+        extra_outbound_messages=[
+            OutboundMessage(
+                to_phone="9191",
+                body="Review privacy",
+                interaction=OutboundInteraction(
+                    body="Review privacy",
+                    cta_url="https://www.yaar.buzz/privacy-policy",
+                    cta_label="View Privacy Policy",
+                ),
+            )
+        ],
+    )
+
+    tasks._enqueue_extra_outbound_messages(workflow)
+
+    assert enqueued[0] == (
+        "app.workers.tasks.send_cta_url_message",
+        "9191",
+        "Review privacy",
+        "View Privacy Policy",
+        "https://www.yaar.buzz/privacy-policy",
+    )
 
 
 def test_set_role_value_ignores_when_already_set() -> None:
@@ -617,7 +747,14 @@ def test_unknown_user_sends_new_inquiry_auto_registers() -> None:
         return mock_res
     session.execute.side_effect = mock_execute
 
-    user = User(phone="919999999999", role=UserRole.unknown, language="en")
+    user = User(
+        phone="919999999999",
+        role=UserRole.unknown,
+        language="en",
+        privacy_consent_at=datetime.now(UTC),
+        privacy_policy_version="2026-07-28",
+        privacy_consent_source="whatsapp_registration",
+    )
     buyer = Buyer(id="buyer-1", user_id="user-1")
     
     # Mock database lookup for buyer profile, user, and conversation to return mock objects

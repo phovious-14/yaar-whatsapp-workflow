@@ -45,6 +45,15 @@ async def _process_inbound_message(message: dict) -> None:
 
         if workflow.response_interaction:
             interaction = workflow.response_interaction
+            if interaction.cta_url:
+                outbound_queue.enqueue(
+                    "app.workers.tasks.send_cta_url_message",
+                    message.get("from_phone"),
+                    interaction.body,
+                    interaction.cta_label,
+                    interaction.cta_url,
+                )
+                return
             outbound_queue.enqueue(
                 "app.workers.tasks.send_interactive_message",
                 message.get("from_phone"),
@@ -84,6 +93,15 @@ def _enqueue_outbound_message(outbound: OutboundMessage) -> None:
         return
     if outbound.interaction:
         interaction = outbound.interaction
+        if interaction.cta_url:
+            outbound_queue.enqueue(
+                "app.workers.tasks.send_cta_url_message",
+                outbound.to_phone,
+                interaction.body,
+                interaction.cta_label,
+                interaction.cta_url,
+            )
+            return
         outbound_queue.enqueue(
             "app.workers.tasks.send_interactive_message",
             outbound.to_phone,
@@ -94,6 +112,55 @@ def _enqueue_outbound_message(outbound: OutboundMessage) -> None:
         )
         return
     outbound_queue.enqueue("app.workers.tasks.send_buyer_message", outbound.to_phone, outbound.body)
+
+
+def send_cta_url_message(to_phone: str, body: str, button_text: str, url: str) -> None:
+    # RQ entrypoint for a native WhatsApp website CTA.
+    asyncio.run(_send_cta_url_message(to_phone, body, button_text, url))
+
+
+async def _send_cta_url_message(to_phone: str, body: str, button_text: str, url: str) -> None:
+    # A visible URL fallback keeps the policy reachable if Meta rejects the CTA type.
+    logger.info("send_cta_url_message", to_phone=to_phone, url=url)
+    try:
+        response = await WhatsAppClient().send_cta_url(to_phone, body, button_text, url)
+        provider_status = MessageProviderStatus.sent
+        provider_message_id = response.get("messages", [{}])[0].get("id")
+        error_message = None
+        message_type = "interactive_cta_url"
+    except RetryError as exc:
+        cta_error = _describe_http_failure(exc)
+        fallback = f"{body}\n\n{button_text}: {url}"
+        try:
+            response = await WhatsAppClient().send_text(to_phone, fallback)
+            provider_status = MessageProviderStatus.sent
+            provider_message_id = response.get("messages", [{}])[0].get("id")
+            error_message = None
+            message_type = "text"
+        except RetryError as fallback_exc:
+            response = {
+                "error": _describe_http_failure(fallback_exc),
+                "interactive_error": cta_error,
+            }
+            provider_status = MessageProviderStatus.failed
+            provider_message_id = None
+            error_message = response["error"]
+            message_type = "text"
+
+    async with SessionLocal() as session:
+        session.add(
+            MessageLog(
+                direction=MessageDirection.outbound,
+                provider_message_id=provider_message_id,
+                provider_status=provider_status,
+                to_phone=to_phone,
+                body_text=body,
+                message_type=message_type,
+                payload_json=response,
+                error_message=error_message,
+            )
+        )
+        await session.commit()
 
 
 def send_location_request(to_phone: str, body: str) -> None:

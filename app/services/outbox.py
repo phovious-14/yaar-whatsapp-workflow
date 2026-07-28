@@ -26,6 +26,8 @@ def interaction_payload(interaction) -> dict:
             for row in (getattr(interaction, "rows", None) or [])
         ],
         "list_button_text": getattr(interaction, "list_button_text", None) or "Choose",
+        "cta_url": getattr(interaction, "cta_url", None),
+        "cta_label": getattr(interaction, "cta_label", None) or "Open link",
     }
 
 
@@ -64,7 +66,10 @@ def queue_workflow_responses(
             payload = {}
         elif outbound.interaction:
             payload = interaction_payload(outbound.interaction)
-            kind = "interactive_list" if payload["rows"] else "interactive_buttons"
+            if payload["cta_url"]:
+                kind = "interactive_cta_url"
+            else:
+                kind = "interactive_list" if payload["rows"] else "interactive_buttons"
         else:
             kind = "text"
             payload = {}
@@ -90,12 +95,16 @@ def queue_workflow_responses(
         )
     elif workflow.response_interaction:
         payload = interaction_payload(workflow.response_interaction)
+        if payload["cta_url"]:
+            kind = "interactive_cta_url"
+        else:
+            kind = "interactive_list" if payload["rows"] else "interactive_buttons"
         queue_outbox_message(
             session,
             source_message_id=source_message_id,
             index=index,
             to_phone=from_phone,
-            kind="interactive_list" if payload["rows"] else "interactive_buttons",
+            kind=kind,
             body=workflow.response_interaction.body,
             payload=payload,
         )
@@ -123,6 +132,13 @@ async def _send_outbox_message(client: WhatsAppClient, item: OutboundMessageOutb
                 payload.get("list_button_text") or "Choose",
                 rows,
             )
+        if item.message_kind == "interactive_cta_url":
+            return await client.send_cta_url(
+                item.to_phone,
+                item.body_text,
+                payload.get("cta_label") or "Open link",
+                payload["cta_url"],
+            )
         if item.message_kind == "interactive_buttons":
             buttons = [ReplyButton(**button) for button in payload.get("buttons", [])]
             return await client.send_reply_buttons(item.to_phone, item.body_text, buttons)
@@ -132,6 +148,12 @@ async def _send_outbox_message(client: WhatsAppClient, item: OutboundMessageOutb
             fallback = (
                 f"{item.body_text}\n\nHow to send it:\n1. Tap attach/paperclip or +\n"
                 "2. Tap Location\n3. Tap Send your current location"
+            )
+            return await client.send_text(item.to_phone, fallback)
+        if item.message_kind == "interactive_cta_url":
+            fallback = (
+                f"{item.body_text}\n\n"
+                f"{payload.get('cta_label') or 'Open link'}: {payload.get('cta_url')}"
             )
             return await client.send_text(item.to_phone, fallback)
         if item.message_kind in {"interactive_list", "interactive_buttons"}:

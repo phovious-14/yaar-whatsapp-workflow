@@ -1,6 +1,8 @@
 from enum import StrEnum
 
-from sqlalchemy import Boolean, Float, ForeignKey, Integer, String, Text
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
 
@@ -24,6 +26,9 @@ class User(UUIDMixin, TimestampMixin, Base):
     role: Mapped[UserRole] = mapped_column(String(24), default=UserRole.unknown, index=True)
     language: Mapped[str] = mapped_column(String(16), default="en")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    privacy_consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    privacy_policy_version: Mapped[str | None] = mapped_column(String(24))
+    privacy_consent_source: Mapped[str | None] = mapped_column(String(80))
 
     buyer_profile: Mapped["Buyer | None"] = relationship(back_populates="user", uselist=False)
     supplier_profile: Mapped["Supplier | None"] = relationship(back_populates="user", uselist=False)

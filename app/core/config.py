@@ -101,6 +101,8 @@ class Settings(BaseSettings):
     email_reply_to: str = "krishn@yaar.buzz"
     email_public_base_url: str = "https://yaar.buzz"
     email_max_campaign_recipients: int = 5000
+    privacy_policy_url: str = "https://www.yaar.buzz/privacy-policy"
+    privacy_policy_version: str = "2026-07-28"
 
     @model_validator(mode="after")
     def validate_managed_environment(self) -> "Settings":

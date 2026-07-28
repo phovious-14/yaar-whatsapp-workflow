@@ -81,8 +81,43 @@ class WorkflowOrchestrator:
 
     async def handle_inbound_message(self, session: AsyncSession, message: dict) -> WorkflowResult:
         # Every inbound WhatsApp event is normalized before business logic sees it.
-        
-        # If the user sent an image, extract specifications from it via Tesseract OCR
+
+        user = await self._get_or_create_user(session, message)
+        conversation = await self._get_or_create_conversation(session, user)
+        body = self._normalized_body(message)
+
+        # Keep environment diagnostics available during any conversation flow.
+        if body in {"env", "environment"}:
+            return self._environment_status()
+
+        if body in {"privacy", "privacy_policy", "view_privacy"}:
+            if self._privacy_consent_required(user):
+                return self._privacy_consent_prompt(user)
+            return self._privacy_policy_status(user)
+
+        # New users must consent before profile creation, OCR, transcription, or routing.
+        if self._privacy_consent_required(user):
+            if body in {"privacy_agree", "agree", "agree_continue", "agree & continue", "i agree"}:
+                return await self._accept_privacy_consent(session, user, conversation, message)
+            if body in {"privacy_not_now", "not now", "decline"}:
+                metadata = dict(conversation.metadata_json or {})
+                metadata.pop("pending_registration_body", None)
+                conversation.metadata_json = metadata
+                return WorkflowResult(
+                    handled=True,
+                    response_text=(
+                        "Registration paused. Yaar has not created a buyer or supplier profile.\n\n"
+                        f"Review the Privacy Policy anytime: {settings.privacy_policy_url}\n\n"
+                        "Send hi when you are ready to continue."
+                    ),
+                )
+            if body and not self._is_greeting(body):
+                metadata = dict(conversation.metadata_json or {})
+                metadata["pending_registration_body"] = body
+                conversation.metadata_json = metadata
+            return self._privacy_consent_prompt(user)
+
+        # Consent is established before media is sent to OCR or transcription services.
         media = message.get("media")
         if media and media.get("type") == "image":
             ocr_text = await self._process_image_ocr(media["id"])
@@ -97,13 +132,8 @@ class WorkflowOrchestrator:
                 body_text = f"{caption}\n\n[Transcription]:\n{transcription}".strip() if caption else transcription
                 message["body_text"] = body_text
 
-        user = await self._get_or_create_user(session, message)
-        conversation = await self._get_or_create_conversation(session, user)
+        # OCR or transcription may have supplied the text used by routing.
         body = self._normalized_body(message)
-
-        # Keep environment diagnostics available during any conversation flow.
-        if body in {"env", "environment"}:
-            return self._environment_status()
 
         # Feedback capture is stateful because the next free-text message is the feedback body.
         if conversation.current_state == "awaiting_feedback":
@@ -1932,6 +1962,121 @@ class WorkflowOrchestrator:
         # Mode switching is disabled, so we only allow setting the role if it's currently unknown.
         if user.role == UserRole.unknown:
             user.role = role
+
+    def _privacy_consent_required(self, user: User) -> bool:
+        # Existing registered profiles are grandfathered; every new registration is gated.
+        return user.role == UserRole.unknown and user.privacy_consent_at is None
+
+    def _privacy_policy_cta(self) -> OutboundInteraction:
+        return OutboundInteraction(
+            body=(
+                "Yaar Privacy Policy\n\n"
+                "Review how Yaar handles WhatsApp messages, contact details, mandatory "
+                "location, AI processing, supplier routing, retention, and your choices."
+            ),
+            cta_url=settings.privacy_policy_url,
+            cta_label="View Privacy Policy",
+        )
+
+    def _privacy_consent_prompt(self, user: User) -> WorkflowResult:
+        consent_body = (
+            "Before you register\n\n"
+            "Please review and agree to Yaar's Privacy Policy. By tapping Agree & Continue, "
+            "you confirm that you are 18 or older and consent to Yaar processing your "
+            "WhatsApp messages, contact details, and mandatory location for registration, "
+            "matching, quotes, support, security, and service communications.\n\n"
+            "Your location is used internally for matching and is not shown in supplier RFQs. "
+            "Promotional messages can be stopped separately at any time."
+        )
+        return WorkflowResult(
+            handled=True,
+            extra_outbound_messages=[
+                OutboundMessage(
+                    to_phone=user.phone_e164,
+                    body=self._privacy_policy_cta().body,
+                    interaction=self._privacy_policy_cta(),
+                )
+            ],
+            response_interaction=OutboundInteraction(
+                body=consent_body,
+                buttons=[
+                    ReplyButton(id="privacy_agree", title="Agree & Continue"),
+                    ReplyButton(id="privacy_not_now", title="Not Now"),
+                ],
+            ),
+        )
+
+    def _privacy_policy_status(self, user: User) -> WorkflowResult:
+        status = (
+            f"Your agreement to Privacy Policy version {user.privacy_policy_version} is recorded."
+            if user.privacy_consent_at
+            else "Your existing registration remains active."
+        )
+        return WorkflowResult(
+            handled=True,
+            extra_outbound_messages=[
+                OutboundMessage(
+                    to_phone=user.phone_e164,
+                    body=self._privacy_policy_cta().body,
+                    interaction=self._privacy_policy_cta(),
+                )
+            ],
+            response_text=status,
+        )
+
+    async def _accept_privacy_consent(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        message: dict,
+    ) -> WorkflowResult:
+        accepted_at = datetime.now(UTC)
+        user.privacy_consent_at = accepted_at
+        user.privacy_policy_version = settings.privacy_policy_version
+        user.privacy_consent_source = "whatsapp_registration"
+        session.add(
+            AuditLog(
+                actor_user_id=user.id,
+                entity_type="privacy_consent",
+                entity_id=user.id,
+                event_name="privacy_policy_accepted",
+                description="User accepted the Yaar Privacy Policy before WhatsApp registration.",
+                metadata_json={
+                    "policy_version": settings.privacy_policy_version,
+                    "source": "whatsapp_registration",
+                    "provider_message_id": message.get("provider_message_id"),
+                },
+            )
+        )
+
+        metadata = dict(conversation.metadata_json or {})
+        pending_body = str(metadata.pop("pending_registration_body", "")).strip()
+        conversation.metadata_json = metadata
+        conversation.current_state = "registered"
+
+        if pending_body:
+            replay = {
+                "from_phone": user.phone_e164,
+                "display_name": user.display_name,
+                "body_text": pending_body,
+                "message_type": "text",
+            }
+            return await self.handle_inbound_message(session, replay)
+
+        menu = self._main_menu(user)
+        return WorkflowResult(
+            handled=True,
+            response_interaction=OutboundInteraction(
+                body=(
+                    f"Privacy choices saved for policy version {settings.privacy_policy_version}.\n\n"
+                    f"{menu.body}"
+                ),
+                buttons=menu.buttons,
+                rows=menu.rows,
+                list_button_text=menu.list_button_text,
+            ),
+        )
 
     def _reset_conversation(self, conversation: Conversation) -> None:
         # Reset only temporary state; persistent profiles, inquiries, and logs remain.

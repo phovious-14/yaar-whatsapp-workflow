@@ -109,6 +109,35 @@ class WhatsAppClient:
         return response.json()
 
     @retry(wait=wait_exponential(min=1, max=20), stop=stop_after_attempt(3))
+    async def send_cta_url(self, to_phone: str, body: str, button_text: str, url: str) -> dict:
+        # CTA URL messages open the policy in WhatsApp's in-app browser.
+        payload = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": to_phone,
+            "type": "interactive",
+            "interactive": {
+                "type": "cta_url",
+                "body": {"text": body},
+                "action": {
+                    "name": "cta_url",
+                    "parameters": {
+                        "display_text": button_text[:20],
+                        "url": url,
+                    },
+                },
+            },
+        }
+        client = self.get_client()
+        response = await client.post(
+            f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
+            headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    @retry(wait=wait_exponential(min=1, max=20), stop=stop_after_attempt(3))
     async def request_location(self, to_phone: str, body: str) -> dict:
         # Ask a user to share GPS so Yaar can match nearby suppliers faster.
         payload = {
