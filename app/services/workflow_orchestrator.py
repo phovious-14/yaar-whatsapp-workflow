@@ -1748,17 +1748,30 @@ class WorkflowOrchestrator:
         lines = [f"Yaar Request {self._inquiry_code(inquiry)}"]
         product = inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key") or "hardware item"
         lines.append(f"Item: {product}")
-        for key, label in [
-            ("diameter", "Diameter"),
-            ("size", "Size"),
-            ("length", "Length"),
-            ("material", "Material"),
-            ("quantity", "Qty"),
-            ("location", "Location"),
-            ("urgency", "Urgency"),
-        ]:
+
+        standard_labels = {
+            "subcategory": "Type",
+            "diameter": "Diameter",
+            "size": "Size",
+            "length": "Length",
+            "material": "Material",
+            "quantity": "Qty",
+            "location": "Location",
+            "urgency": "Urgency",
+        }
+
+        # Preserve every buyer-confirmed specification instead of dropping fields
+        # that are not part of a fixed, product-agnostic allowlist.
+        for key, value in structured.items():
+            if key in {"location", "urgency"} or not value:
+                continue
+            label = standard_labels.get(key) or key.replace("_", " ").title()
+            lines.append(f"{label}: {value}")
+
+        for key in ("location", "urgency"):
             value = structured.get(key) or getattr(inquiry, key, None)
             if value:
+                label = standard_labels[key]
                 lines.append(f"{label}: {value}")
         lines.append("")
         lines.append(f"Can you quote {self._inquiry_code(inquiry)}?")

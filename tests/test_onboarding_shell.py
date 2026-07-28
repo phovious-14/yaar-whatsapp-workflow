@@ -111,7 +111,18 @@ def test_supplier_inquiry_text_includes_code_and_quote_instruction() -> None:
         id="inq-123456",
         buyer_id="buyer-1",
         raw_message="Need M8 x 40 SS bolts 500 pcs near Odhav",
-        structured_json={"diameter": "M8", "length": "40mm", "material": "SS304", "quantity": 500, "location": "Odhav"},
+        structured_json={
+            "grade": "10.9",
+            "finish": "Zinc",
+            "length": "40mm",
+            "diameter": "M8",
+            "material": "SS304",
+            "quantity": 500,
+            "standard": "ISO",
+            "head_type": "Countersunk",
+            "thread_type": "Full Thread",
+            "location": "Odhav",
+        },
         metadata_json={"short_code": "YQ-ABC123", "product_key": "bolts", "product_name": "Bolts"},
     )
 
@@ -120,6 +131,12 @@ def test_supplier_inquiry_text_includes_code_and_quote_instruction() -> None:
     assert "Yaar Request YQ-ABC123" in text
     assert "Can you quote YQ-ABC123?" in text
     assert "Reply with price, stock, ETA, and MOQ." in text
+    assert "Grade: 10.9" in text
+    assert "Finish: Zinc" in text
+    assert "Standard: ISO" in text
+    assert "Head Type: Countersunk" in text
+    assert "Thread Type: Full Thread" in text
+    assert text.index("Location: Odhav") > text.index("Thread Type: Full Thread")
 
 
 def test_supplier_quick_reply_ids_are_detected() -> None:
