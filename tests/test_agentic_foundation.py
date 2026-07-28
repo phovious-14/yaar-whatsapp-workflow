@@ -343,7 +343,7 @@ def test_orchestrator_parses_formatted_spec() -> None:
 def test_orchestrator_handles_user_formatted_spec_reply() -> None:
     from unittest.mock import AsyncMock, MagicMock
     from app.services.workflow_orchestrator import WorkflowOrchestrator
-    from app.models.user import User
+    from app.models.user import Buyer, User
     from app.models.conversation import Conversation
     from app.models.inquiry import Inquiry, InquiryStatus
     from app.models.product_spec import ProductSpecification
@@ -351,7 +351,12 @@ def test_orchestrator_handles_user_formatted_spec_reply() -> None:
     service = WorkflowOrchestrator()
     session = AsyncMock()
 
-    user = User(phone="919999999999")
+    user = User(phone="919999999999", name="Krishn")
+    buyer = Buyer(
+        id="buyer-1",
+        user_id="user-1",
+        metadata_json={"gps": {"latitude": 23.02, "longitude": 72.57}},
+    )
     conversation = Conversation(user_id="user-1", current_state=InquiryStatus.ready_to_route.value)
     inquiry = Inquiry(
         id="inq-123",
@@ -361,6 +366,7 @@ def test_orchestrator_handles_user_formatted_spec_reply() -> None:
     )
 
     service._get_active_inquiry = AsyncMock(return_value=inquiry)
+    service._ensure_buyer = AsyncMock(return_value=buyer)
 
     mock_row = ProductSpecification(
         category_key="fasteners",
@@ -446,7 +452,7 @@ def test_orchestrator_supplier_quote_invalid_input_loop_guard() -> None:
     from app.services.workflow_orchestrator import WorkflowOrchestrator
     from app.models.user import User, Supplier
     from app.models.conversation import Conversation
-    from app.models.inquiry import Inquiry
+    from app.models.inquiry import Inquiry, InquiryStatus
     from app.models.supplier_delivery import InquirySupplierRoute
 
     service = WorkflowOrchestrator()
@@ -461,7 +467,7 @@ def test_orchestrator_supplier_quote_invalid_input_loop_guard() -> None:
         metadata_json={"quoting_code": "YQ-ABC", "quoting_action": "price", "attempts": 2}
     )
     route = InquirySupplierRoute(inquiry_id="inq-1", supplier_id="sup-1", status="sent")
-    inquiry = Inquiry(id="inq-1", structured_json={})
+    inquiry = Inquiry(id="inq-1", status=InquiryStatus.waiting_for_quotes, structured_json={})
 
     service._ensure_supplier = AsyncMock(return_value=supplier)
     service._find_supplier_route_for_reply = AsyncMock(return_value=route)
@@ -472,7 +478,7 @@ def test_orchestrator_supplier_quote_invalid_input_loop_guard() -> None:
     result = asyncio.run(service._handle_supplier_quote_input(session, user, conversation, message))
 
     assert conversation.current_state == "registered"
-    assert "cancelled this quoting attempt" in result.response_text
+    assert "draft was discarded" in result.response_text
 
 
 def test_orchestrator_ready_to_route_invalid_spec_warning() -> None:
@@ -485,9 +491,13 @@ def test_orchestrator_ready_to_route_invalid_spec_warning() -> None:
     service = WorkflowOrchestrator()
     session = AsyncMock()
 
-    user = User(phone="919999999999")
+    user = User(phone="919999999999", name="Krishn")
     user.language = "en"
-    buyer = Buyer(id="buyer-1", user_id="user-1")
+    buyer = Buyer(
+        id="buyer-1",
+        user_id="user-1",
+        metadata_json={"gps": {"latitude": 23.02, "longitude": 72.57}},
+    )
     conversation = Conversation(user_id="user-1", current_state=InquiryStatus.ready_to_route.value)
     inquiry = Inquiry(
         id="inq-123",
@@ -546,4 +556,3 @@ def test_orchestrator_edit_inquiry_formatted_spec() -> None:
     assert inquiry.structured_json["finish"] == "zinc plated"
     assert conversation.current_state == InquiryStatus.ready_to_route.value
     assert "Finish: zinc plated" in result.response_interaction.body
-

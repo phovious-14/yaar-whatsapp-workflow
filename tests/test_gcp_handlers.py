@@ -184,7 +184,8 @@ def test_tasks_supplier_followup_success(client) -> None:
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     assert route.retry_count == 1
-    queue.assert_called_once_with(
+    assert queue.call_count == 1
+    queue.assert_any_call(
         session,
         source_message_id="task:supplier-followup:inq-1:sup-1:initial:0",
         index=0,
@@ -257,12 +258,15 @@ def test_tasks_inquiry_expiry_success(client) -> None:
     buyer = Buyer(id="buyer-1", user_id="user-b1")
     user = User(id="user-b1", phone="919777777777")
     routes_result = MagicMock()
-    routes_result.scalars.return_value.all.return_value = [route]
+    routes_result.all.return_value = [(route, Supplier(id="sup-1", user_id="user-s1"), User(id="user-s1", phone="919888888888"))]
+    quote_count_result = MagicMock()
+    quote_count_result.scalar_one.return_value = 0
     session.execute.side_effect = [
         _scalar_result(inquiry),
         routes_result,
         _scalar_result(buyer),
         _scalar_result(user),
+        quote_count_result,
     ]
     client.app.dependency_overrides[get_session] = lambda: session
 
@@ -279,16 +283,22 @@ def test_tasks_inquiry_expiry_success(client) -> None:
     assert response.json() == {"status": "ok"}
     assert inquiry.status == InquiryStatus.expired
     assert route.status == InquirySupplierRouteStatus.no_response
-    queue.assert_called_once_with(
+    assert queue.call_count == 2
+    queue.assert_any_call(
         session,
         source_message_id="task:inquiry-expiry:inq-1",
         index=0,
         to_phone="919777777777",
         kind="text",
-        body=(
-            "Your inquiry for *SS Bolts 10mm* has expired without enough supplier "
-            "quotes. You can submit a new inquiry anytime by sending your requirement."
-        ),
+        body="Your inquiry for SS Bolts 10mm expired without a usable supplier quote. You can submit a new inquiry anytime.",
+    )
+    queue.assert_any_call(
+        session,
+        source_message_id="task:inquiry-expiry:inq-1",
+        index=1,
+        to_phone="919888888888",
+        kind="text",
+        body="The quote window for inq-1 has closed. No further quote is required.",
     )
 
 

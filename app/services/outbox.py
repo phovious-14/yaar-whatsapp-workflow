@@ -157,7 +157,16 @@ async def _send_outbox_message(client: WhatsAppClient, item: OutboundMessageOutb
             )
             return await client.send_text(item.to_phone, fallback)
         if item.message_kind in {"interactive_list", "interactive_buttons"}:
-            return await client.send_text(item.to_phone, item.body_text)
+            choices = [
+                f"- {button.get('title')}: reply {button.get('id')}"
+                for button in payload.get("buttons", [])
+            ]
+            choices.extend(
+                f"- {row.get('title')}: reply {row.get('id')}"
+                for row in payload.get("rows", [])
+            )
+            fallback = item.body_text if not choices else f"{item.body_text}\n\n" + "\n".join(choices)
+            return await client.send_text(item.to_phone, fallback)
         raise
 
 

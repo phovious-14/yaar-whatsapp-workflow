@@ -122,9 +122,13 @@ async def test_orchestrator_custom_feedback_loop() -> None:
     orchestrator = WorkflowOrchestrator()
     session = AsyncMock()
     
-    user = User(phone="919999999999")
+    user = User(phone="919999999999", name="Krishn")
     user.language = "en"
-    buyer = Buyer(id="buyer-1", user_id="user-1")
+    buyer = Buyer(
+        id="buyer-1",
+        user_id="user-1",
+        metadata_json={"gps": {"latitude": 23.02, "longitude": 72.57}},
+    )
     
     # Conversation is in missing_specs, and has just completed all missing specs
     conversation = Conversation(
@@ -170,20 +174,10 @@ async def test_orchestrator_custom_feedback_loop() -> None:
             session, user, conversation, {"body_text": "M10"}
         )
         
-        # Result should ask for custom feedback spec
-        assert conversation.current_state == InquiryStatus.missing_specs.value
-        assert conversation.metadata_json["awaiting_feedback_spec"] is True
-        assert "other custom specification" in result.response_interaction.body
-        
-        # Next message supplies custom spec "finish: black oxide"
-        result2 = await orchestrator._handle_buyer_inquiry(
-            session, user, conversation, {"body_text": "finish: black oxide"}
-        )
-        
-        # Now it should proceed to confirmation
+        # Once required specs are complete, proceed directly to confirmation.
         assert conversation.current_state == InquiryStatus.ready_to_route.value
-        assert inquiry.structured_json["finish"] == "black oxide"
-        assert inquiry.metadata_json["feedback_specs"]["finish"] == "black oxide"
+        assert result.response_interaction is not None
+        assert "Please confirm before I send this to suppliers" in result.response_interaction.body
 
 
 @pytest.mark.asyncio
@@ -191,7 +185,7 @@ async def test_orchestrator_skips_feedback_spec_inbound() -> None:
     orchestrator = WorkflowOrchestrator()
     session = AsyncMock()
     
-    user = User(phone="919999999999")
+    user = User(phone="919999999999", is_active=True)
     user.language = "en"
     buyer = Buyer(id="buyer-1", user_id="user-1")
     
@@ -212,6 +206,7 @@ async def test_orchestrator_skips_feedback_spec_inbound() -> None:
     orchestrator._get_or_create_conversation = AsyncMock(return_value=conversation)
     orchestrator._ensure_buyer = AsyncMock(return_value=buyer)
     orchestrator._get_active_inquiry = AsyncMock(return_value=inquiry)
+    orchestrator._privacy_consent_required = MagicMock(return_value=False)
     
     # Send "Skip" message
     message = {

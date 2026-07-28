@@ -298,7 +298,9 @@ async def test_approve_supplier(client, mock_outbound_queue) -> None:
     mock_outbound_queue.enqueue.assert_called_once_with(
         "app.workers.tasks.send_buyer_message",
         "919222222222",
-        "Your Yaar supplier account has been approved! You are now active and will receive matching sourcing inquiries on WhatsApp."
+        "Your Yaar supplier profile is approved and active.\n\n"
+        "Starting credit balance: 0\n\n"
+        "Type inbox to view open sourcing requests, or type status to review your supplier status."
     )
 
     client.app.dependency_overrides.clear()
@@ -577,4 +579,3 @@ async def test_admin_update_credit_system_setting(client) -> None:
     mock_session.commit.assert_called_once()
     
     client.app.dependency_overrides.clear()
-

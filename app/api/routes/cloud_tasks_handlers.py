@@ -2,13 +2,14 @@
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cloud.cloud_tasks_service import CloudTasksService
 from app.core.database import get_session
 from app.core.gcp_auth import verify_gcp_oidc_token
 from app.models.inquiry import Inquiry, InquiryStatus
+from app.models.quote import Quote
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
 from app.models.user import Buyer, Supplier, User
 from app.services.outbox import deliver_pending_outbox, queue_outbox_message
@@ -20,6 +21,7 @@ ACTIVE_INQUIRY_STATUSES = (
     InquiryStatus.routed_to_suppliers,
     InquiryStatus.waiting_for_quotes,
     InquiryStatus.quote_incomplete,
+    InquiryStatus.quotes_ready,
 )
 
 
@@ -87,9 +89,11 @@ async def handle_supplier_followup(
             raise RuntimeError("Supplier user record is missing")
 
         product = (
-            inquiry.structured_json.get("product", "a product")
-            if inquiry.structured_json
-            else "a product"
+            (inquiry.metadata_json or {}).get("product_name")
+            or (inquiry.metadata_json or {}).get("product_key")
+            or (inquiry.structured_json or {}).get("product")
+            or (inquiry.structured_json or {}).get("item")
+            or "a hardware item"
         )
         queue_outbox_message(
             session,
@@ -151,15 +155,18 @@ async def handle_inquiry_expiry(
         if inquiry.status not in ACTIVE_INQUIRY_STATUSES:
             return {"status": "skipped_wrong_status"}
 
-        open_routes = (
+        open_route_rows = (
             await session.execute(
-                select(InquirySupplierRoute).where(
+                select(InquirySupplierRoute, Supplier, User)
+                .join(Supplier, Supplier.id == InquirySupplierRoute.supplier_id)
+                .join(User, User.id == Supplier.user_id)
+                .where(
                     InquirySupplierRoute.inquiry_id == inquiry_id,
                     InquirySupplierRoute.status == InquirySupplierRouteStatus.sent,
                 )
             )
-        ).scalars().all()
-        for route in open_routes:
+        ).all()
+        for route, _supplier, _supplier_user in open_route_rows:
             route.status = InquirySupplierRouteStatus.no_response
 
         buyer = (
@@ -168,11 +175,31 @@ async def handle_inquiry_expiry(
         buyer_user = (
             await session.execute(select(User).where(User.id == buyer.user_id))
         ).scalar_one_or_none() if buyer else None
+        quote_count = (
+            await session.execute(
+                select(func.count(Quote.id)).where(
+                    Quote.inquiry_id == inquiry.id,
+                    Quote.is_current.is_(True),
+                )
+            )
+        ).scalar_one()
         if buyer_user:
             product = (
-                inquiry.structured_json.get("product", "your product")
-                if inquiry.structured_json
-                else "your product"
+                (inquiry.metadata_json or {}).get("product_name")
+                or (inquiry.metadata_json or {}).get("product_key")
+                or (inquiry.structured_json or {}).get("product")
+                or (inquiry.structured_json or {}).get("item")
+                or "your hardware request"
+            )
+            buyer_body = (
+                f"Quote collection closed for {product} ({(inquiry.metadata_json or {}).get('short_code', inquiry.id)}). "
+                f"You received {quote_count} quote{'s' if quote_count != 1 else ''}. "
+                "Type inquiries to compare them."
+                if quote_count
+                else (
+                    f"Your inquiry for {product} expired without a usable supplier quote. "
+                    "You can submit a new inquiry anytime."
+                )
             )
             queue_outbox_message(
                 session,
@@ -180,14 +207,23 @@ async def handle_inquiry_expiry(
                 index=0,
                 to_phone=buyer_user.phone,
                 kind="text",
+                body=buyer_body,
+            )
+
+        for index, (_route, _supplier, supplier_user) in enumerate(open_route_rows, start=1):
+            queue_outbox_message(
+                session,
+                source_message_id=source_id,
+                index=index,
+                to_phone=supplier_user.phone,
+                kind="text",
                 body=(
-                    f"Your inquiry for *{product}* has expired without enough "
-                    "supplier quotes. You can submit a new inquiry anytime by "
-                    "sending your requirement."
+                    f"The quote window for {(inquiry.metadata_json or {}).get('short_code', inquiry.id)} "
+                    "has closed. No further quote is required."
                 ),
             )
 
-        inquiry.status = InquiryStatus.expired
+        inquiry.status = InquiryStatus.buyer_reviewing if quote_count else InquiryStatus.expired
         await session.commit()
         await deliver_pending_outbox(session, source_id)
         return {"status": "ok"}

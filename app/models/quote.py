@@ -1,4 +1,4 @@
-from sqlalchemy import ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, ForeignKey, Integer, Numeric, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -11,6 +11,7 @@ class Quote(UUIDMixin, TimestampMixin, Base):
 
     inquiry_id: Mapped[str] = mapped_column(ForeignKey("inquiries.id"), index=True)
     supplier_id: Mapped[str] = mapped_column(ForeignKey("suppliers.id"), index=True)
+    is_current: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     raw_reply: Mapped[str | None] = mapped_column(Text)
     structured_json: Mapped[dict] = mapped_column(JSONB, default=dict)
     price: Mapped[float | None] = mapped_column(Numeric(12, 2))
