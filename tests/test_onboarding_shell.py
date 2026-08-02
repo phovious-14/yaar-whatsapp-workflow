@@ -539,6 +539,12 @@ def test_confirm_quote_selection_returns_mobile_number() -> None:
     assert "Test Shop" in result.response_text
     assert "An acceptance notification has been sent to the supplier" in result.response_text
     assert mock_inquiry.status == InquiryStatus.supplier_selected
+    assert mock_inquiry.metadata_json["selected_quote_id"] == "quote-123"
+    assert mock_inquiry.metadata_json["selected_supplier_id"] == "sup-1"
+    assert mock_inquiry.metadata_json["confirmed_quote_id"] == "quote-123"
+    assert mock_inquiry.metadata_json["confirmed_supplier_id"] == "sup-1"
+    assert mock_inquiry.metadata_json["confirmed_channel"] == "whatsapp"
+    assert mock_inquiry.metadata_json["confirmed_supplier_phone"] == "919876543210"
     
     # Assert supplier acceptance message was enqueued
     assert len(result.extra_outbound_messages) == 1
@@ -546,6 +552,40 @@ def test_confirm_quote_selection_returns_mobile_number() -> None:
     assert supplier_msg.to_phone == "919876543210"
     assert "accepted by the buyer" in supplier_msg.body
     assert "Rs 500 per pc" in supplier_msg.body
+
+
+def test_confirm_quote_selection_is_idempotent_for_same_quote() -> None:
+    from app.models.user import Buyer, User, Supplier
+    
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    
+    mock_inquiry = Inquiry(
+        id="inq-123",
+        buyer_id="buyer-1",
+        status=InquiryStatus.supplier_selected,
+        metadata_json={
+            "short_code": "YQ-ABC123",
+            "selected_quote_id": "quote-123",
+            "confirmed_quote_id": "quote-123",
+        },
+    )
+    mock_quote = Quote(id="quote-123", inquiry_id="inq-123", supplier_id="sup-1", price=500, currency="Rs", unit="pc")
+    mock_supplier_user = User(phone="919876543210")
+    mock_supplier = Supplier(id="sup-1", user_id="supplier-user-1", shop_name="Test Shop")
+    
+    session.get.side_effect = [mock_quote, mock_inquiry, mock_supplier, mock_supplier_user]
+    buyer_result = MagicMock()
+    buyer_result.scalar_one_or_none.return_value = Buyer(id="buyer-1", user_id="user-1")
+    session.execute.return_value = buyer_result
+
+    user = User(id="user-1", phone="919999999999")
+    result = asyncio.run(service._confirm_quote_selection(session, user, "confirm_quote_quote-123"))
+    
+    assert result.handled is True
+    assert "already confirmed" in result.response_text
+    assert result.extra_outbound_messages is None
+    assert mock_inquiry.status == InquiryStatus.supplier_selected
 
 
 def test_contact_quote_selection_returns_mobile_number() -> None:

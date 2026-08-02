@@ -21,6 +21,7 @@ from app.agentic.quote_summarizer import (
     parsed_quote_from_dict,
 )
 from app.agentic.router_agent import MessageIntent, MessageRouterAgent, RouterAgentInput
+from app.agentic.spec_templates import build_spec_prompt
 from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatcher, SupplierMatchInput
 from app.core.config import settings
 from app.models.audit import AuditLog
@@ -1016,6 +1017,7 @@ class WorkflowOrchestrator:
                 "product_key": intake_plan.extraction.product_key,
                 "product_name": intake_plan.extraction.product_name,
                 "raw_intake_plan": intake_plan.model_dump(mode="json"),
+                "spec_prompt": build_spec_prompt(intake_plan.missing_spec_plan),
                 "gps": (buyer.metadata_json or {}).get("gps"),
             },
         )
@@ -1122,6 +1124,7 @@ class WorkflowOrchestrator:
         template = catalog.first_template(product_key) if product_key else None
         missing_plan = catalog.plan_missing_specs(template, structured) if template else None
         inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
+        self._store_inquiry_spec_prompt(inquiry, missing_plan)
 
         if missing_plan and not missing_plan.ready:
             attempts = 0
@@ -1188,6 +1191,7 @@ class WorkflowOrchestrator:
         }
         missing_plan = catalog.plan_missing_specs(template, structured)
         inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
+        self._store_inquiry_spec_prompt(inquiry, missing_plan)
         if missing_plan and not missing_plan.ready:
             inquiry.status = InquiryStatus.missing_specs
             conversation.current_state = InquiryStatus.missing_specs.value
@@ -1252,6 +1256,7 @@ class WorkflowOrchestrator:
             template = catalog.first_template(product_key) if product_key else None
             missing_plan = catalog.plan_missing_specs(template, structured) if template else None
             inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
+            self._store_inquiry_spec_prompt(inquiry, missing_plan)
 
             if missing_plan and not missing_plan.ready:
                 inquiry.status = InquiryStatus.missing_specs
@@ -1279,6 +1284,7 @@ class WorkflowOrchestrator:
             "product_key": intake_plan.extraction.product_key,
             "product_name": intake_plan.extraction.product_name,
             "raw_intake_plan": intake_plan.model_dump(mode="json"),
+            "spec_prompt": build_spec_prompt(intake_plan.missing_spec_plan),
         }
         conversation.current_state = inquiry.status.value
         conversation.metadata_json = self._conversation_metadata_from_plan(intake_plan)
@@ -1295,6 +1301,27 @@ class WorkflowOrchestrator:
         inquiry: Inquiry,
     ) -> WorkflowResult:
         # Supplier fanout creates a route row per supplier before outbound WhatsApp is queued.
+        existing_routes = (
+            await session.execute(
+                select(InquirySupplierRoute).where(InquirySupplierRoute.inquiry_id == inquiry.id)
+            )
+        ).scalars().all()
+        existing_supplier_ids = {route.supplier_id for route in existing_routes}
+        if existing_routes and inquiry.status in {
+            InquiryStatus.routed_to_suppliers,
+            InquiryStatus.waiting_for_quotes,
+            InquiryStatus.quotes_ready,
+            InquiryStatus.buyer_reviewing,
+        }:
+            inquiry.status = InquiryStatus.waiting_for_quotes if inquiry.status == InquiryStatus.routed_to_suppliers else inquiry.status
+            conversation.current_state = inquiry.status.value
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    f"{self._inquiry_code(inquiry)} is already with {len(existing_routes)} supplier"
+                    f"{'s' if len(existing_routes) != 1 else ''}. I will share quotes as they come in."
+                ),
+            )
         suppliers = await self._load_supplier_candidates(session, inquiry)
         product_key = (inquiry.metadata_json or {}).get("product_key")
         product_category = (inquiry.metadata_json or {}).get("product_category")
@@ -1323,9 +1350,13 @@ class WorkflowOrchestrator:
         conversation.current_state = InquiryStatus.waiting_for_quotes.value
         route_messages: list[OutboundMessage] = []
         supplier_by_id = {candidate.supplier_id: candidate for candidate in suppliers}
+        from app.cloud.cloud_tasks_service import CloudTasksService
+
         for match in match_result.matches:
             supplier_candidate = supplier_by_id.get(match.supplier_id)
             if not supplier_candidate or not supplier_candidate.phone:
+                continue
+            if match.supplier_id in existing_supplier_ids:
                 continue
             followup_generation = uuid4().hex
             route = InquirySupplierRoute(
@@ -1341,7 +1372,6 @@ class WorkflowOrchestrator:
                 },
             )
             session.add(route)
-            from app.cloud.cloud_tasks_service import CloudTasksService
             CloudTasksService().schedule_supplier_followup(
                 inquiry_id=inquiry.id,
                 supplier_id=match.supplier_id,
@@ -1364,6 +1394,16 @@ class WorkflowOrchestrator:
             )
 
         if not route_messages:
+            if existing_routes:
+                inquiry.status = InquiryStatus.waiting_for_quotes
+                conversation.current_state = InquiryStatus.waiting_for_quotes.value
+                return WorkflowResult(
+                    handled=True,
+                    response_text=(
+                        f"{self._inquiry_code(inquiry)} is already with {len(existing_routes)} supplier"
+                        f"{'s' if len(existing_routes) != 1 else ''}. I will share quotes as they come in."
+                    ),
+                )
             inquiry.status = InquiryStatus.human_review
             conversation.current_state = InquiryStatus.human_review.value
             return WorkflowResult(
@@ -1542,7 +1582,10 @@ class WorkflowOrchestrator:
         rows = (await session.execute(stmt)).all()
         candidates: list[SupplierCandidate] = []
         for supplier, user in rows:
-            if (supplier.metadata_json or {}).get("verification_status") != "approved":
+            supplier_metadata = supplier.metadata_json or {}
+            if supplier_metadata.get("verification_status") != "approved":
+                continue
+            if supplier_metadata.get("accepting_leads") is False:
                 continue
             if await self._active_supplier_route_count(session, supplier.id) >= 3:
                 continue
@@ -1589,7 +1632,12 @@ class WorkflowOrchestrator:
         supplier_gps = self._gps_from_metadata((supplier.metadata_json or {}).get("gps"))
         if not source_gps or not supplier_gps:
             return False
-        return self._distance_km(source_gps, supplier_gps) <= 50
+        radius = (supplier.metadata_json or {}).get("service_radius_km", 50)
+        try:
+            radius_km = max(1, min(500, int(radius)))
+        except (TypeError, ValueError):
+            radius_km = 50
+        return self._distance_km(source_gps, supplier_gps) <= radius_km
 
     async def _find_supplier_route_for_reply(
         self,
@@ -1724,7 +1772,13 @@ class WorkflowOrchestrator:
             )
         return messages
 
-    async def _confirm_quote_selection(self, session: AsyncSession, user: User, body: str) -> WorkflowResult:
+    async def _confirm_quote_selection(
+        self,
+        session: AsyncSession,
+        user: User,
+        body: str,
+        channel: str = "whatsapp",
+    ) -> WorkflowResult:
         # Buyer selects a quote to either contact or confirm.
         is_confirm = body.startswith("confirm_quote_")
         prefix = "confirm_quote_" if is_confirm else "contact_quote_"
@@ -1754,6 +1808,25 @@ class WorkflowOrchestrator:
                 ),
             )
         
+        metadata = dict(inquiry.metadata_json or {})
+        selected_quote_id = metadata.get("selected_quote_id") or metadata.get("confirmed_quote_id")
+        if inquiry.status == InquiryStatus.supplier_selected:
+            if selected_quote_id == quote.id:
+                supplier = await session.get(Supplier, quote.supplier_id)
+                supplier_user = await session.get(User, supplier.user_id) if supplier else None
+                return WorkflowResult(
+                    handled=True,
+                    response_text=(
+                        f"Quote already confirmed for {self._inquiry_code(inquiry)}.\n\n"
+                        f"Supplier: {(supplier.shop_name if supplier else 'Supplier')}\n"
+                        f"Mobile Number: {(supplier_user.phone_e164 if supplier_user else 'not available')}"
+                    ),
+                )
+            return WorkflowResult(
+                handled=True,
+                response_text=f"This inquiry {self._inquiry_code(inquiry)} already has a confirmed supplier.",
+            )
+
         if inquiry.status not in {InquiryStatus.buyer_reviewing, InquiryStatus.quotes_ready}:
             return WorkflowResult(
                 handled=True,
@@ -1781,10 +1854,15 @@ class WorkflowOrchestrator:
                 )
 
         inquiry.status = InquiryStatus.supplier_selected
-        metadata = dict(inquiry.metadata_json or {})
         metadata["accepted_quote_ids"] = [quote.id]
         metadata["selected_quote_id"] = quote.id
         metadata["selected_supplier_id"] = quote.supplier_id
+        metadata["confirmed_quote_id"] = quote.id
+        metadata["confirmed_supplier_id"] = quote.supplier_id
+        metadata["confirmed_at"] = datetime.now(UTC).isoformat()
+        metadata["confirmed_channel"] = channel
+        if supplier_user:
+            metadata["confirmed_supplier_phone"] = supplier_user.phone_e164
         inquiry.metadata_json = metadata
         from sqlalchemy.orm.attributes import flag_modified
         flag_modified(inquiry, "metadata_json")
@@ -2270,6 +2348,11 @@ class WorkflowOrchestrator:
             "question": plan.question,
             "options": plan.options,
         }
+
+    def _store_inquiry_spec_prompt(self, inquiry: Inquiry, plan) -> None:
+        metadata = dict(inquiry.metadata_json or {})
+        metadata["spec_prompt"] = build_spec_prompt(plan)
+        inquiry.metadata_json = metadata
 
     def _confirmation_response(
         self,

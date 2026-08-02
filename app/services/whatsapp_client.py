@@ -182,6 +182,76 @@ class WhatsAppClient:
         response.raise_for_status()
         return response.json()
 
+    async def send_authentication_template(
+        self,
+        to_phone: str,
+        otp: str,
+        template_name: str,
+        language: str,
+    ) -> dict:
+        # Meta authentication templates use the code in the body and copy-code button.
+        return await self.send_template(
+            to_phone,
+            template_name,
+            language,
+            [
+                {
+                    "type": "body",
+                    "parameters": [{"type": "text", "text": otp}],
+                },
+                {
+                    "type": "button",
+                    "sub_type": "url",
+                    "index": "0",
+                    "parameters": [{"type": "text", "text": otp}],
+                },
+            ],
+        )
+
+    @retry(wait=wait_exponential(min=1, max=20), stop=stop_after_attempt(3))
+    async def upsert_copy_code_authentication_template(
+        self,
+        template_name: str,
+        languages: list[str],
+        expiration_minutes: int,
+    ) -> dict:
+        # Authentication copy is preset by Meta; only security, expiry, and OTP button are configurable.
+        payload = {
+            "name": template_name,
+            "languages": languages,
+            "category": "AUTHENTICATION",
+            "components": [
+                {
+                    "type": "BODY",
+                    "add_security_recommendation": True,
+                },
+                {
+                    "type": "FOOTER",
+                    "code_expiration_minutes": expiration_minutes,
+                },
+                {
+                    "type": "BUTTONS",
+                    "buttons": [
+                        {
+                            "type": "OTP",
+                            "otp_type": "COPY_CODE",
+                        }
+                    ],
+                },
+            ],
+        }
+        client = self.get_client()
+        response = await client.post(
+            f"{self.base_url}/{settings.whatsapp_business_account_id}/upsert_message_templates",
+            headers={
+                "Authorization": f"Bearer {settings.whatsapp_access_token}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()
+
     async def download_media(self, media_id: str) -> tuple[bytes, str | None, str | None]:
         # Meta media download is two-step: resolve media URL, then download the bytes.
         headers = {"Authorization": f"Bearer {settings.whatsapp_access_token}"}

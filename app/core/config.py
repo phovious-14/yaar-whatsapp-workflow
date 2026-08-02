@@ -28,6 +28,17 @@ class Settings(BaseSettings):
     sync_database_url: str = "postgresql://yaar:yaar@localhost:5432/yaar_whatsapp"
     redis_url: str = "redis://localhost:6379/0"
     supabase_url: str = ""
+    supabase_jwt_secret: str = ""
+    mobile_auth_secret: str = "yaar-mobile-auth-secret-change-me-in-env"
+    mobile_access_token_ttl_seconds: int = 900
+    mobile_refresh_token_ttl_seconds: int = 2_592_000
+    mobile_otp_ttl_seconds: int = 300
+    mobile_otp_resend_seconds: int = 60
+    mobile_otp_max_attempts: int = 5
+    mobile_otp_template_name: str = "yaar_login_otp"
+    mobile_otp_template_language: str = "en_US"
+    mobile_otp_expiration_minutes: int = 5
+    mobile_auth_debug_otp: bool = False
     db_pool_size: int = 5
     db_max_overflow: int = 5
     db_pool_timeout_seconds: int = 15
@@ -106,6 +117,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_managed_environment(self) -> "Settings":
+        if self.mobile_otp_expiration_minutes * 60 != self.mobile_otp_ttl_seconds:
+            raise ValueError(
+                "MOBILE_OTP_EXPIRATION_MINUTES must match MOBILE_OTP_TTL_SECONDS"
+            )
         if self.app_env not in {"staging", "production"}:
             return self
 
@@ -134,6 +149,14 @@ class Settings(BaseSettings):
             raise ValueError("ADMIN_PASSWORD must be at least 16 characters in managed environments")
         if len(self.secret_key) < 32:
             raise ValueError("SECRET_KEY must be at least 32 characters in managed environments")
+        if (
+            len(self.mobile_auth_secret) < 32
+            or "change-me" in self.mobile_auth_secret
+            or "replace-" in self.mobile_auth_secret
+        ):
+            raise ValueError("MOBILE_AUTH_SECRET must be at least 32 characters in managed environments")
+        if self.mobile_auth_debug_otp:
+            raise ValueError("MOBILE_AUTH_DEBUG_OTP must be false in managed environments")
         if self.payu_enabled:
             if not self.payu_merchant_key or not self.payu_merchant_salt:
                 raise ValueError("PayU is enabled but PAYU_MERCHANT_KEY/PAYU_MERCHANT_SALT are missing")

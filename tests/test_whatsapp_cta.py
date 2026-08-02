@@ -84,3 +84,51 @@ def test_managed_outbox_preserves_cta_before_consent_buttons() -> None:
     assert cta_item.payload_json["cta_url"] == "https://www.yaar.buzz/privacy-policy"
     assert consent_item.message_kind == "interactive_buttons"
     assert consent_item.payload_json["buttons"][0]["id"] == "privacy_agree"
+
+
+def test_authentication_template_uses_meta_copy_code_schema(monkeypatch) -> None:
+    fake = FakeHttpClient()
+    monkeypatch.setattr(WhatsAppClient, "get_client", classmethod(lambda cls: fake))
+
+    asyncio.run(
+        WhatsAppClient().upsert_copy_code_authentication_template(
+            "yaar_login_otp",
+            ["en_US"],
+            5,
+        )
+    )
+
+    payload = fake.request["json"]
+    assert payload["category"] == "AUTHENTICATION"
+    assert payload["languages"] == ["en_US"]
+    assert payload["components"] == [
+        {"type": "BODY", "add_security_recommendation": True},
+        {"type": "FOOTER", "code_expiration_minutes": 5},
+        {
+            "type": "BUTTONS",
+            "buttons": [{"type": "OTP", "otp_type": "COPY_CODE"}],
+        },
+    ]
+
+
+def test_authentication_message_fills_body_and_copy_button(monkeypatch) -> None:
+    fake = FakeHttpClient()
+    monkeypatch.setattr(WhatsAppClient, "get_client", classmethod(lambda cls: fake))
+
+    asyncio.run(
+        WhatsAppClient().send_authentication_template(
+            "919999999999",
+            "123456",
+            "yaar_login_otp",
+            "en_US",
+        )
+    )
+
+    components = fake.request["json"]["template"]["components"]
+    assert components[0]["parameters"][0]["text"] == "123456"
+    assert components[1] == {
+        "type": "button",
+        "sub_type": "url",
+        "index": "0",
+        "parameters": [{"type": "text", "text": "123456"}],
+    }

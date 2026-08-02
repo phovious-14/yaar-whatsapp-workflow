@@ -1,0 +1,1006 @@
+from datetime import UTC, datetime
+from hashlib import sha1
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agentic.inquiry_extractor import InquiryExtractionInput
+from app.agentic.spec_templates import build_spec_prompt
+from app.models.inquiry import Inquiry, InquiryStatus
+from app.models.quote import Quote
+from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
+from app.models.user import Buyer, Supplier, User, UserRole
+from app.core.database import get_session
+from app.services.mobile_auth import MobileAuthError, decode_access_token
+from app.core.queue import outbound_queue
+from app.services.workflow_orchestrator import QUOTEABLE_INQUIRY_STATUSES, OutboundMessage, WorkflowOrchestrator, WorkflowResult
+
+
+router = APIRouter()
+
+
+class MobileActor(BaseModel):
+    user_id: str
+    role: Literal["buyer", "supplier", "both"] = "buyer"
+    name: str | None = None
+    phone: str | None = None
+    business_name: str | None = None
+    location: str | None = None
+    categories: list[str] = Field(default_factory=list)
+
+
+class CreateInquiryPayload(BaseModel):
+    message: str = Field(min_length=3, max_length=4000)
+    location: str | None = Field(default=None, max_length=180)
+    urgency: str | None = Field(default=None, max_length=80)
+    auto_route: bool = False
+
+
+class SubmitQuotePayload(BaseModel):
+    price: float = Field(gt=0)
+    unit: str | None = Field(default=None, max_length=40)
+    availability: str | None = Field(default=None, max_length=120)
+    delivery_time: str | None = Field(default=None, max_length=160)
+    minimum_order_qty: int | None = Field(default=None, ge=1)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class AnswerSpecPayload(BaseModel):
+    field: str = Field(min_length=1, max_length=80)
+    value: str | int | float = Field()
+
+    @field_validator("field")
+    @classmethod
+    def validate_field(cls, value: str) -> str:
+        normalized = value.strip().lower().replace(" ", "_")
+        if not normalized.replace("_", "").isalnum():
+            raise ValueError("Specification field must contain letters, numbers, or underscores")
+        return normalized
+
+
+class UpdateSpecsPayload(BaseModel):
+    specs: dict[str, str | int | float | bool | None] = Field(min_length=1, max_length=40)
+
+
+class UpdateMobileProfilePayload(BaseModel):
+    name: str | None = Field(default=None, max_length=160)
+    mobile: str | None = Field(default=None, max_length=24)
+    business_name: str | None = Field(default=None, max_length=180)
+    business_address: str | None = Field(default=None, max_length=180)
+    service_radius_km: int | None = Field(default=None, ge=1, le=500)
+    catalog: list[str] | None = Field(default=None, max_length=100)
+    expo_push_token: str | None = Field(default=None, max_length=512)
+    bio: str | None = Field(default=None, max_length=1000)
+    upi_id: str | None = Field(default=None, max_length=160)
+    gender: str | None = Field(default=None, max_length=40)
+    available_for: list[str] | None = Field(default=None, max_length=100)
+    accepting_leads: bool | None = None
+
+
+def _mobile_phone_key(external_user_id: str) -> str:
+    digest = sha1(external_user_id.encode("utf-8")).hexdigest()[:18]
+    return f"+app{digest}"
+
+
+def _inquiry_code(inquiry: Inquiry) -> str:
+    return (inquiry.metadata_json or {}).get("short_code") or f"YQ-{inquiry.id[:6].upper()}"
+
+
+def _verify_mobile_jwt(authorization: str | None) -> dict:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing bearer token")
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        return decode_access_token(token)
+    except MobileAuthError as error:
+        raise HTTPException(status_code=401, detail=str(error))
+
+
+async def _actor_from_headers(
+    authorization: str | None = Header(None),
+    x_yaar_user_id: str | None = Header(None),
+    x_yaar_role: str = Header("buyer"),
+    x_yaar_name: str | None = Header(None),
+    x_yaar_phone: str | None = Header(None),
+    x_yaar_business_name: str | None = Header(None),
+    x_yaar_location: str | None = Header(None),
+    x_yaar_categories: str | None = Header(None),
+) -> MobileActor:
+    claims = _verify_mobile_jwt(authorization)
+    token_user_id = claims.get("sub")
+    if token_user_id and x_yaar_user_id and token_user_id != x_yaar_user_id:
+        raise HTTPException(status_code=403, detail="Header user does not match bearer token")
+    resolved_user_id = token_user_id
+    token_role = claims.get("role")
+    role = token_role if token_role in {"buyer", "supplier", "both"} else "buyer"
+    categories = [part.strip() for part in (x_yaar_categories or "").split(",") if part.strip()]
+    return MobileActor(
+        user_id=resolved_user_id,
+        role=role,
+        name=x_yaar_name or claims.get("name"),
+        phone=claims.get("phone") or x_yaar_phone,
+        business_name=x_yaar_business_name,
+        location=x_yaar_location,
+        categories=categories,
+    )
+
+
+async def _get_or_create_mobile_user(session: AsyncSession, actor: MobileActor) -> User:
+    phone = actor.phone or _mobile_phone_key(actor.user_id)
+    result = await session.execute(select(User).where(User.phone == phone))
+    user = result.scalar_one_or_none()
+    if user is None:
+        user = User(
+            phone=phone,
+            name=actor.name or actor.business_name or "Yaar app user",
+            role=UserRole(actor.role),
+            privacy_consent_at=datetime.now(UTC),
+            privacy_policy_version="mobile-app",
+            privacy_consent_source="mobile",
+        )
+        session.add(user)
+        await session.flush()
+    else:
+        user.name = actor.name or user.name
+        if actor.role != "buyer" or user.role == UserRole.unknown:
+            user.role = UserRole(actor.role)
+    return user
+
+
+def _enqueue_outbound_message(outbound: OutboundMessage) -> None:
+    if outbound.location_request:
+        outbound_queue.enqueue("app.workers.tasks.send_location_request", outbound.to_phone, outbound.body)
+        return
+    if outbound.interaction:
+        interaction = outbound.interaction
+        if interaction.cta_url:
+            outbound_queue.enqueue(
+                "app.workers.tasks.send_cta_url_message",
+                outbound.to_phone,
+                interaction.body,
+                interaction.cta_label,
+                interaction.cta_url,
+            )
+            return
+        outbound_queue.enqueue(
+            "app.workers.tasks.send_interactive_message",
+            outbound.to_phone,
+            interaction.body,
+            [button.__dict__ for button in interaction.buttons or []],
+            [row.__dict__ for row in interaction.rows or []],
+            interaction.list_button_text,
+        )
+        return
+    outbound_queue.enqueue("app.workers.tasks.send_buyer_message", outbound.to_phone, outbound.body)
+
+
+def _enqueue_workflow_outbound(workflow: WorkflowResult | None) -> None:
+    for outbound in (workflow.extra_outbound_messages if workflow else None) or []:
+        _enqueue_outbound_message(outbound)
+
+
+async def _ensure_buyer(session: AsyncSession, user: User, actor: MobileActor) -> Buyer:
+    result = await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+    buyer = result.scalar_one_or_none()
+    if buyer is None:
+        buyer = Buyer(
+            user_id=user.id,
+            business_name=actor.business_name,
+            location=actor.location,
+            metadata_json={"mobile_user_id": actor.user_id, "source": "mobile_app"},
+        )
+        session.add(buyer)
+        await session.flush()
+    else:
+        buyer.business_name = actor.business_name or buyer.business_name
+        buyer.location = actor.location or buyer.location
+        buyer.metadata_json = {**(buyer.metadata_json or {}), "mobile_user_id": actor.user_id}
+    return buyer
+
+
+async def _ensure_supplier(session: AsyncSession, user: User, actor: MobileActor) -> Supplier:
+    result = await session.execute(select(Supplier).where(Supplier.user_id == user.id))
+    supplier = result.scalar_one_or_none()
+    if supplier is None:
+        supplier = Supplier(
+            user_id=user.id,
+            shop_name=actor.business_name or actor.name or "Mobile supplier",
+            location=actor.location,
+            categories=actor.categories,
+            products=[],
+            materials=[],
+            metadata_json={"mobile_user_id": actor.user_id, "source": "mobile_app"},
+        )
+        session.add(supplier)
+        await session.flush()
+    else:
+        supplier.shop_name = actor.business_name or supplier.shop_name
+        supplier.location = actor.location or supplier.location
+        if actor.categories:
+            supplier.categories = actor.categories
+        supplier.metadata_json = {**(supplier.metadata_json or {}), "mobile_user_id": actor.user_id}
+    return supplier
+
+
+def _quote_dict(quote: Quote, supplier: Supplier | None = None) -> dict:
+    return {
+        "id": quote.id,
+        "inquiry_id": quote.inquiry_id,
+        "supplier_id": quote.supplier_id,
+        "price": float(quote.price) if quote.price is not None else None,
+        "currency": quote.currency,
+        "unit": quote.unit,
+        "availability": quote.availability,
+        "delivery_time": quote.delivery_time,
+        "minimum_order_qty": quote.minimum_order_qty,
+        "notes": quote.notes,
+        "structured_json": quote.structured_json or {},
+        "created_at": quote.created_at.isoformat() if quote.created_at else None,
+        "updated_at": quote.updated_at.isoformat() if quote.updated_at else None,
+        "supplier": {
+            "id": supplier.id,
+            "business_name": supplier.shop_name,
+            "location": supplier.location,
+            "response_score": supplier.response_score,
+        } if supplier else None,
+    }
+
+
+def _spec_prompt_dict(plan, fallback_fields: list[str] | None = None) -> dict | None:
+    prompt = build_spec_prompt(plan)
+    if prompt:
+        return prompt
+
+    remaining = list(fallback_fields or [])
+    if not remaining:
+        return None
+    field = remaining[0]
+    return {
+        "field": field,
+        "label": field.replace("_", " ").title(),
+        "question": f"What {field.replace('_', ' ')} do you need?",
+        "options": [],
+        "input_type": "text",
+        "allow_custom": True,
+        "progress": {"current": 1, "total": len(remaining), "remaining": len(remaining)},
+    }
+
+
+def _inquiry_dict(
+    inquiry: Inquiry,
+    quote_count: int = 0,
+    route_status: str | None = None,
+    route_id: str | None = None,
+) -> dict:
+    return {
+        "id": inquiry.id,
+        "code": _inquiry_code(inquiry),
+        "buyer_id": inquiry.buyer_id,
+        "raw_message": inquiry.raw_message,
+        "structured_json": inquiry.structured_json or {},
+        "status": str(inquiry.status),
+        "missing_fields": inquiry.missing_fields or [],
+        "next_question": (inquiry.metadata_json or {}).get("spec_prompt"),
+        "location": inquiry.location,
+        "urgency": inquiry.urgency,
+        "expires_at": inquiry.expires_at.isoformat() if inquiry.expires_at else None,
+        "metadata_json": inquiry.metadata_json or {},
+        "quote_count": quote_count,
+        "route_id": route_id,
+        "route_status": route_status,
+        "source_channel": (inquiry.metadata_json or {}).get("source_channel", "app"),
+        "created_at": inquiry.created_at.isoformat() if inquiry.created_at else None,
+        "updated_at": inquiry.updated_at.isoformat() if inquiry.updated_at else None,
+    }
+
+
+async def _owned_buyer_inquiry(
+    session: AsyncSession,
+    actor: MobileActor,
+    inquiry_id: str,
+) -> tuple[User, Buyer, Inquiry]:
+    _require_mobile_role(actor, "buyer")
+    user = await _get_or_create_mobile_user(session, actor)
+    buyer = await _ensure_buyer(session, user, actor)
+    inquiry = await session.get(Inquiry, inquiry_id)
+    if not inquiry:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+    if inquiry.buyer_id != buyer.id:
+        raise HTTPException(status_code=403, detail="Not authorized for this inquiry")
+    return user, buyer, inquiry
+
+
+async def _refresh_spec_plan(
+    session: AsyncSession,
+    orchestrator: WorkflowOrchestrator,
+    inquiry: Inquiry,
+) -> None:
+    metadata = dict(inquiry.metadata_json or {})
+    catalog = await orchestrator.inquiry_extractor._get_catalog(session)
+    product_key = metadata.get("product_key")
+    template = catalog.first_template(product_key) if product_key else None
+    if template is None:
+        template = catalog.identify(
+            inquiry.raw_message,
+            product_key or metadata.get("product_name"),
+        )
+    if template is None and product_key:
+        from app.agentic.research_agent import HardwareResearchAgent
+
+        template = await HardwareResearchAgent().get_specification(
+            session,
+            product_key,
+            category_key=metadata.get("product_category"),
+        )
+
+    if template:
+        plan = catalog.plan_missing_specs(template, inquiry.structured_json or {})
+        inquiry.missing_fields = plan.missing_fields
+        metadata["spec_prompt"] = _spec_prompt_dict(plan)
+    else:
+        remaining = [
+            field
+            for field in (inquiry.missing_fields or [])
+            if not (inquiry.structured_json or {}).get(field)
+        ]
+        inquiry.missing_fields = remaining
+        metadata["spec_prompt"] = _spec_prompt_dict(None, remaining)
+    inquiry.metadata_json = metadata
+    inquiry.status = InquiryStatus.missing_specs if inquiry.missing_fields else InquiryStatus.ready_to_route
+
+
+def _profile_dict(
+    user: User,
+    buyer: Buyer | None,
+    supplier: Supplier | None,
+) -> dict:
+    metadata = dict((supplier or buyer).metadata_json or {}) if (supplier or buyer) else {}
+    return {
+        "id": user.id,
+        "buyer_id": buyer.id if buyer else None,
+        "supplier_id": supplier.id if supplier else None,
+        "name": user.display_name or "",
+        "mobile": user.phone_e164,
+        "account_type": "business" if supplier else "personal",
+        "business_name": supplier.shop_name if supplier else buyer.business_name if buyer else None,
+        "business_address": supplier.location if supplier else buyer.location if buyer else None,
+        "service_radius_km": metadata.get("service_radius_km", 50),
+        "catalog": supplier.categories or supplier.products or [] if supplier else [],
+        "wallet_balance": supplier.credit_balance if supplier else 0,
+        "reputation": supplier.response_score if supplier else 0,
+        "is_verified_shop": (
+            (supplier.metadata_json or {}).get("verification_status") == "approved"
+            if supplier
+            else False
+        ),
+        "expo_push_token": metadata.get("expo_push_token"),
+        "bio": metadata.get("bio"),
+        "upi_id": metadata.get("upi_id"),
+        "gender": metadata.get("gender"),
+        "available_for": metadata.get("available_for", []),
+        "accepting_leads": metadata.get("accepting_leads", True) if supplier else None,
+    }
+
+
+@router.get("/me")
+async def get_mobile_profile(
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    buyer = await _ensure_buyer(session, user, actor) if actor.role in {"buyer", "both"} else None
+    supplier = await _ensure_supplier(session, user, actor) if actor.role in {"supplier", "both"} else None
+    await session.commit()
+    return {"profile": _profile_dict(user, buyer, supplier)}
+
+
+@router.patch("/me")
+async def update_mobile_profile(
+    payload: UpdateMobileProfilePayload,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    buyer = await _ensure_buyer(session, user, actor) if actor.role in {"buyer", "both"} else None
+    supplier = await _ensure_supplier(session, user, actor) if actor.role in {"supplier", "both"} else None
+    updates = payload.model_dump(exclude_unset=True)
+    if updates.get("name"):
+        user.display_name = updates["name"].strip()
+
+    profile = supplier or buyer
+    if supplier:
+        if updates.get("business_name"):
+            supplier.shop_name = updates["business_name"].strip()
+        if updates.get("business_address"):
+            supplier.location = updates["business_address"].strip()
+        if "catalog" in updates:
+            supplier.categories = [item.strip() for item in updates["catalog"] if item.strip()]
+    elif buyer:
+        if updates.get("business_name"):
+            buyer.business_name = updates["business_name"].strip()
+        if updates.get("business_address"):
+            buyer.location = updates["business_address"].strip()
+
+    if profile:
+        metadata = dict(profile.metadata_json or {})
+        for key in {
+            "service_radius_km",
+            "expo_push_token",
+            "bio",
+            "upi_id",
+            "gender",
+            "available_for",
+            "accepting_leads",
+        }:
+            if key in updates:
+                metadata[key] = updates[key]
+        profile.metadata_json = metadata
+
+    await session.commit()
+    return {"profile": _profile_dict(user, buyer, supplier)}
+
+
+def _require_mobile_role(actor: MobileActor, role: Literal["buyer", "supplier"]) -> None:
+    if actor.role != role:
+        raise HTTPException(status_code=403, detail=f"This endpoint requires a {role} account")
+
+
+def _quote_count_subquery():
+    return (
+        select(Quote.inquiry_id, func.count(Quote.id).label("quote_count"))
+        .where(Quote.is_current.is_(True))
+        .group_by(Quote.inquiry_id)
+        .subquery()
+    )
+
+
+@router.get("/buyer/requests")
+async def mobile_buyer_requests(
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _require_mobile_role(actor, "buyer")
+    user = await _get_or_create_mobile_user(session, actor)
+    buyer = await _ensure_buyer(session, user, actor)
+    quote_counts = _quote_count_subquery()
+    rows = (
+        await session.execute(
+            select(Inquiry, func.coalesce(quote_counts.c.quote_count, 0))
+            .outerjoin(quote_counts, quote_counts.c.inquiry_id == Inquiry.id)
+            .where(Inquiry.buyer_id == buyer.id)
+            .order_by(Inquiry.created_at.desc())
+        )
+    ).all()
+    await session.commit()
+    return {"requests": [_inquiry_dict(inquiry, int(count or 0)) for inquiry, count in rows]}
+
+
+@router.get("/buyer/requests/{inquiry_id}")
+async def mobile_buyer_request_detail(
+    inquiry_id: str,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _require_mobile_role(actor, "buyer")
+    _user, _buyer, inquiry = await _owned_buyer_inquiry(session, actor, inquiry_id)
+    quote_rows = (
+        await session.execute(
+            select(Quote, Supplier)
+            .join(Supplier, Supplier.id == Quote.supplier_id)
+            .where(Quote.inquiry_id == inquiry.id, Quote.is_current.is_(True))
+            .order_by(Quote.price.asc().nulls_last(), Quote.created_at.asc())
+        )
+    ).all()
+    await session.commit()
+    return {
+        "request": _inquiry_dict(inquiry, len(quote_rows)),
+        "quotes": [_quote_dict(quote, supplier) for quote, supplier in quote_rows],
+    }
+
+
+@router.get("/supplier/leads")
+async def mobile_supplier_leads(
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _require_mobile_role(actor, "supplier")
+    user = await _get_or_create_mobile_user(session, actor)
+    supplier = await _ensure_supplier(session, user, actor)
+    quote_counts = _quote_count_subquery()
+    rows = (
+        await session.execute(
+            select(InquirySupplierRoute, Inquiry, func.coalesce(quote_counts.c.quote_count, 0))
+            .join(Inquiry, Inquiry.id == InquirySupplierRoute.inquiry_id)
+            .outerjoin(quote_counts, quote_counts.c.inquiry_id == Inquiry.id)
+            .where(InquirySupplierRoute.supplier_id == supplier.id)
+            .order_by(InquirySupplierRoute.created_at.desc())
+        )
+    ).all()
+    await session.commit()
+    return {
+        "leads": [
+            _inquiry_dict(inquiry, int(count or 0), route.status, route.id)
+            for route, inquiry, count in rows
+        ]
+    }
+
+
+@router.get("/supplier/leads/{route_id}")
+async def mobile_supplier_lead_detail(
+    route_id: str,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _require_mobile_role(actor, "supplier")
+    user = await _get_or_create_mobile_user(session, actor)
+    supplier = await _ensure_supplier(session, user, actor)
+    row = (
+        await session.execute(
+            select(InquirySupplierRoute, Inquiry)
+            .join(Inquiry, Inquiry.id == InquirySupplierRoute.inquiry_id)
+            .where(
+                InquirySupplierRoute.id == route_id,
+                InquirySupplierRoute.supplier_id == supplier.id,
+            )
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    route, inquiry = row
+    quote = (
+        await session.execute(
+            select(Quote).where(
+                Quote.inquiry_id == inquiry.id,
+                Quote.supplier_id == supplier.id,
+                Quote.is_current.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    await session.commit()
+    return {
+        "lead": _inquiry_dict(inquiry, 1 if quote else 0, route.status, route.id),
+        "quote": _quote_dict(quote, supplier) if quote else None,
+    }
+
+
+@router.get("/work")
+async def mobile_work(
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    buyer = await _ensure_buyer(session, user, actor) if actor.role == "buyer" else None
+    supplier = await _ensure_supplier(session, user, actor) if actor.role == "supplier" else None
+
+    quote_counts = (
+        select(Quote.inquiry_id, func.count(Quote.id).label("quote_count"))
+        .where(Quote.is_current.is_(True))
+        .group_by(Quote.inquiry_id)
+        .subquery()
+    )
+    buyer_rows = []
+    if buyer:
+        buyer_rows = (
+            await session.execute(
+                select(Inquiry, func.coalesce(quote_counts.c.quote_count, 0))
+                .outerjoin(quote_counts, quote_counts.c.inquiry_id == Inquiry.id)
+                .where(Inquiry.buyer_id == buyer.id)
+                .order_by(Inquiry.created_at.desc())
+            )
+        ).all()
+
+    supplier_rows = []
+    if supplier:
+        supplier_rows = (
+            await session.execute(
+                select(InquirySupplierRoute, Inquiry, func.coalesce(quote_counts.c.quote_count, 0))
+                .join(Inquiry, Inquiry.id == InquirySupplierRoute.inquiry_id)
+                .outerjoin(quote_counts, quote_counts.c.inquiry_id == Inquiry.id)
+                .where(InquirySupplierRoute.supplier_id == supplier.id)
+                .order_by(InquirySupplierRoute.created_at.desc())
+            )
+        ).all()
+
+    await session.commit()
+    return {
+        "actor": {"role": actor.role, "buyer_id": buyer.id if buyer else None, "supplier_id": supplier.id if supplier else None},
+        "buyer_work": [_inquiry_dict(inquiry, int(count or 0)) for inquiry, count in buyer_rows],
+        "supplier_work": [
+            _inquiry_dict(inquiry, int(count or 0), route.status, route.id)
+            for route, inquiry, count in supplier_rows
+        ],
+    }
+
+
+@router.post("/inquiries")
+async def create_mobile_inquiry(
+    payload: CreateInquiryPayload,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _require_mobile_role(actor, "buyer")
+    orchestrator = WorkflowOrchestrator()
+    user = await _get_or_create_mobile_user(session, actor)
+    buyer = await _ensure_buyer(session, user, actor)
+    conversation = await orchestrator._get_or_create_conversation(session, user)
+
+    intake_plan = await orchestrator.inquiry_extractor.build_intake_plan(
+        InquiryExtractionInput(raw_message=payload.message, language=user.language),
+        session=session,
+    )
+    structured = dict(intake_plan.extraction.structured_json or {})
+    structured["location"] = payload.location or structured.get("location") or buyer.location
+    if payload.urgency:
+        structured["urgency"] = payload.urgency
+    missing_fields = (
+        list(intake_plan.missing_spec_plan.missing_fields)
+        if intake_plan.missing_spec_plan
+        else [
+            field
+            for field, value in {
+                "product": intake_plan.extraction.product_name,
+                "quantity": structured.get("quantity"),
+                "location": structured.get("location"),
+            }.items()
+            if not value
+        ]
+    )
+
+    inquiry = Inquiry(
+        buyer_id=buyer.id,
+        raw_message=payload.message,
+        structured_json=structured,
+        status=InquiryStatus.ready_to_route if not missing_fields else InquiryStatus.missing_specs,
+        missing_fields=missing_fields,
+        location=structured.get("location"),
+        urgency=structured.get("urgency"),
+        expires_at=orchestrator._expiry_for(structured.get("urgency")),
+        metadata_json={
+            "short_code": orchestrator._make_short_code(user.phone_e164, payload.message),
+            "product_category": intake_plan.extraction.product_category,
+            "product_key": intake_plan.extraction.product_key,
+            "product_name": intake_plan.extraction.product_name,
+            "raw_intake_plan": intake_plan.model_dump(mode="json"),
+            "spec_prompt": _spec_prompt_dict(intake_plan.missing_spec_plan, missing_fields),
+            "source_channel": "app",
+            "mobile_user_id": actor.user_id,
+        },
+    )
+    session.add(inquiry)
+    await session.flush()
+
+    workflow = None
+    if payload.auto_route and inquiry.status == InquiryStatus.ready_to_route:
+        conversation.active_inquiry_id = inquiry.id
+        workflow = await orchestrator._route_ready_inquiry(session, user, conversation, inquiry)
+
+    await session.commit()
+    _enqueue_workflow_outbound(workflow)
+    return {
+        "inquiry": _inquiry_dict(inquiry),
+        "workflow": {
+            "handled": workflow.handled,
+            "message": workflow.response_text,
+            "outbound_count": len(workflow.extra_outbound_messages or []),
+        } if workflow else None,
+    }
+
+
+@router.get("/inquiries/{inquiry_id}")
+async def get_mobile_inquiry(
+    inquiry_id: str,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    buyer = await _ensure_buyer(session, user, actor) if actor.role == "buyer" else None
+    supplier = await _ensure_supplier(session, user, actor) if actor.role == "supplier" else None
+
+    inquiry = await session.get(Inquiry, inquiry_id)
+    if not inquiry:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+
+    supplier_route = None
+    if supplier:
+        supplier_route = (
+            await session.execute(
+                select(InquirySupplierRoute).where(
+                    InquirySupplierRoute.inquiry_id == inquiry.id,
+                    InquirySupplierRoute.supplier_id == supplier.id,
+                )
+            )
+        ).scalar_one_or_none()
+    if not buyer and not supplier:
+        raise HTTPException(status_code=403, detail="Not authorized for this inquiry")
+    if (not buyer or inquiry.buyer_id != buyer.id) and supplier_route is None:
+        raise HTTPException(status_code=403, detail="Not authorized for this inquiry")
+
+    quote_filters = [Quote.inquiry_id == inquiry.id, Quote.is_current.is_(True)]
+    if (not buyer or inquiry.buyer_id != buyer.id) and supplier:
+        quote_filters.append(Quote.supplier_id == supplier.id)
+
+    quote_rows = (
+        await session.execute(
+            select(Quote, Supplier)
+            .join(Supplier, Supplier.id == Quote.supplier_id)
+            .where(*quote_filters)
+            .order_by(Quote.price.asc().nulls_last(), Quote.created_at.asc())
+        )
+    ).all()
+    await session.commit()
+    return {
+        "inquiry": _inquiry_dict(
+            inquiry,
+            len(quote_rows),
+            supplier_route.status if supplier_route else None,
+            supplier_route.id if supplier_route else None,
+        ),
+        "quotes": [_quote_dict(quote, quote_supplier) for quote, quote_supplier in quote_rows],
+    }
+
+
+@router.post("/inquiries/{inquiry_id}/specs/answer")
+async def answer_mobile_inquiry_spec(
+    inquiry_id: str,
+    payload: AnswerSpecPayload,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _user, _buyer, inquiry = await _owned_buyer_inquiry(session, actor, inquiry_id)
+    if inquiry.status not in {
+        InquiryStatus.draft_inquiry,
+        InquiryStatus.missing_specs,
+        InquiryStatus.ready_to_route,
+        InquiryStatus.human_review,
+    }:
+        raise HTTPException(status_code=409, detail="Specifications cannot be changed after routing")
+
+    value = payload.value.strip() if isinstance(payload.value, str) else payload.value
+    if value == "":
+        raise HTTPException(status_code=422, detail="Specification value is required")
+
+    current_prompt = (inquiry.metadata_json or {}).get("spec_prompt") or {}
+    current_field = current_prompt.get("field")
+    if current_field and payload.field != current_field:
+        raise HTTPException(status_code=409, detail="This specification question has changed. Refresh and try again.")
+
+    structured = dict(inquiry.structured_json or {})
+    structured[payload.field] = value
+    inquiry.structured_json = structured
+    metadata = dict(inquiry.metadata_json or {})
+    if payload.field == "product":
+        product_name = str(value).strip()
+        metadata["product_name"] = product_name
+        metadata["product_key"] = "".join(
+            character for character in product_name.lower().replace(" ", "_")
+            if character.isalnum() or character == "_"
+        )
+    inquiry.metadata_json = metadata
+
+    orchestrator = WorkflowOrchestrator()
+    await _refresh_spec_plan(session, orchestrator, inquiry)
+    inquiry.location = str(structured.get("location") or inquiry.location or "") or None
+    inquiry.urgency = str(structured.get("urgency") or inquiry.urgency or "") or None
+    await session.commit()
+    return {"inquiry": _inquiry_dict(inquiry)}
+
+
+@router.patch("/inquiries/{inquiry_id}/specs")
+async def update_mobile_inquiry_specs(
+    inquiry_id: str,
+    payload: UpdateSpecsPayload,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _user, _buyer, inquiry = await _owned_buyer_inquiry(session, actor, inquiry_id)
+    if inquiry.status not in {
+        InquiryStatus.draft_inquiry,
+        InquiryStatus.missing_specs,
+        InquiryStatus.ready_to_route,
+        InquiryStatus.human_review,
+    }:
+        raise HTTPException(status_code=409, detail="Specifications cannot be changed after routing")
+
+    structured = dict(inquiry.structured_json or {})
+    for raw_key, value in payload.specs.items():
+        key = raw_key.strip().lower().replace(" ", "_")
+        if not key or not key.replace("_", "").isalnum():
+            raise HTTPException(status_code=422, detail=f"Invalid specification field: {raw_key}")
+        if value is None or (isinstance(value, str) and not value.strip()):
+            structured.pop(key, None)
+        else:
+            structured[key] = value.strip() if isinstance(value, str) else value
+    inquiry.structured_json = structured
+
+    orchestrator = WorkflowOrchestrator()
+    await _refresh_spec_plan(session, orchestrator, inquiry)
+    inquiry.location = str(structured.get("location") or inquiry.location or "") or None
+    inquiry.urgency = str(structured.get("urgency") or inquiry.urgency or "") or None
+    await session.commit()
+    return {"inquiry": _inquiry_dict(inquiry)}
+
+
+@router.post("/inquiries/{inquiry_id}/approve")
+async def approve_mobile_inquiry(
+    inquiry_id: str,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user, _buyer, inquiry = await _owned_buyer_inquiry(session, actor, inquiry_id)
+    if inquiry.status not in {
+        InquiryStatus.draft_inquiry,
+        InquiryStatus.missing_specs,
+        InquiryStatus.ready_to_route,
+        InquiryStatus.human_review,
+    }:
+        raise HTTPException(status_code=409, detail="This request has already been routed")
+
+    orchestrator = WorkflowOrchestrator()
+    await _refresh_spec_plan(session, orchestrator, inquiry)
+    if inquiry.missing_fields:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Answer the remaining specification: {inquiry.missing_fields[0]}",
+        )
+
+    inquiry.status = InquiryStatus.ready_to_route
+    conversation = await orchestrator._get_or_create_conversation(session, user)
+    conversation.active_inquiry_id = inquiry.id
+    workflow = await orchestrator._route_ready_inquiry(session, user, conversation, inquiry)
+    await session.commit()
+    _enqueue_workflow_outbound(workflow)
+    return {
+        "inquiry": _inquiry_dict(inquiry),
+        "workflow": {
+            "handled": workflow.handled,
+            "message": workflow.response_text,
+            "outbound_count": len(workflow.extra_outbound_messages or []),
+        },
+    }
+
+
+@router.post("/inquiries/{inquiry_id}/quote")
+async def submit_mobile_quote(
+    inquiry_id: str,
+    payload: SubmitQuotePayload,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _require_mobile_role(actor, "supplier")
+    user = await _get_or_create_mobile_user(session, actor)
+    supplier = await _ensure_supplier(session, user, actor)
+    inquiry = await session.get(Inquiry, inquiry_id, with_for_update=True)
+    if not inquiry:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+    if inquiry.status not in QUOTEABLE_INQUIRY_STATUSES:
+        raise HTTPException(status_code=409, detail="This inquiry is no longer accepting quotes")
+
+    route = (
+        await session.execute(
+            select(InquirySupplierRoute)
+            .where(
+                InquirySupplierRoute.inquiry_id == inquiry.id,
+                InquirySupplierRoute.supplier_id == supplier.id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if route is None:
+        raise HTTPException(status_code=403, detail="This inquiry is not routed to this supplier")
+    if route.status in {InquirySupplierRouteStatus.declined}:
+        raise HTTPException(status_code=409, detail="This lead has already been declined")
+
+    existing = (
+        await session.execute(
+            select(Quote)
+            .where(Quote.inquiry_id == inquiry.id, Quote.supplier_id == supplier.id, Quote.is_current.is_(True))
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    quote = existing or Quote(inquiry_id=inquiry.id, supplier_id=supplier.id, is_current=True)
+    quote.raw_reply = payload.notes
+    quote.structured_json = payload.model_dump(mode="json")
+    quote.price = payload.price
+    quote.currency = "INR"
+    quote.unit = payload.unit
+    quote.availability = payload.availability
+    quote.delivery_time = payload.delivery_time
+    quote.minimum_order_qty = payload.minimum_order_qty
+    quote.notes = payload.notes
+    if not existing:
+        session.add(quote)
+
+    route.status = InquirySupplierRouteStatus.replied
+    route.replied_at = datetime.now(UTC)
+    inquiry.status = InquiryStatus.quotes_ready
+    await session.flush()
+    workflow = None
+    buyer_phone = await (
+        session.execute(
+            select(User.phone)
+            .join(Buyer, Buyer.user_id == User.id)
+            .where(Buyer.id == inquiry.buyer_id)
+        )
+    )
+    buyer_phone_value = buyer_phone.scalar_one_or_none()
+    if buyer_phone_value:
+        orchestrator = WorkflowOrchestrator()
+        workflow = WorkflowResult(
+            handled=True,
+            extra_outbound_messages=[
+                orchestrator._buyer_new_quote_message(inquiry, quote, buyer_phone_value),
+            ],
+        )
+    await session.commit()
+    _enqueue_workflow_outbound(workflow)
+    return {"quote": _quote_dict(quote, supplier), "inquiry": _inquiry_dict(inquiry)}
+
+
+@router.post("/quotes/{quote_id}/confirm")
+async def confirm_mobile_quote(
+    quote_id: str,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _require_mobile_role(actor, "buyer")
+    user = await _get_or_create_mobile_user(session, actor)
+    buyer = await _ensure_buyer(session, user, actor)
+    row = (
+        await session.execute(
+            select(Quote, Inquiry, Supplier)
+            .join(Inquiry, Inquiry.id == Quote.inquiry_id)
+            .join(Supplier, Supplier.id == Quote.supplier_id)
+            .where(Quote.id == quote_id, Quote.is_current.is_(True))
+            .with_for_update()
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Quote not found")
+    quote, inquiry, supplier = row
+    if inquiry.buyer_id != buyer.id:
+        raise HTTPException(status_code=403, detail="Not authorized to confirm this quote")
+
+    metadata = dict(inquiry.metadata_json or {})
+    selected_quote_id = metadata.get("selected_quote_id") or metadata.get("confirmed_quote_id")
+    if inquiry.status == InquiryStatus.supplier_selected:
+        if selected_quote_id == quote.id:
+            return {"inquiry": _inquiry_dict(inquiry), "quote": _quote_dict(quote, supplier), "idempotent": True}
+        raise HTTPException(status_code=409, detail="Another supplier is already confirmed for this inquiry")
+    if inquiry.status not in {InquiryStatus.buyer_reviewing, InquiryStatus.quotes_ready}:
+        raise HTTPException(status_code=409, detail="This inquiry is no longer in review")
+
+    workflow = await WorkflowOrchestrator()._confirm_quote_selection(session, user, f"confirm_quote_{quote.id}", channel="app")
+    if inquiry.status != InquiryStatus.supplier_selected:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail=workflow.response_text or "Could not confirm this quote")
+    await session.commit()
+    _enqueue_workflow_outbound(workflow)
+    return {"inquiry": _inquiry_dict(inquiry), "quote": _quote_dict(quote, supplier)}
+
+
+@router.post("/routes/{route_id}/decline")
+async def decline_mobile_route(
+    route_id: str,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _require_mobile_role(actor, "supplier")
+    user = await _get_or_create_mobile_user(session, actor)
+    supplier = await _ensure_supplier(session, user, actor)
+    route = await session.get(InquirySupplierRoute, route_id, with_for_update=True)
+    if not route:
+        raise HTTPException(status_code=404, detail="Route not found")
+    if route.supplier_id != supplier.id:
+        raise HTTPException(status_code=403, detail="Not authorized for this route")
+    inquiry = await session.get(Inquiry, route.inquiry_id)
+    if inquiry and inquiry.status not in QUOTEABLE_INQUIRY_STATUSES:
+        raise HTTPException(status_code=409, detail="This inquiry is no longer accepting supplier responses")
+    if route.status == InquirySupplierRouteStatus.replied:
+        raise HTTPException(status_code=409, detail="A submitted quote cannot be declined")
+    route.status = InquirySupplierRouteStatus.declined
+    route.replied_at = datetime.now(UTC)
+    await session.commit()
+    return {"route_id": route.id, "status": route.status}
