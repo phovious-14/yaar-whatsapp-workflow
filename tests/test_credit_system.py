@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from app.services.workflow_orchestrator import WorkflowOrchestrator, WorkflowResult
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.quote import Quote
-from app.models.user import User, Supplier, UserRole
+from app.models.user import Buyer, User, Supplier, UserRole
 from app.models.credit import (
     SupplierCreditTransaction,
     SupplierPaymentTransaction,
@@ -69,7 +69,8 @@ def test_show_credit_options() -> None:
     result = asyncio.run(orchestrator._show_credit_options(session, user, conversation))
     assert result.handled is True
     assert result.response_interaction is not None
-    assert "Your current balance: **10 Credits**" in result.response_interaction.body
+    assert "Current balance: 10 credits" in result.response_interaction.body
+    assert "quote draft you started will remain saved" in result.response_interaction.body
     assert len(result.response_interaction.buttons) == 3
 
 
@@ -88,8 +89,8 @@ def test_process_credit_purchase_selection() -> None:
 
     result = asyncio.run(orchestrator._process_credit_purchase_selection(session, user, conversation, "buy_pack_100"))
     assert result.handled is True
-    assert "100 Credits" in result.response_text
-    assert "Rs. 900" in result.response_text
+    assert "100 credits" in result.response_text
+    assert "Rs 900" in result.response_text
     assert "/payu/checkout" in result.response_text
 
     session.add.assert_called_once()
@@ -105,7 +106,12 @@ def test_quote_submission_blocked_by_insufficient_credits() -> None:
     session = AsyncMock()
     user = User(id="user-123", phone="919999999999", role=UserRole.supplier, language="en")
     conversation = MagicMock()
-    conversation.metadata_json = {"quoting_code": "YQ-12345", "quoting_action": "ready"}
+    conversation.current_state = "quoting_price_YQ-12345"
+    conversation.metadata_json = {
+        "quoting_code": "YQ-12345",
+        "quoting_action": "ready",
+        "price_basis": "unit",
+    }
 
     mock_supplier = Supplier(id="sup-123", user_id="user-123", credit_balance=1)
 
@@ -115,22 +121,40 @@ def test_quote_submission_blocked_by_insufficient_credits() -> None:
     mock_route.inquiry_id = "inq-123"
     orchestrator._find_supplier_route_for_reply = AsyncMock(return_value=mock_route)
 
-    mock_inquiry = Inquiry(id="inq-123", structured_json={"quantity": 500})
+    mock_inquiry = Inquiry(
+        id="inq-123",
+        status=InquiryStatus.waiting_for_quotes,
+        structured_json={"quantity": 500},
+    )
     session.get.return_value = mock_inquiry
 
-    from app.agentic.quote_parser import QuoteResponseType
-    mock_parser_out = MagicMock()
-    mock_parser_out.response_type = QuoteResponseType.quote
-    mock_parser_out.price = 50.0
-    mock_parser_out.currency = "INR"
+    from app.agentic.quote_parser import (
+        QuoteAvailability,
+        QuoteResponseType,
+        SupplierQuoteParseOutput,
+    )
+    mock_parser_out = SupplierQuoteParseOutput(
+        response_type=QuoteResponseType.quote,
+        price=50.0,
+        currency="INR",
+        unit="piece",
+        availability=QuoteAvailability.in_stock,
+        eta_text="today",
+        minimum_order_qty=50,
+        confidence=0.95,
+    )
     orchestrator.quote_parser.parse = AsyncMock(return_value=mock_parser_out)
+    orchestrator.is_credit_system_enabled = AsyncMock(return_value=True)
 
     message = {"body_text": "50"}
     result = asyncio.run(orchestrator._handle_supplier_quote_input(session, user, conversation, message))
 
     assert result.handled is True
-    assert "Insufficient Credits" in result.response_text
-    assert "This quote requires **4 Credits**" in result.response_text
+    assert result.response_interaction is not None
+    assert "Credit cost on buyer acceptance: 4 (balance: 1)" in result.response_interaction.body
+    assert result.response_interaction.rows[0].id == "buy_credits"
+    assert result.response_interaction.rows[1].id.startswith("quote_edit_")
+    assert result.response_interaction.rows[2].id.startswith("quote_cancel_")
 
 
 def test_quote_confirmation_deducts_credits() -> None:
@@ -140,16 +164,25 @@ def test_quote_confirmation_deducts_credits() -> None:
     user = User(id="buyer-123", phone="918888888888", role=UserRole.buyer, language="en")
 
     mock_quote = Quote(id="quote-123", inquiry_id="inq-123", supplier_id="sup-123", price=1000.0, structured_json={})
-    mock_inquiry = Inquiry(id="inq-123", status=InquiryStatus.quotes_ready, structured_json={"quantity": 1})
+    mock_inquiry = Inquiry(
+        id="inq-123",
+        buyer_id="buyer-profile-123",
+        status=InquiryStatus.quotes_ready,
+        structured_json={"quantity": 1},
+    )
     mock_supplier = Supplier(id="sup-123", user_id="user-sup", credit_balance=5)
     mock_supplier_user = User(id="user-sup", phone="919999999999", role=UserRole.supplier)
 
-    session.get.side_effect = lambda model, obj_id: {
+    session.get.side_effect = lambda model, obj_id, **kwargs: {
         Quote: mock_quote,
         Inquiry: mock_inquiry,
         Supplier: mock_supplier,
         User: mock_supplier_user
     }.get(model)
+    buyer_result = MagicMock()
+    buyer_result.scalar_one_or_none.return_value = Buyer(id="buyer-profile-123", user_id=user.id)
+    session.execute.return_value = buyer_result
+    orchestrator.is_credit_system_enabled = AsyncMock(return_value=True)
 
     result = asyncio.run(orchestrator._confirm_quote_selection(session, user, "confirm_quote_quote-123"))
 
@@ -284,11 +317,16 @@ def test_credit_system_disabled_bypasses_deduction() -> None:
     user = User(id="buyer-123", phone="918888888888", role=UserRole.buyer, language="en")
 
     mock_quote = Quote(id="quote-123", inquiry_id="inq-123", supplier_id="sup-123", price=1000.0, structured_json={})
-    mock_inquiry = Inquiry(id="inq-123", status=InquiryStatus.quotes_ready, structured_json={"quantity": 1})
+    mock_inquiry = Inquiry(
+        id="inq-123",
+        buyer_id="buyer-profile-123",
+        status=InquiryStatus.quotes_ready,
+        structured_json={"quantity": 1},
+    )
     mock_supplier = Supplier(id="sup-123", user_id="user-sup", credit_balance=5)
     mock_supplier_user = User(id="user-sup", phone="919999999999", role=UserRole.supplier)
 
-    session.get.side_effect = lambda model, obj_id: {
+    session.get.side_effect = lambda model, obj_id, **kwargs: {
         Quote: mock_quote,
         Inquiry: mock_inquiry,
         Supplier: mock_supplier,
@@ -297,6 +335,9 @@ def test_credit_system_disabled_bypasses_deduction() -> None:
 
     # Mock is_credit_system_enabled to return False
     orchestrator.is_credit_system_enabled = AsyncMock(return_value=False)
+    buyer_result = MagicMock()
+    buyer_result.scalar_one_or_none.return_value = Buyer(id="buyer-profile-123", user_id=user.id)
+    session.execute.return_value = buyer_result
 
     result = asyncio.run(orchestrator._confirm_quote_selection(session, user, "confirm_quote_quote-123"))
 

@@ -35,7 +35,31 @@ class MissingSpecPlan(BaseModel):
     next_label: str | None = None
     question: str | None = None
     options: list[str] = Field(default_factory=list)
+    total_fields: int = 0
     ready: bool
+
+
+def build_spec_prompt(plan: MissingSpecPlan | None) -> dict[str, Any] | None:
+    """Serialize the shared buyer question used by every channel."""
+    if not plan or plan.ready or not plan.next_field:
+        return None
+
+    total = max(plan.total_fields, len(plan.missing_fields), 1)
+    answered = max(total - len(plan.missing_fields), 0)
+    shared_options = [str(option)[:24] for option in plan.options]
+    return {
+        "field": plan.next_field,
+        "label": plan.next_label or plan.next_field.replace("_", " ").title(),
+        "question": plan.question or f"What {plan.next_field.replace('_', ' ')} do you need?",
+        "options": shared_options,
+        "input_type": "single_select" if shared_options else "text",
+        "allow_custom": True,
+        "progress": {
+            "current": min(answered + 1, total),
+            "total": total,
+            "remaining": len(plan.missing_fields),
+        },
+    }
 
 
 class ProductSpecCatalog:
@@ -82,6 +106,7 @@ class ProductSpecCatalog:
             next_label=field.label if field else None,
             question=field.question if field else None,
             options=field.options[:10] if field else [],
+            total_fields=len(template.required_fields),
             ready=not missing,
         )
 

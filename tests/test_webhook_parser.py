@@ -33,6 +33,24 @@ def test_parse_whatsapp_messages() -> None:
     assert messages[0]["body_text"].startswith("Need M8")
 
 
+def test_parse_whatsapp_messages_removes_leading_plus() -> None:
+    payload = {
+        "entry": [{
+            "changes": [{
+                "value": {
+                    "contacts": [{"wa_id": "+919999999999", "profile": {"name": "Buyer"}}],
+                    "messages": [{"id": "wamid.plus", "from": "+919999999999", "type": "text", "text": {"body": "Need bolts"}}],
+                }
+            }]
+        }]
+    }
+
+    message = parse_whatsapp_messages(payload)[0]
+
+    assert message["from_phone"] == "919999999999"
+    assert message["display_name"] == "Buyer"
+
+
 def test_staging_payload_filter_separates_test_numbers(monkeypatch) -> None:
     monkeypatch.setattr(settings, "staging_test_numbers", "919974628189")
     payload = {

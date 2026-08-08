@@ -14,6 +14,7 @@ class ParsedSupplierQuote(BaseModel):
     supplier_label: str | None = None
     response_type: QuoteResponseType = QuoteResponseType.quote
     price: float | None = Field(default=None, ge=0)
+    price_basis: str | None = None
     currency: str = "INR"
     unit: str | None = None
     availability: QuoteAvailability = QuoteAvailability.unknown
@@ -93,13 +94,21 @@ class BuyerQuoteSummarizerAgent:
         rejected_count = sum(1 for quote in request.quotes if quote.response_type == QuoteResponseType.reject)
         no_stock_count = sum(1 for quote in request.quotes if quote.response_type == QuoteResponseType.no_stock)
 
-        ranked_quotes = sorted(usable_quotes, key=self._sort_key)
+        prices_comparable = self._prices_comparable(usable_quotes)
+        ranked_quotes = sorted(
+            usable_quotes,
+            key=self._sort_key if prices_comparable else self._non_price_sort_key,
+        )
         options = [
             self._build_option(index, quote, request.include_supplier_identity)
             for index, quote in enumerate(ranked_quotes[: request.max_options], start=1)
         ]
 
-        cheapest_option = self._find_cheapest(options, ranked_quotes[: request.max_options])
+        cheapest_option = (
+            self._find_cheapest(options, ranked_quotes[: request.max_options])
+            if prices_comparable
+            else None
+        )
         fastest_option = self._find_fastest(options, ranked_quotes[: request.max_options])
         available_count = sum(1 for quote in ranked_quotes if quote.availability in {QuoteAvailability.in_stock, QuoteAvailability.available})
 
@@ -163,6 +172,18 @@ class BuyerQuoteSummarizerAgent:
         eta = quote.eta_hours if quote.eta_hours is not None else 10**6
         return (price, eta, -quote.confidence)
 
+    def _non_price_sort_key(self, quote: ParsedSupplierQuote) -> tuple[int, float]:
+        eta = quote.eta_hours if quote.eta_hours is not None else 10**6
+        return (eta, -quote.confidence)
+
+    def _prices_comparable(self, quotes: list[ParsedSupplierQuote]) -> bool:
+        priced = [quote for quote in quotes if quote.price is not None]
+        if len(priced) < 2:
+            return bool(priced)
+        bases = {quote.price_basis or ("unit" if quote.unit else None) for quote in priced}
+        units = {(quote.unit or "").lower() for quote in priced}
+        return None not in bases and len(bases) == 1 and len(units) == 1
+
     def _find_cheapest(self, options: list[BuyerQuoteOption], quotes: list[ParsedSupplierQuote]) -> int | None:
         priced = [(option.option_number, quote.price) for option, quote in zip(options, quotes) if quote.price is not None]
         if not priced:
@@ -178,7 +199,10 @@ class BuyerQuoteSummarizerAgent:
     def _price_text(self, quote: ParsedSupplierQuote) -> str:
         if quote.price is None:
             return "TBD"
-        unit = f"/{quote.unit}" if quote.unit else ""
+        effective_basis = quote.price_basis or ("unit" if quote.unit else None)
+        if effective_basis == "total":
+            return f"{quote.currency} {quote.price:g} total"
+        unit = f"/{quote.unit or 'unit'}"
         return f"{quote.currency} {quote.price:g}{unit}"
 
     def _stock_text(self, quote: ParsedSupplierQuote) -> str:
@@ -257,5 +281,6 @@ def parsed_quote_from_dict(data: dict[str, Any], quote_id: str, supplier_id: str
         eta_hours=data.get("eta_hours"),
         minimum_order_qty=data.get("minimum_order_qty"),
         notes=data.get("notes"),
+        price_basis=data.get("price_basis"),
         confidence=data.get("confidence", 0.0),
     )

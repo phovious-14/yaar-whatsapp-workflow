@@ -2,22 +2,29 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha1
-from math import asin, cos, radians, sin, sqrt
+from math import asin, ceil, cos, radians, sin, sqrt
 from uuid import uuid4
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agentic.inquiry_extractor import InquiryExtractionInput, InquiryExtractorAgent, InquiryIntakePlan
-from app.agentic.quote_parser import QuoteResponseType, SupplierQuoteParseInput, SupplierQuoteParserAgent
+from app.agentic.quote_parser import (
+    QuoteResponseType,
+    SupplierQuoteParseInput,
+    SupplierQuoteParseOutput,
+    SupplierQuoteParserAgent,
+)
 from app.agentic.quote_summarizer import (
     BuyerQuoteSummaryInput,
     BuyerQuoteSummarizerAgent,
     parsed_quote_from_dict,
 )
 from app.agentic.router_agent import MessageIntent, MessageRouterAgent, RouterAgentInput
+from app.agentic.spec_templates import build_spec_prompt
 from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatcher, SupplierMatchInput
 from app.core.config import settings
+from app.core.phone import normalize_phone, phone_lookup_values
 from app.models.audit import AuditLog
 from app.models.conversation import Conversation
 from app.models.inquiry import Inquiry, InquiryStatus
@@ -26,8 +33,16 @@ from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRo
 from app.models.credit import SupplierCreditTransaction, CreditTransactionType, SupplierPaymentTransaction, PaymentStatus
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.schemas.interaction import ListRow, OutboundInteraction, ReplyButton
+from app.services.inquiry_reorder import REORDERABLE_INQUIRY_STATUSES, create_reorder_draft
+from app.services.mobile_push import MobilePushMessage
 import structlog
 logger = structlog.get_logger(__name__)
+
+QUOTEABLE_INQUIRY_STATUSES = {
+    InquiryStatus.waiting_for_quotes,
+    InquiryStatus.quote_incomplete,
+    InquiryStatus.quotes_ready,
+}
 
 
 @dataclass(frozen=True)
@@ -47,6 +62,7 @@ class WorkflowResult:
     response_interaction: OutboundInteraction | None = None
     response_location_request: str | None = None
     extra_outbound_messages: list[OutboundMessage] | None = None
+    mobile_push_messages: list[MobilePushMessage] | None = None
 
 
 class WorkflowOrchestrator:
@@ -76,26 +92,11 @@ class WorkflowOrchestrator:
             if setting is not None:
                 return setting.value.lower() == "true"
         except Exception:
-            pass
-        return True
+            logger.exception("credit_system_setting_lookup_failed")
+        return False
 
     async def handle_inbound_message(self, session: AsyncSession, message: dict) -> WorkflowResult:
         # Every inbound WhatsApp event is normalized before business logic sees it.
-        
-        # If the user sent an image, extract specifications from it via Tesseract OCR
-        media = message.get("media")
-        if media and media.get("type") == "image":
-            ocr_text = await self._process_image_ocr(media["id"])
-            if ocr_text:
-                caption = media.get("caption") or ""
-                body_text = f"{caption}\n\n[OCR Text]:\n{ocr_text}".strip()
-                message["body_text"] = body_text
-        elif media and media.get("type") in {"voice", "audio"}:
-            transcription = await self._process_audio_transcription(media["id"], media.get("mime_type"))
-            if transcription:
-                caption = media.get("caption") or ""
-                body_text = f"{caption}\n\n[Transcription]:\n{transcription}".strip() if caption else transcription
-                message["body_text"] = body_text
 
         user = await self._get_or_create_user(session, message)
         conversation = await self._get_or_create_conversation(session, user)
@@ -105,22 +106,111 @@ class WorkflowOrchestrator:
         if body in {"env", "environment"}:
             return self._environment_status()
 
+        if body in {"privacy", "privacy_policy", "view_privacy"}:
+            if self._privacy_consent_required(user):
+                return self._privacy_consent_prompt(user)
+            return self._privacy_policy_status(user)
+
+        # New users must consent before profile creation, OCR, transcription, or routing.
+        if self._privacy_consent_required(user):
+            if body in {"privacy_agree", "agree", "agree_continue", "agree & continue", "i agree"}:
+                return await self._accept_privacy_consent(session, user, conversation, message)
+            if body in {"privacy_not_now", "not now", "decline"}:
+                metadata = dict(conversation.metadata_json or {})
+                metadata.pop("pending_registration_body", None)
+                conversation.metadata_json = metadata
+                return WorkflowResult(
+                    handled=True,
+                    response_text=(
+                        "Registration paused. Yaar has not created a buyer or supplier profile.\n\n"
+                        f"Review the Privacy Policy anytime: {settings.privacy_policy_url}\n\n"
+                        "Send hi when you are ready to continue."
+                    ),
+                )
+            if body and not self._is_greeting(body):
+                metadata = dict(conversation.metadata_json or {})
+                metadata["pending_registration_body"] = body
+                conversation.metadata_json = metadata
+            return self._privacy_consent_prompt(user)
+
+        if not user.is_active:
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "Your Yaar account is currently inactive. You cannot create inquiries or submit quotes. "
+                    "Please contact Yaar support if you believe this is a mistake."
+                ),
+            )
+
+        # Consent is established before media is sent to OCR or transcription services.
+        media = message.get("media")
+        if media and media.get("type") == "image":
+            ocr_text = await self._process_image_ocr(media["id"])
+            if ocr_text:
+                caption = media.get("caption") or ""
+                body_text = f"{caption}\n\n[OCR Text]:\n{ocr_text}".strip()
+                message["body_text"] = body_text
+            elif not (media.get("caption") or "").strip():
+                return WorkflowResult(
+                    handled=True,
+                    response_text=(
+                        "I could not read that image clearly. Please resend a sharper image or type the "
+                        "item, specifications, and quantity."
+                    ),
+                )
+        elif media and media.get("type") in {"voice", "audio"}:
+            transcription = await self._process_audio_transcription(media["id"], media.get("mime_type"))
+            if transcription:
+                caption = media.get("caption") or ""
+                body_text = f"{caption}\n\n[Transcription]:\n{transcription}".strip() if caption else transcription
+                message["body_text"] = body_text
+            else:
+                return WorkflowResult(
+                    handled=True,
+                    response_text=(
+                        "I could not understand that audio. Please resend a shorter voice note or type "
+                        "your requirement."
+                    ),
+                )
+
+        # OCR or transcription may have supplied the text used by routing.
+        body = self._normalized_body(message)
+
+        # A greeting leaves persistent work intact. It only exits stale onboarding or feedback capture.
+        if self._is_greeting(body):
+            if conversation.current_state.startswith(("buyer_onboarding_", "supplier_onboarding_", "supplier_edit_")):
+                self._reset_conversation(conversation)
+            elif conversation.current_state == "awaiting_feedback":
+                self._reset_conversation(conversation)
+            else:
+                conversation.last_intent = None
+            return WorkflowResult(handled=True, response_interaction=self._main_menu(user))
+
         # Feedback capture is stateful because the next free-text message is the feedback body.
         if conversation.current_state == "awaiting_feedback":
             return await self._handle_feedback_capture(session, user, conversation, message)
 
-        # Registration flows collect profile details before normal routing.
+        # Old profile-onboarding states are migrated in place. Buyers continue with
+        # their inquiry; supplier self-registration is permanently closed.
         if conversation.current_state.startswith("buyer_onboarding_"):
-            return await self._handle_buyer_onboarding(session, user, conversation, message)
+            self._reset_conversation(conversation)
+            return await self._handle_buyer_inquiry(session, user, conversation, message)
 
         if conversation.current_state.startswith("supplier_onboarding_"):
-            return await self._handle_supplier_onboarding(session, user, conversation, message)
+            self._reset_conversation(conversation)
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "Supplier accounts are added by the Yaar team. Self-registration is not available.\n\n"
+                    "Contact Yaar support if this business should receive supplier inquiries."
+                ),
+            )
 
         if body in {"buy_credits", "buy credits", "credits", "purchase credits", "credit_balance"}:
             if not await self.is_credit_system_enabled(session):
                 return WorkflowResult(
                     handled=True,
-                    response_text="💳 The credit billing system is currently disabled. You can submit quotes and receive inquiries for free!"
+                    response_text="Credit billing is currently disabled. You can submit quotes and receive inquiries for free."
                 )
             return await self._show_credit_options(session, user, conversation)
 
@@ -128,14 +218,9 @@ class WorkflowOrchestrator:
             if not await self.is_credit_system_enabled(session):
                 return WorkflowResult(
                     handled=True,
-                    response_text="💳 The credit billing system is currently disabled. You can submit quotes and receive inquiries for free!"
+                    response_text="Credit billing is currently disabled. You can submit quotes and receive inquiries for free."
                 )
             return await self._process_credit_purchase_selection(session, user, conversation, body)
-
-        # Greetings intentionally reset only temporary flow state, not profiles or history.
-        if self._is_greeting(body):
-            self._reset_conversation(conversation)
-            return WorkflowResult(handled=True, response_interaction=self._main_menu(user))
 
         # Interactive replies should work even if WhatsApp delivers only the row/button ID.
         if body in {"buyer_start", "buy", "buyer", "source", "buy_source", "new_inquiry"}:
@@ -144,9 +229,58 @@ class WorkflowOrchestrator:
         if body in {"supplier_start", "supply", "supplier", "register_supplier"}:
             return await self._register_supplier(session, user, conversation)
 
+        supplier_only = (
+            body in {"supplier_status", "supplier_pending", "inbox", "pending"}
+            or body.startswith(("supplier_edit_", "quote_", "reject_", "nostock_"))
+        )
+        if supplier_only and user.role not in {UserRole.supplier, UserRole.both}:
+            return WorkflowResult(
+                handled=True,
+                response_text="Supplier access is available only to businesses added by the Yaar team.",
+            )
+
+        if body == "supplier_status":
+            return await self._supplier_profile_status(session, user)
+
+        if body.startswith("supplier_edit_"):
+            return await self._start_supplier_profile_edit(session, user, conversation, body)
+
+        if body in {"supplier_delivery_yes", "supplier_delivery_no"}:
+            return await self._set_supplier_delivery(session, user, conversation, body)
+
+        if conversation.current_state.startswith("supplier_edit_"):
+            return await self._handle_supplier_profile_edit(session, user, conversation, message)
+
         if body in {"help", "main_help"}:
             self._reset_conversation(conversation)
             return WorkflowResult(handled=True, response_interaction=self._help_menu(user))
+
+        if body in {"buyer_inquiries", "my inquiries", "inquiries", "status"} and user.role == UserRole.buyer:
+            return await self._buyer_inquiries(session, user)
+
+        if body in {"buyer_reorder", "reorder", "order again", "repeat"} and user.role == UserRole.buyer:
+            return await self._buyer_reorder_options(session, user)
+
+        if body == "status" and user.role in {UserRole.supplier, UserRole.both}:
+            return await self._supplier_profile_status(session, user)
+
+        if body.startswith("buyer_inquiry_"):
+            return await self._buyer_inquiry_detail(session, user, conversation, body)
+
+        if body.startswith("reorder_inquiry_"):
+            return await self._reorder_buyer_inquiry(
+                session,
+                user,
+                conversation,
+                body,
+                message.get("provider_message_id") or uuid4().hex,
+            )
+
+        if body.startswith("buyer_quotes_"):
+            return await self._buyer_quotes_for_inquiry(session, user, body)
+
+        if body.startswith("buyer_quote_"):
+            return await self._buyer_quote_detail(session, user, body)
 
         if body in {"supplier_pending", "pending_inquiries", "inbox"}:
             return await self._supplier_pending_inquiries(session, user)
@@ -159,17 +293,28 @@ class WorkflowOrchestrator:
             )
 
         if body in {"language", "main_language"}:
-            self._reset_conversation(conversation)
-            return WorkflowResult(handled=True, response_interaction=self._language_menu())
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "Yaar currently supports English. Hindi and Gujarati are being prepared; your "
+                    "current workflow has not been changed."
+                ),
+            )
 
         if body in {"lang_en", "english", "en"}:
             return self._set_language(user, conversation, "en", "Language updated to English. Type hi for the main menu.")
 
         if body in {"lang_hi", "hindi", "hi_language"}:
-            return self._set_language(user, conversation, "hi", "Language updated to Hindi. Type hi for the main menu.")
+            return WorkflowResult(
+                handled=True,
+                response_text="Hindi is not available yet. Yaar will continue in English.",
+            )
 
         if body in {"lang_gu", "gujarati", "gu"}:
-            return self._set_language(user, conversation, "gu", "Language updated to Gujarati. Type hi for the main menu.")
+            return WorkflowResult(
+                handled=True,
+                response_text="Gujarati is not available yet. Yaar will continue in English.",
+            )
 
         if body in {"about", "help_about"}:
             return WorkflowResult(handled=True, response_text=self._about_text(user))
@@ -193,6 +338,19 @@ class WorkflowOrchestrator:
                 response_text="Send the corrected inquiry details in one message. I will rebuild the inquiry before routing.",
             )
 
+        if body == "add_inquiry_detail":
+            inquiry = await self._get_active_inquiry(session, conversation)
+            if not inquiry:
+                return WorkflowResult(handled=True, response_text="No active inquiry found.")
+            conversation.current_state = InquiryStatus.ready_to_route.value
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "Type one additional detail as label: value.\n\n"
+                    "Example: Finish: zinc plated"
+                ),
+            )
+
         if body.startswith("confirm_quote_") or body.startswith("contact_quote_"):
             return await self._confirm_quote_selection(session, user, body)
 
@@ -202,7 +360,32 @@ class WorkflowOrchestrator:
         if body.startswith("opt_"):
             return await self._handle_supplier_quote_option_selection(session, user, conversation, body)
 
-        if conversation.current_state.startswith("quoting_price_") or conversation.current_state.startswith("quoting_custom_"):
+        if body.startswith("quote_basis_"):
+            return await self._handle_quote_basis_selection(session, user, conversation, body)
+
+        if body.startswith("quote_submit_"):
+            return await self._submit_quote_draft(session, user, conversation, body)
+
+        if body.startswith("quote_edit_"):
+            code = body.removeprefix("quote_edit_").upper()
+            supplier = await self._ensure_supplier(session, user)
+            route = await self._find_supplier_route_for_reply(session, supplier, code)
+            if not route:
+                return WorkflowResult(handled=True, response_text="This quote request is no longer active.")
+            inquiry = await session.get(Inquiry, route.inquiry_id)
+            self._reset_conversation(conversation)
+            return await self._send_supplier_quote_options(session, user, conversation, inquiry)
+
+        if body.startswith("quote_cancel_"):
+            self._reset_conversation(conversation)
+            return WorkflowResult(
+                handled=True,
+                response_text="Quote draft discarded. The inquiry remains available in your inbox.",
+            )
+
+        if conversation.current_state.startswith(
+            ("quoting_price_", "quoting_custom_", "quoting_moq_")
+        ):
             return await self._handle_supplier_quote_input(session, user, conversation, message)
 
         if conversation.current_state == "editing_inquiry":
@@ -275,9 +458,15 @@ class WorkflowOrchestrator:
 
     async def _get_or_create_user(self, session: AsyncSession, message: dict) -> User:
         # WhatsApp phone is the stable identity across buyer and supplier journeys.
-        phone = message.get("from_phone")
-        user = (await session.execute(select(User).where(User.phone_e164 == phone))).scalar_one_or_none()
+        phone = normalize_phone(message.get("from_phone"), settings.default_country_code)
+        message["from_phone"] = phone
+        user = (
+            await session.execute(
+                select(User).where(User.phone_e164.in_(phone_lookup_values(phone, settings.default_country_code)))
+            )
+        ).scalar_one_or_none()
         if user:
+            user.phone = phone
             if message.get("display_name") and not user.display_name:
                 user.display_name = message["display_name"]
             return user
@@ -313,53 +502,45 @@ class WorkflowOrchestrator:
         if user.role in {UserRole.supplier, UserRole.both}:
             return WorkflowResult(
                 handled=True,
-                response_text="You are already registered as a supplier. Mode switching is disabled.",
+                response_text="This number belongs to a supplier workspace. Buyer mode is not available on it.",
             )
-        # Buyer onboarding starts with a real name before asking for WhatsApp GPS.
+
         self._set_role_value(user, UserRole.buyer)
         buyer = (await session.execute(select(Buyer).where(Buyer.user_id == user.id))).scalar_one_or_none()
         if not buyer:
             session.add(Buyer(user_id=user.id, metadata_json={}))
-        conversation.current_state = "buyer_onboarding_name"
-        conversation.active_inquiry_id = None
-        conversation.metadata_json = {}
+            await session.flush()
+
+        # A returning buyer starts a new inquiry without overwriting their saved profile.
+        self._reset_conversation(conversation)
         return WorkflowResult(
             handled=True,
-            response_text="Let's set up your buyer profile.\n\nWhat name should Yaar use for you?",
+            response_text=(
+                "Ready for a new sourcing inquiry.\n\n"
+                "Send the item and requirement in one message, for example:\n"
+                "Need M8 x 40 SS bolts, 500 pcs."
+            ),
         )
 
     async def _register_supplier(self, session: AsyncSession, user: User, conversation: Conversation) -> WorkflowResult:
-        if user.role in {UserRole.buyer, UserRole.both}:
-            return WorkflowResult(
-                handled=True,
-                response_text="You are already registered as a buyer. Mode switching is disabled.",
-            )
-        # Supplier onboarding creates an in-review profile before admin verification.
-        self._set_role_value(user, UserRole.supplier)
         supplier = (await session.execute(select(Supplier).where(Supplier.user_id == user.id))).scalar_one_or_none()
         if not supplier:
-            session.add(
-                Supplier(
-                    user_id=user.id,
-                    shop_name=user.display_name or f"Supplier {user.phone_e164}",
-                    categories=[],
-                    products=[],
-                    materials=[],
-                    cities_served=[],
-                    is_active=False,
-                    metadata_json={"verification_status": "in_review"},
-                )
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "Supplier accounts are added by the Yaar team. Self-registration is not available.\n\n"
+                    "If your business should receive inquiries, contact Yaar support with your company name, "
+                    "catalog, service area, and WhatsApp number."
+                ),
             )
-        else:
-            supplier.is_active = False if (supplier.metadata_json or {}).get("verification_status") != "approved" else supplier.is_active
-            supplier.metadata_json = {**(supplier.metadata_json or {}), "verification_status": (supplier.metadata_json or {}).get("verification_status", "in_review")}
-        conversation.current_state = "supplier_onboarding_shop_name"
-        conversation.active_inquiry_id = None
-        conversation.metadata_json = {}
-        return WorkflowResult(
-            handled=True,
-            response_text="Let's register your supplier profile.\n\nWhat is your shop or company name?",
-        )
+        if not supplier.is_active or (supplier.metadata_json or {}).get("verification_status") != "approved":
+            return WorkflowResult(
+                handled=True,
+                response_text="Your supplier workspace is not active. Please contact Yaar support.",
+            )
+        user.role = UserRole.supplier
+        self._reset_conversation(conversation)
+        return WorkflowResult(handled=True, response_interaction=self._supplier_profile_menu(supplier))
 
     async def _handle_buyer_onboarding(
         self,
@@ -386,26 +567,30 @@ class WorkflowOrchestrator:
 
         if conversation.current_state == "buyer_onboarding_location":
             location = message.get("location")
-            body_text = (message.get("body_text") or "").strip()
-            
-            if location:
-                buyer.location = self._location_label(location)
-                buyer.metadata_json = {**(buyer.metadata_json or {}), "gps": location, "match_radius_km": 50}
-            elif body_text:
-                body_lower = body_text.lower()
-                if body_lower == "skip":
-                    buyer.location = "not specified"
-                else:
-                    buyer.location = body_text
-            else:
+            if not location:
                 return WorkflowResult(
                     handled=True,
                     response_location_request=(
-                        "Please share your current WhatsApp location so Yaar can match nearby suppliers within 50 km. "
-                        "Or reply with your city/location name (type 'skip' to skip)."
+                        "Please use WhatsApp's location attachment to share your current location. "
+                        "A typed city or Skip cannot be used for verified 50 km matching."
                     ),
                 )
+
+            buyer.location = self._location_label(location)
+            buyer.metadata_json = {
+                **(buyer.metadata_json or {}),
+                "gps": location,
+                "match_radius_km": 50,
+            }
+            pending_inquiry = str((conversation.metadata_json or {}).get("pending_inquiry_body") or "").strip()
             self._reset_conversation(conversation)
+            if pending_inquiry:
+                return await self._handle_buyer_inquiry(
+                    session,
+                    user,
+                    conversation,
+                    {"body_text": pending_inquiry, "message_type": "text"},
+                )
             return WorkflowResult(
                 handled=True,
                 response_text=(
@@ -452,34 +637,21 @@ class WorkflowOrchestrator:
 
         if conversation.current_state == "supplier_onboarding_location":
             location = message.get("location")
-            body_text = (message.get("body_text") or "").strip()
-            
-            if location:
-                supplier.location = self._location_label(location)
-                supplier.metadata_json = {
-                    **(supplier.metadata_json or {}),
-                    "gps": location,
-                    "match_radius_km": 50,
-                    "verification_status": "in_review",
-                }
-            elif body_text:
-                body_lower = body_text.lower()
-                if body_lower == "skip":
-                    supplier.location = "not specified"
-                else:
-                    supplier.location = body_text
-                supplier.metadata_json = {
-                    **(supplier.metadata_json or {}),
-                    "verification_status": "in_review",
-                }
-            else:
+            if not location:
                 return WorkflowResult(
                     handled=True,
                     response_location_request=(
-                        "Please share your current shop location from WhatsApp. "
-                        "Or reply with your city/location name (type 'skip' to skip)."
+                        "Please share the shop's WhatsApp location. A typed city or Skip cannot be used "
+                        "for verified 50 km matching."
                     ),
                 )
+            supplier.location = self._location_label(location)
+            supplier.metadata_json = {
+                **(supplier.metadata_json or {}),
+                "gps": location,
+                "match_radius_km": 50,
+                "verification_status": "in_review",
+            }
             conversation.current_state = "supplier_onboarding_categories"
             return WorkflowResult(
                 handled=True,
@@ -536,13 +708,210 @@ class WorkflowOrchestrator:
                 handled=True,
                 response_text=(
                     "Supplier registration received.\n\n"
-                    "Your details are in review. The Yaar admin team will contact you for verification. "
-                    "After approval, you can receive matching buyer inquiries."
+                    "Review normally takes one business day. Yaar may request business verification "
+                    "details in this WhatsApp chat.\n\n"
+                    "Type status anytime to check progress. After approval, you can receive matching buyer inquiries."
                 ),
             )
 
         self._reset_conversation(conversation)
         return WorkflowResult(handled=True, response_interaction=self._main_menu(user))
+
+    def _supplier_profile_menu(self, supplier: Supplier, prefix: str | None = None) -> OutboundInteraction:
+        status = (supplier.metadata_json or {}).get("verification_status", "in_review").replace("_", " ")
+        summary = [
+            prefix or "Supplier profile",
+            "",
+            f"Company: {supplier.shop_name}",
+            f"Status: {status.title()}",
+            f"Categories: {', '.join(supplier.categories or []) or 'Not set'}",
+            f"Products: {', '.join(supplier.products or []) or 'Not set'}",
+            f"MOQ: {supplier.minimum_order_qty if supplier.minimum_order_qty is not None else 'Not set'}",
+            f"Delivery: {'Available' if supplier.delivery_available else 'Not available'}",
+        ]
+        rows = [
+            ListRow(id="supplier_edit_shop_name", title="Company Name", description="Update shop or company name"),
+            ListRow(id="supplier_edit_address", title="Shop Address", description="Update private verification address"),
+            ListRow(id="supplier_edit_location", title="Shop Location", description="Update WhatsApp GPS for matching"),
+            ListRow(id="supplier_edit_categories", title="Categories", description="Update hardware categories"),
+            ListRow(id="supplier_edit_products", title="Products", description="Update products you supply"),
+            ListRow(id="supplier_edit_materials", title="Materials", description="Update supported materials"),
+            ListRow(id="supplier_edit_moq", title="Minimum Order Qty", description="Update your usual MOQ"),
+            ListRow(id="supplier_edit_cities", title="Service Areas", description="Update cities you serve"),
+            ListRow(id="supplier_edit_delivery", title="Delivery", description="Set delivery availability"),
+            ListRow(id="supplier_status", title="Review Status", description="Check approval and activation"),
+        ]
+        return OutboundInteraction(
+            body="\n".join(summary),
+            rows=rows,
+            list_button_text="Edit Profile",
+        )
+
+    async def _supplier_profile_status(self, session: AsyncSession, user: User) -> WorkflowResult:
+        supplier = (
+            await session.execute(select(Supplier).where(Supplier.user_id == user.id))
+        ).scalar_one_or_none()
+        if not supplier:
+            return WorkflowResult(
+                handled=True,
+                response_text="No supplier profile found. Choose Supply from the main menu to register.",
+            )
+        verification = (supplier.metadata_json or {}).get("verification_status", "in_review")
+        if verification == "approved" and supplier.is_active:
+            text = (
+                "Supplier status: Approved and active.\n\n"
+                f"Company: {supplier.shop_name}\n"
+                f"Categories: {', '.join(supplier.categories or []) or 'Not set'}\n"
+                f"Credit balance: {supplier.credit_balance if supplier.credit_balance is not None else 0}\n\n"
+                "Type inbox to view open sourcing requests."
+            )
+        elif verification == "approved":
+            text = (
+                "Supplier status: Approved but inactive.\n\n"
+                "You will not receive new inquiries until the Yaar admin team reactivates the account."
+            )
+        else:
+            text = (
+                "Supplier status: In review.\n\n"
+                "Review normally takes one business day. Yaar may request business verification details "
+                "in this WhatsApp chat. Type status anytime to check again."
+            )
+        return WorkflowResult(handled=True, response_text=text)
+
+    async def _start_supplier_profile_edit(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        body: str,
+    ) -> WorkflowResult:
+        supplier = await self._ensure_supplier(session, user)
+        field = body.removeprefix("supplier_edit_")
+        prompts = {
+            "shop_name": "Type the updated shop or company name.",
+            "address": "Type the updated full shop address. It remains private and is used for verification.",
+            "categories": (
+                "Reply with category numbers separated by commas:\n"
+                "1 Fasteners, 2 Bearings, 3 Tools, 4 Pipes and Fittings, 5 Raw Materials."
+            ),
+            "products": "List the products you supply, separated by commas.",
+            "materials": "List supported materials or grades, separated by commas.",
+            "moq": "Type your usual minimum order quantity as a whole number.",
+            "cities": "List the cities or service areas you cover, separated by commas.",
+        }
+        if field == "location":
+            conversation.current_state = "supplier_edit_location"
+            conversation.metadata_json = {}
+            return WorkflowResult(
+                handled=True,
+                response_location_request=(
+                    "Share the shop's WhatsApp location. Typed locations cannot be used for verified 50 km matching."
+                ),
+            )
+        if field == "delivery":
+            return WorkflowResult(
+                handled=True,
+                response_interaction=OutboundInteraction(
+                    body="Do you provide delivery to buyers?",
+                    buttons=[
+                        ReplyButton(id="supplier_delivery_yes", title="Yes"),
+                        ReplyButton(id="supplier_delivery_no", title="No"),
+                    ],
+                ),
+            )
+        if field not in prompts:
+            return WorkflowResult(handled=True, response_interaction=self._supplier_profile_menu(supplier))
+        conversation.current_state = f"supplier_edit_{field}"
+        conversation.metadata_json = {}
+        return WorkflowResult(handled=True, response_text=prompts[field])
+
+    async def _handle_supplier_profile_edit(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        message: dict,
+    ) -> WorkflowResult:
+        supplier = await self._ensure_supplier(session, user)
+        field = conversation.current_state.removeprefix("supplier_edit_")
+        text = (message.get("body_text") or "").strip()
+        if field == "location":
+            location = message.get("location")
+            if not location:
+                return WorkflowResult(
+                    handled=True,
+                    response_location_request="Please share the shop's WhatsApp location to continue.",
+                )
+            supplier.location = self._location_label(location)
+            supplier.metadata_json = {
+                **(supplier.metadata_json or {}),
+                "gps": location,
+                "match_radius_km": 50,
+            }
+        elif not text:
+            return WorkflowResult(handled=True, response_text="Please type a value, or send hi to leave editing.")
+        elif field == "shop_name":
+            supplier.shop_name = text[:180]
+        elif field == "address":
+            supplier.metadata_json = {**(supplier.metadata_json or {}), "address": text[:500]}
+        elif field == "categories":
+            category_map = {
+                "1": "fasteners",
+                "2": "bearings",
+                "3": "tools",
+                "4": "pipes_and_fittings",
+                "5": "raw_materials",
+            }
+            selected = [category_map[n] for n in re.findall(r"\b[1-5]\b", text)]
+            if not selected:
+                return WorkflowResult(
+                    handled=True,
+                    response_text="Use category numbers 1 to 5 separated by commas, for example: 1, 3.",
+                )
+            supplier.categories = list(dict.fromkeys(selected))
+        elif field in {"products", "materials", "cities"}:
+            values = [value.strip() for value in text.split(",") if value.strip()]
+            if not values:
+                return WorkflowResult(handled=True, response_text="Enter at least one comma-separated value.")
+            if field == "products":
+                supplier.products = values[:50]
+            elif field == "materials":
+                supplier.materials = values[:50]
+            else:
+                supplier.cities_served = values[:50]
+        elif field == "moq":
+            try:
+                moq = int(text)
+            except ValueError:
+                return WorkflowResult(handled=True, response_text="MOQ must be a whole number, for example 100.")
+            if moq < 1:
+                return WorkflowResult(handled=True, response_text="MOQ must be at least 1.")
+            supplier.minimum_order_qty = moq
+        else:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_interaction=self._supplier_profile_menu(supplier))
+
+        await self._sync_supplier_embedding(supplier)
+        self._reset_conversation(conversation)
+        return WorkflowResult(
+            handled=True,
+            response_interaction=self._supplier_profile_menu(supplier, "Supplier profile updated."),
+        )
+
+    async def _set_supplier_delivery(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        body: str,
+    ) -> WorkflowResult:
+        supplier = await self._ensure_supplier(session, user)
+        supplier.delivery_available = body == "supplier_delivery_yes"
+        self._reset_conversation(conversation)
+        return WorkflowResult(
+            handled=True,
+            response_interaction=self._supplier_profile_menu(supplier, "Delivery preference updated."),
+        )
 
     async def _handle_buyer_inquiry(
         self,
@@ -570,7 +939,7 @@ class WorkflowOrchestrator:
                 structured = dict(inquiry.structured_json or {})
                 structured[key] = val
                 inquiry.structured_json = structured
-                product_key = inquiry.metadata_json.get("product_key")
+                product_key = (inquiry.metadata_json or {}).get("product_key")
                 if product_key:
                     from app.agentic.research_agent import HardwareResearchAgent
                     research = HardwareResearchAgent()
@@ -604,40 +973,34 @@ class WorkflowOrchestrator:
             InquiryExtractionInput(raw_message=text, language=user.language), session=session
         )
         short_code = self._make_short_code(user.phone_e164, text)
+        structured = dict(intake_plan.extraction.structured_json or {})
+        structured["location"] = structured.get("location") or buyer.location
         inquiry = Inquiry(
             buyer_id=buyer.id,
             raw_message=text,
-            structured_json=intake_plan.extraction.structured_json,
+            structured_json=structured,
             status=InquiryStatus.missing_specs,
             missing_fields=intake_plan.missing_spec_plan.missing_fields if intake_plan.missing_spec_plan else [],
-            location=intake_plan.extraction.structured_json.get("location"),
-            urgency=intake_plan.extraction.structured_json.get("urgency"),
-            expires_at=self._expiry_for(intake_plan.extraction.structured_json.get("urgency")),
+            location=structured.get("location"),
+            urgency=structured.get("urgency"),
+            expires_at=self._expiry_for(structured.get("urgency")),
             metadata_json={
                 "short_code": short_code,
                 "product_category": intake_plan.extraction.product_category,
                 "product_key": intake_plan.extraction.product_key,
                 "product_name": intake_plan.extraction.product_name,
                 "raw_intake_plan": intake_plan.model_dump(mode="json"),
+                "spec_prompt": build_spec_prompt(intake_plan.missing_spec_plan),
+                "gps": (buyer.metadata_json or {}).get("gps"),
             },
         )
         session.add(inquiry)
         await session.flush()
         conversation.active_inquiry_id = inquiry.id
         conversation.current_state = InquiryStatus.missing_specs.value
-        
-        meta = self._conversation_metadata_from_plan(intake_plan)
-        meta["awaiting_inquiry_location"] = True
-        conversation.metadata_json = meta
+        conversation.metadata_json = self._conversation_metadata_from_plan(intake_plan)
         await session.flush()
-
-        return WorkflowResult(
-            handled=True,
-            response_location_request=(
-                "Please share your current WhatsApp location for this inquiry so Yaar can match nearby suppliers. "
-                "Or reply with your location name (type 'skip' to use your profile location)."
-            ),
-        )
+        return await self._advance_buyer_inquiry(session, conversation, inquiry)
 
     async def _apply_missing_spec_answer(
         self,
@@ -653,103 +1016,36 @@ class WorkflowOrchestrator:
         # in-place pop/update operations can disappear after the transaction.
         metadata = dict(conversation.metadata_json or {})
 
+        # Reuse a previously saved buyer location for legacy inquiries. Location
+        # remains request-specific for new buyers, but returning buyers should not
+        # be asked for the same GPS point again.
+        saved_gps = (buyer.metadata_json or {}).get("gps")
+        if not inquiry.location and (buyer.location or saved_gps):
+            location_value = buyer.location or self._location_label(saved_gps)
+            inquiry.location = location_value
+            inquiry.structured_json = {**(inquiry.structured_json or {}), "location": location_value}
+            if saved_gps:
+                inquiry.metadata_json = {**(inquiry.metadata_json or {}), "gps": saved_gps}
+
         # Intercept if we are awaiting the inquiry location
         if metadata.get("awaiting_inquiry_location"):
             location_gps = message.get("location") if message else None
-            loc_val = None
-
-            if location_gps:
-                loc_val = self._location_label(location_gps)
-                buyer.location = loc_val
-                buyer.metadata_json = {**(buyer.metadata_json or {}), "gps": location_gps}
-            else:
-                ans_clean = answer.strip()
-                ans_lower = ans_clean.lower()
-                if ans_lower == "skip":
-                    loc_val = buyer.location or "not specified"
-                elif ans_clean:
-                    loc_val = ans_clean
-                    if not buyer.location or buyer.location == "not specified":
-                        buyer.location = loc_val
-
-            if loc_val:
-                # Save location to inquiry
-                inquiry.location = loc_val
-                structured = dict(inquiry.structured_json or {})
-                structured["location"] = loc_val
-                inquiry.structured_json = structured
-
-                # Clear location flag from metadata
-                metadata.pop("awaiting_inquiry_location", None)
-
-                # Resume checking other missing specs
-                product_key = inquiry.metadata_json.get("product_key")
-                catalog = await self.inquiry_extractor._get_catalog(session)
-                template = catalog.first_template(product_key) if product_key else None
-                if not template:
-                    template = catalog.identify(inquiry.raw_message, product_key)
-                if template:
-                    product_key = template.product_key
-                    inquiry.metadata_json = {
-                        **(inquiry.metadata_json or {}),
-                        "product_category": template.category_key,
-                        "product_key": template.product_key,
-                        "product_name": template.label,
-                    }
-                missing_plan = catalog.plan_missing_specs(template, structured) if template else None
-                inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
-
-                if missing_plan and not missing_plan.ready:
-                    conversation.metadata_json = {
-                        "product_key": product_key,
-                        "next_field": missing_plan.next_field,
-                        "next_label": missing_plan.next_label,
-                        "question": missing_plan.question,
-                        "options": missing_plan.options,
-                        "attempts": 0,
-                    }
-                    inquiry.status = InquiryStatus.missing_specs
-                    conversation.current_state = InquiryStatus.missing_specs.value
-                    await session.flush()
-                    return self._missing_spec_response_from_plan(
-                        missing_plan.question, missing_plan.next_label, missing_plan.options
-                    )
-
-                if not template:
-                    inquiry.status = InquiryStatus.human_review
-                    conversation.current_state = InquiryStatus.human_review.value
-                    conversation.metadata_json = {}
-                    await session.flush()
-                    return WorkflowResult(
-                        handled=True,
-                        response_text=(
-                            "I could not determine the required product specifications safely. "
-                            "I have sent this inquiry to the Yaar team for review instead of routing incomplete details."
-                        ),
-                    )
-
-                if not metadata.get("feedback_prompted"):
-                    metadata["feedback_prompted"] = True
-                    metadata["awaiting_feedback_spec"] = True
-                    conversation.metadata_json = metadata
-                    inquiry.status = InquiryStatus.missing_specs
-                    conversation.current_state = InquiryStatus.missing_specs.value
-                    await session.flush()
-                    return self._feedback_spec_response()
-
-                inquiry.status = InquiryStatus.ready_to_route
-                conversation.current_state = InquiryStatus.ready_to_route.value
-                conversation.metadata_json = {}
-                await session.flush()
-                return self._confirmation_response(conversation, inquiry)
-            else:
+            if not location_gps:
                 return WorkflowResult(
                     handled=True,
                     response_location_request=(
-                        "Please share your current WhatsApp location for this inquiry so Yaar can match nearby suppliers. "
-                        "Or reply with your location name (type 'skip' to use your profile location)."
+                        "Please share a WhatsApp location for this inquiry. Typed locations and Skip "
+                        "cannot be used for verified 50 km matching."
                     )
                 )
+
+            loc_val = self._location_label(location_gps)
+            inquiry.location = loc_val
+            inquiry.structured_json = {**(inquiry.structured_json or {}), "location": loc_val}
+            inquiry.metadata_json = {**(inquiry.metadata_json or {}), "gps": location_gps}
+            metadata.pop("awaiting_inquiry_location", None)
+            conversation.metadata_json = metadata
+            return await self._advance_buyer_inquiry(session, conversation, inquiry)
         if metadata.get("awaiting_feedback_spec"):
             answer_clean = answer.strip()
             answer_lower = answer_clean.lower()
@@ -807,11 +1103,12 @@ class WorkflowOrchestrator:
         inquiry.location = structured.get("location") or buyer.location
         inquiry.urgency = structured.get("urgency") or inquiry.urgency
 
-        product_key = inquiry.metadata_json.get("product_key") or intake_plan.extraction.product_key
+        product_key = (inquiry.metadata_json or {}).get("product_key") or intake_plan.extraction.product_key
         catalog = await self.inquiry_extractor._get_catalog(session)
         template = catalog.first_template(product_key) if product_key else None
         missing_plan = catalog.plan_missing_specs(template, structured) if template else None
         inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
+        self._store_inquiry_spec_prompt(inquiry, missing_plan)
 
         if missing_plan and not missing_plan.ready:
             attempts = 0
@@ -841,16 +1138,96 @@ class WorkflowOrchestrator:
             }
             return self._missing_spec_response_from_plan(missing_plan.question, missing_plan.next_label, missing_plan.options)
 
-        if not conversation.metadata_json.get("feedback_prompted"):
-            conversation.metadata_json = {
-                **(conversation.metadata_json or {}),
-                "feedback_prompted": True,
-                "awaiting_feedback_spec": True,
-            }
+        if not (structured.get("location") or inquiry.location):
+            inquiry.missing_fields = ["location"]
             inquiry.status = InquiryStatus.missing_specs
             conversation.current_state = InquiryStatus.missing_specs.value
-            await session.flush()
-            return self._feedback_spec_response()
+            conversation.metadata_json = {
+                "product_key": product_key,
+                "next_field": "location",
+                "next_label": "Delivery area",
+                "question": "Which city or area should suppliers serve for this request?",
+                "options": [],
+                "attempts": 0,
+            }
+            return self._missing_spec_response_from_plan(
+                "Which city or area should suppliers serve for this request?",
+                "Delivery area",
+                [],
+            )
+
+        inquiry.status = InquiryStatus.ready_to_route
+        conversation.current_state = InquiryStatus.ready_to_route.value
+        conversation.metadata_json = {}
+        return self._confirmation_response(conversation, inquiry)
+
+    async def _advance_buyer_inquiry(
+        self,
+        session: AsyncSession,
+        conversation: Conversation,
+        inquiry: Inquiry,
+    ) -> WorkflowResult:
+        structured = dict(inquiry.structured_json or {})
+        product_key = (inquiry.metadata_json or {}).get("product_key")
+        catalog = await self.inquiry_extractor._get_catalog(session)
+        template = catalog.first_template(product_key) if product_key else None
+        if not template:
+            template = catalog.identify(inquiry.raw_message, product_key)
+        if not template:
+            inquiry.status = InquiryStatus.human_review
+            conversation.current_state = InquiryStatus.human_review.value
+            conversation.metadata_json = {}
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "I could not determine the required product specifications safely. "
+                    "The Yaar team will review this inquiry instead of sending incomplete details."
+                ),
+            )
+
+        inquiry.metadata_json = {
+            **(inquiry.metadata_json or {}),
+            "product_category": template.category_key,
+            "product_key": template.product_key,
+            "product_name": template.label,
+        }
+        missing_plan = catalog.plan_missing_specs(template, structured)
+        inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
+        self._store_inquiry_spec_prompt(inquiry, missing_plan)
+        if missing_plan and not missing_plan.ready:
+            inquiry.status = InquiryStatus.missing_specs
+            conversation.current_state = InquiryStatus.missing_specs.value
+            conversation.metadata_json = {
+                "product_key": template.product_key,
+                "next_field": missing_plan.next_field,
+                "next_label": missing_plan.next_label,
+                "question": missing_plan.question,
+                "options": missing_plan.options,
+                "attempts": 0,
+            }
+            return self._missing_spec_response_from_plan(
+                missing_plan.question,
+                missing_plan.next_label,
+                missing_plan.options,
+            )
+
+        if not (structured.get("location") or inquiry.location):
+            inquiry.missing_fields = ["location"]
+            inquiry.status = InquiryStatus.missing_specs
+            conversation.current_state = InquiryStatus.missing_specs.value
+            conversation.metadata_json = {
+                "product_key": template.product_key,
+                "next_field": "location",
+                "next_label": "Delivery area",
+                "question": "Which city or area should suppliers serve for this request?",
+                "options": [],
+                "attempts": 0,
+            }
+            return self._missing_spec_response_from_plan(
+                "Which city or area should suppliers serve for this request?",
+                "Delivery area",
+                [],
+            )
 
         inquiry.status = InquiryStatus.ready_to_route
         conversation.current_state = InquiryStatus.ready_to_route.value
@@ -888,7 +1265,7 @@ class WorkflowOrchestrator:
             inquiry.location = structured.get("location") or inquiry.location
             inquiry.urgency = structured.get("urgency") or inquiry.urgency
 
-            product_key = inquiry.metadata_json.get("product_key") or intake_plan.extraction.product_key
+            product_key = (inquiry.metadata_json or {}).get("product_key") or intake_plan.extraction.product_key
             if product_key:
                 from app.agentic.research_agent import HardwareResearchAgent
                 research = HardwareResearchAgent()
@@ -899,6 +1276,7 @@ class WorkflowOrchestrator:
             template = catalog.first_template(product_key) if product_key else None
             missing_plan = catalog.plan_missing_specs(template, structured) if template else None
             inquiry.missing_fields = missing_plan.missing_fields if missing_plan else []
+            self._store_inquiry_spec_prompt(inquiry, missing_plan)
 
             if missing_plan and not missing_plan.ready:
                 inquiry.status = InquiryStatus.missing_specs
@@ -926,6 +1304,7 @@ class WorkflowOrchestrator:
             "product_key": intake_plan.extraction.product_key,
             "product_name": intake_plan.extraction.product_name,
             "raw_intake_plan": intake_plan.model_dump(mode="json"),
+            "spec_prompt": build_spec_prompt(intake_plan.missing_spec_plan),
         }
         conversation.current_state = inquiry.status.value
         conversation.metadata_json = self._conversation_metadata_from_plan(intake_plan)
@@ -942,9 +1321,32 @@ class WorkflowOrchestrator:
         inquiry: Inquiry,
     ) -> WorkflowResult:
         # Supplier fanout creates a route row per supplier before outbound WhatsApp is queued.
+        if inquiry.expires_at is None:
+            inquiry.expires_at = self._expiry_for(inquiry.urgency)
+        existing_routes = (
+            await session.execute(
+                select(InquirySupplierRoute).where(InquirySupplierRoute.inquiry_id == inquiry.id)
+            )
+        ).scalars().all()
+        existing_supplier_ids = {route.supplier_id for route in existing_routes}
+        if existing_routes and inquiry.status in {
+            InquiryStatus.routed_to_suppliers,
+            InquiryStatus.waiting_for_quotes,
+            InquiryStatus.quotes_ready,
+            InquiryStatus.buyer_reviewing,
+        }:
+            inquiry.status = InquiryStatus.waiting_for_quotes if inquiry.status == InquiryStatus.routed_to_suppliers else inquiry.status
+            conversation.current_state = inquiry.status.value
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    f"{self._inquiry_code(inquiry)} is already with {len(existing_routes)} supplier"
+                    f"{'s' if len(existing_routes) != 1 else ''}. I will share quotes as they come in."
+                ),
+            )
         suppliers = await self._load_supplier_candidates(session, inquiry)
-        product_key = inquiry.metadata_json.get("product_key")
-        product_category = inquiry.metadata_json.get("product_category")
+        product_key = (inquiry.metadata_json or {}).get("product_key")
+        product_category = (inquiry.metadata_json or {}).get("product_category")
         match_result = self.supplier_matcher.find_matches(
             SupplierMatchInput(
                 product_category=product_category,
@@ -969,10 +1371,15 @@ class WorkflowOrchestrator:
         inquiry.status = InquiryStatus.waiting_for_quotes
         conversation.current_state = InquiryStatus.waiting_for_quotes.value
         route_messages: list[OutboundMessage] = []
+        push_messages: list[MobilePushMessage] = []
         supplier_by_id = {candidate.supplier_id: candidate for candidate in suppliers}
+        from app.cloud.cloud_tasks_service import CloudTasksService
+
         for match in match_result.matches:
             supplier_candidate = supplier_by_id.get(match.supplier_id)
             if not supplier_candidate or not supplier_candidate.phone:
+                continue
+            if match.supplier_id in existing_supplier_ids:
                 continue
             followup_generation = uuid4().hex
             route = InquirySupplierRoute(
@@ -988,7 +1395,6 @@ class WorkflowOrchestrator:
                 },
             )
             session.add(route)
-            from app.cloud.cloud_tasks_service import CloudTasksService
             CloudTasksService().schedule_supplier_followup(
                 inquiry_id=inquiry.id,
                 supplier_id=match.supplier_id,
@@ -1009,6 +1415,48 @@ class WorkflowOrchestrator:
                     ),
                 )
             )
+            push_messages.append(
+                MobilePushMessage(
+                    to_phone=supplier_candidate.phone,
+                    title="New matched request",
+                    body=f"{self._inquiry_code(inquiry)} is ready for your quote.",
+                    data={
+                        "event": "supplier_lead_created",
+                        "persona": "supplier",
+                        "inquiry_id": inquiry.id,
+                        "route_id": route.id,
+                    },
+                    priority="urgent",
+                    event_key=f"supplier-lead:{route.id}",
+                )
+            )
+
+        if not route_messages:
+            if existing_routes:
+                inquiry.status = InquiryStatus.waiting_for_quotes
+                conversation.current_state = InquiryStatus.waiting_for_quotes.value
+                return WorkflowResult(
+                    handled=True,
+                    response_text=(
+                        f"{self._inquiry_code(inquiry)} is already with {len(existing_routes)} supplier"
+                        f"{'s' if len(existing_routes) != 1 else ''}. I will share quotes as they come in."
+                    ),
+                )
+            inquiry.status = InquiryStatus.human_review
+            conversation.current_state = InquiryStatus.human_review.value
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    f"No reachable verified supplier is available for {self._inquiry_code(inquiry)} right now. "
+                    "Yaar will keep this inquiry open for manual review."
+                ),
+            )
+
+        expiry_delay = max(
+            1,
+            ceil(((inquiry.expires_at or self._expiry_for(inquiry.urgency)) - datetime.now(UTC)).total_seconds() / 60),
+        )
+        CloudTasksService().schedule_inquiry_expiry(inquiry.id, delay_minutes=expiry_delay)
 
         return WorkflowResult(
             handled=True,
@@ -1018,6 +1466,20 @@ class WorkflowOrchestrator:
                 "I will share quotes here as they come in."
             ),
             extra_outbound_messages=route_messages,
+            mobile_push_messages=[
+                MobilePushMessage(
+                    to_phone=user.phone_e164,
+                    title="Suppliers found",
+                    body=f"Yaar sent {self._inquiry_code(inquiry)} to {len(route_messages)} matching suppliers.",
+                    data={
+                        "event": "suppliers_found",
+                        "persona": "buyer",
+                        "inquiry_id": inquiry.id,
+                    },
+                    event_key=f"suppliers-found:{inquiry.id}",
+                ),
+                *push_messages,
+            ],
         )
 
     async def _handle_supplier_reply(
@@ -1044,6 +1506,14 @@ class WorkflowOrchestrator:
         inquiry = await session.get(Inquiry, route.inquiry_id)
         if not inquiry:
             return WorkflowResult(handled=True, response_text="This Yaar request is no longer available.")
+        if inquiry.status not in QUOTEABLE_INQUIRY_STATUSES:
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    f"{self._inquiry_code(inquiry)} is closed and is no longer accepting quotes. "
+                    "No action is required."
+                ),
+            )
 
         if raw_reply.strip().lower() in {"quote", "we have"}:
             return await self._send_supplier_quote_options(session, user, conversation, inquiry)
@@ -1057,40 +1527,37 @@ class WorkflowOrchestrator:
                 language=user.language,
             )
         )
-        route.replied_at = datetime.now(UTC)
-        route.status = self._route_status_from_quote(parsed.response_type)
 
         if parsed.response_type in {QuoteResponseType.reject, QuoteResponseType.no_stock}:
+            route.replied_at = datetime.now(UTC)
+            route.status = InquirySupplierRouteStatus.declined
             await self._update_inquiry_after_supplier_reply(session, inquiry)
             return WorkflowResult(
                 handled=True,
                 response_text=f"Thanks. I marked {self._inquiry_code(inquiry)} as {parsed.response_type.value.replace('_', ' ')}.",
             )
 
-        quote = Quote(
-            inquiry_id=inquiry.id,
-            supplier_id=supplier.id,
-            raw_reply=raw_reply,
-            structured_json=parsed.model_dump(mode="json"),
-            price=parsed.price,
-            currency=parsed.currency,
-            unit=parsed.unit,
-            availability=parsed.availability.value,
-            delivery_time=parsed.eta_text,
-            minimum_order_qty=parsed.minimum_order_qty,
-            notes=parsed.notes,
-        )
-        session.add(quote)
-        await session.flush()
-        inquiry.status = InquiryStatus.quotes_ready
+        if parsed.response_type != QuoteResponseType.quote or parsed.needs_clarification:
+            missing = ", ".join(parsed.missing_fields or ["price", "stock", "ETA", "MOQ"])
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    f"I need a complete quote for {self._inquiry_code(inquiry)} before sending it to the buyer.\n\n"
+                    f"Missing: {missing}.\n"
+                    "Tap We Have on the inquiry message to use the guided quote flow."
+                ),
+            )
 
-        buyer_phone = await self._buyer_phone_for_inquiry(session, inquiry)
-        buyer_messages = await self._buyer_quote_outbound_messages(session, inquiry, buyer_phone) if buyer_phone else []
-
-        return WorkflowResult(
-            handled=True,
-            response_text=f"Thanks. I saved your quote for {self._inquiry_code(inquiry)}.",
-            extra_outbound_messages=buyer_messages,
+        basis = "unit" if parsed.unit else "total"
+        return await self._quote_preview_result(
+            session,
+            supplier,
+            conversation,
+            inquiry,
+            route,
+            parsed,
+            raw_reply,
+            basis,
         )
 
     async def _ensure_buyer(self, session: AsyncSession, user: User) -> Buyer:
@@ -1105,23 +1572,9 @@ class WorkflowOrchestrator:
         return buyer
 
     async def _ensure_supplier(self, session: AsyncSession, user: User) -> Supplier:
-        # Supplier profile is created lazily so first supplier replies are not dropped.
-        self._set_role_value(user, UserRole.supplier)
         supplier = (await session.execute(select(Supplier).where(Supplier.user_id == user.id))).scalar_one_or_none()
-        if supplier:
-            return supplier
-        supplier = Supplier(
-            user_id=user.id,
-            shop_name=user.display_name or f"Supplier {user.phone_e164}",
-            categories=[],
-            products=[],
-            materials=[],
-            cities_served=[],
-            is_active=False,
-            metadata_json={"verification_status": "in_review"},
-        )
-        session.add(supplier)
-        await session.flush()
+        if not supplier or not supplier.is_active or (supplier.metadata_json or {}).get("verification_status") != "approved":
+            raise PermissionError("Supplier access must be created and activated by a Yaar admin")
         return supplier
 
     async def _get_active_inquiry(self, session: AsyncSession, conversation: Conversation) -> Inquiry | None:
@@ -1167,7 +1620,10 @@ class WorkflowOrchestrator:
         rows = (await session.execute(stmt)).all()
         candidates: list[SupplierCandidate] = []
         for supplier, user in rows:
-            if (supplier.metadata_json or {}).get("verification_status") != "approved":
+            supplier_metadata = supplier.metadata_json or {}
+            if supplier_metadata.get("verification_status") != "approved":
+                continue
+            if supplier_metadata.get("accepting_leads") is False:
                 continue
             if await self._active_supplier_route_count(session, supplier.id) >= 3:
                 continue
@@ -1176,6 +1632,7 @@ class WorkflowOrchestrator:
             candidates.append(
                 SupplierCandidate(
                     supplier_id=supplier.id,
+                    user_id=user.id,
                     shop_name=supplier.shop_name,
                     phone=user.phone_e164,
                     location=supplier.location,
@@ -1206,13 +1663,24 @@ class WorkflowOrchestrator:
         ).scalar_one()
 
     async def _supplier_within_radius(self, session: AsyncSession, inquiry: Inquiry, supplier: Supplier) -> bool:
-        # If both sides have GPS, enforce 50 km. If not, fall back to text/location matching.
+        # Route from the location attached to this inquiry, not an older buyer profile location.
         buyer = await session.get(Buyer, inquiry.buyer_id)
+        inquiry_gps = self._gps_from_metadata((inquiry.metadata_json or {}).get("gps"))
         buyer_gps = self._gps_from_metadata((buyer.metadata_json or {}).get("gps") if buyer else None)
+        source_gps = inquiry_gps or buyer_gps
         supplier_gps = self._gps_from_metadata((supplier.metadata_json or {}).get("gps"))
-        if not buyer_gps or not supplier_gps:
-            return True
-        return self._distance_km(buyer_gps, supplier_gps) <= 50
+        if not source_gps or not supplier_gps:
+            requested = str(inquiry.location or (inquiry.structured_json or {}).get("location") or "").lower()
+            coverage = " ".join([supplier.location or "", *(supplier.cities_served or [])]).lower()
+            requested_terms = {part for part in re.split(r"[^a-z0-9]+", requested) if len(part) >= 3}
+            coverage_terms = {part for part in re.split(r"[^a-z0-9]+", coverage) if len(part) >= 3}
+            return bool(requested_terms & coverage_terms)
+        radius = (supplier.metadata_json or {}).get("service_radius_km", 50)
+        try:
+            radius_km = max(1, min(500, int(radius)))
+        except (TypeError, ValueError):
+            radius_km = 50
+        return self._distance_km(source_gps, supplier_gps) <= radius_km
 
     async def _find_supplier_route_for_reply(
         self,
@@ -1270,11 +1738,24 @@ class WorkflowOrchestrator:
 
     async def _buyer_quote_summary(self, session: AsyncSession, inquiry: Inquiry) -> str:
         # Summarize all quotes collected so far for one buyer-facing update.
+        summary, _quotes_by_id = await self._buyer_quote_summary_result(session, inquiry)
+        recs = []
+        if summary.cheapest_option_number:
+            recs.append(f"Option {summary.cheapest_option_number} (Cheapest)")
+        if summary.fastest_option_number:
+            if summary.fastest_option_number != summary.cheapest_option_number:
+                recs.append(f"Option {summary.fastest_option_number} (Fastest)")
+        if recs:
+            recommendation_line = "Recommended: " + ", ".join(recs) + " based on comparable quote signals."
+            return f"{summary.summary_text}\n\n{recommendation_line}"
+        return summary.summary_text
+
+    async def _buyer_quote_summary_result(self, session: AsyncSession, inquiry: Inquiry):
         quote_rows = (
             await session.execute(
                 select(Quote, Supplier)
                 .join(Supplier, Supplier.id == Quote.supplier_id)
-                .where(Quote.inquiry_id == inquiry.id)
+                .where(Quote.inquiry_id == inquiry.id, Quote.is_current.is_(True))
                 .order_by(Quote.created_at.asc())
             )
         ).all()
@@ -1290,21 +1771,12 @@ class WorkflowOrchestrator:
         summary = await self.quote_summarizer.summarize(
             BuyerQuoteSummaryInput(
                 inquiry_id=self._inquiry_code(inquiry),
-                product_label=inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key"),
+                product_label=(inquiry.metadata_json or {}).get("product_name") or (inquiry.metadata_json or {}).get("product_key"),
                 quotes=parsed_quotes,
                 include_supplier_identity=False,
             )
         )
-        recs = []
-        if summary.cheapest_option_number:
-            recs.append(f"Option {summary.cheapest_option_number} (Cheapest)")
-        if summary.fastest_option_number:
-            if summary.fastest_option_number != summary.cheapest_option_number:
-                recs.append(f"Option {summary.fastest_option_number} (Fastest)")
-        if recs:
-            recommendation_line = "Recommended: " + ", ".join(recs) + " based on price/availability signals."
-            return f"{summary.summary_text}\n\n{recommendation_line}"
-        return summary.summary_text
+        return summary, {quote.id: quote for quote, _supplier in quote_rows}
 
     async def _buyer_quote_outbound_messages(
         self,
@@ -1313,25 +1785,21 @@ class WorkflowOrchestrator:
         buyer_phone: str,
     ) -> list[OutboundMessage]:
         # Send one summary plus one confirmable message per available quote.
-        summary_text = await self._buyer_quote_summary(session, inquiry)
+        summary, quotes_by_id = await self._buyer_quote_summary_result(session, inquiry)
+        summary_text = summary.summary_text
         messages = [OutboundMessage(to_phone=buyer_phone, body=summary_text)]
-        rows = (
-            await session.execute(
-                select(Quote, Supplier)
-                .join(Supplier, Supplier.id == Quote.supplier_id)
-                .where(Quote.inquiry_id == inquiry.id)
-                .order_by(Quote.created_at.asc())
-            )
-        ).all()
-        for index, (quote, supplier) in enumerate(rows, start=1):
-            if quote.price is None:
+        for option in summary.options:
+            quote = quotes_by_id.get(option.quote_id)
+            if not quote or quote.price is None:
                 continue
             body = (
-                f"Quote option {index} for {self._inquiry_code(inquiry)}\n"
-                f"Price: {quote.currency} {quote.price:g}{'/' + quote.unit if quote.unit else ''}\n"
-                f"Stock: {quote.availability or 'unclear'}\n"
-                f"ETA: {quote.delivery_time or 'TBD'}\n"
-                f"MOQ: {quote.minimum_order_qty if quote.minimum_order_qty is not None else 'TBD'}"
+                f"Quote option {option.option_number} for {self._inquiry_code(inquiry)}\n"
+                f"Price: {option.price_text}\n"
+                f"Stock: {option.stock_text}\n"
+                f"ETA: {option.eta_text}\n"
+                f"MOQ: {option.moq_text}\n\n"
+                "Accepting shares your WhatsApp number with this supplier. Yaar does not process payment "
+                "or guarantee the transaction."
             )
             messages.append(
                 OutboundMessage(
@@ -1340,54 +1808,104 @@ class WorkflowOrchestrator:
                     interaction=OutboundInteraction(
                         body=body,
                         buttons=[
-                            ReplyButton(id=f"confirm_quote_{quote.id}", title="Confirm"),
-                            ReplyButton(id=f"contact_quote_{quote.id}", title="Contact"),
+                            ReplyButton(id=f"confirm_quote_{quote.id}", title="Accept & Share"),
                         ],
                     ),
                 )
             )
         return messages
 
-    async def _confirm_quote_selection(self, session: AsyncSession, user: User, body: str) -> WorkflowResult:
+    async def _confirm_quote_selection(
+        self,
+        session: AsyncSession,
+        user: User,
+        body: str,
+        channel: str = "whatsapp",
+    ) -> WorkflowResult:
         # Buyer selects a quote to either contact or confirm.
         is_confirm = body.startswith("confirm_quote_")
         prefix = "confirm_quote_" if is_confirm else "contact_quote_"
         quote_id = body.replace(prefix, "", 1)
-        quote = await session.get(Quote, quote_id)
-        if not quote:
+        quote = await session.get(Quote, quote_id, with_for_update=True)
+        if not quote or quote.is_current is False:
             return WorkflowResult(handled=True, response_text="I could not find that quote. Type help for options.")
-        inquiry = await session.get(Inquiry, quote.inquiry_id)
+        inquiry = await session.get(Inquiry, quote.inquiry_id, with_for_update=True)
         if not inquiry:
             return WorkflowResult(handled=True, response_text="This inquiry is no longer available.")
+
+        buyer = (
+            await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+        ).scalar_one_or_none()
+        if not buyer or inquiry.buyer_id != buyer.id:
+            return WorkflowResult(
+                handled=True,
+                response_text="This quote does not belong to your Yaar buyer account.",
+            )
+
+        if not is_confirm:
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "Supplier contact details are shared only after you accept a quote. "
+                    "Open the quote again and choose Accept & Share Contact when you are ready."
+                ),
+            )
         
-        # Allow selections in buyer_reviewing, supplier_selected, and quotes_ready states so buyer can select multiple quotes
-        if inquiry.status not in {InquiryStatus.buyer_reviewing, InquiryStatus.supplier_selected, InquiryStatus.quotes_ready}:
+        metadata = dict(inquiry.metadata_json or {})
+        selected_quote_id = metadata.get("selected_quote_id") or metadata.get("confirmed_quote_id")
+        if inquiry.status == InquiryStatus.supplier_selected:
+            if selected_quote_id == quote.id:
+                supplier = await session.get(Supplier, quote.supplier_id)
+                supplier_user = await session.get(User, supplier.user_id) if supplier else None
+                return WorkflowResult(
+                    handled=True,
+                    response_text=(
+                        f"Quote already confirmed for {self._inquiry_code(inquiry)}.\n\n"
+                        f"Supplier: {(supplier.shop_name if supplier else 'Supplier')}\n"
+                        f"Mobile Number: {(supplier_user.phone_e164 if supplier_user else 'not available')}"
+                    ),
+                )
+            return WorkflowResult(
+                handled=True,
+                response_text=f"This inquiry {self._inquiry_code(inquiry)} already has a confirmed supplier.",
+            )
+
+        if inquiry.status not in {InquiryStatus.buyer_reviewing, InquiryStatus.quotes_ready}:
             return WorkflowResult(
                 handled=True,
                 response_text=f"This inquiry {self._inquiry_code(inquiry)} is no longer in review status.",
             )
 
-        supplier = await session.get(Supplier, quote.supplier_id)
+        supplier = await session.get(Supplier, quote.supplier_id, with_for_update=True)
         supplier_user = await session.get(User, supplier.user_id) if supplier else None
         
-        # Transition status to supplier_selected (which is non-terminal, allowing further selections)
+        if await self.is_credit_system_enabled(session):
+            order_value = self.calculate_quote_order_value(
+                quote.price,
+                inquiry.structured_json or {},
+                (quote.structured_json or {}).get("price_basis"),
+            )
+            credit_cost = self.calculate_credit_cost(order_value)
+            current_balance = supplier.credit_balance if supplier and supplier.credit_balance is not None else 0
+            if current_balance < credit_cost:
+                return WorkflowResult(
+                    handled=True,
+                    response_text=(
+                        "This supplier no longer has enough Yaar Credits to accept the lead. "
+                        "Please review another quote while Yaar asks the supplier to top up."
+                    ),
+                )
+
         inquiry.status = InquiryStatus.supplier_selected
-        
-        # Track selected quotes in metadata
-        metadata = inquiry.metadata_json or {}
-        if is_confirm:
-            accepted_list = metadata.get("accepted_quote_ids", [])
-            if quote.id not in accepted_list:
-                accepted_list.append(quote.id)
-            metadata["accepted_quote_ids"] = accepted_list
-            metadata["selected_quote_id"] = quote.id
-            metadata["selected_supplier_id"] = quote.supplier_id
-        else:
-            contacted_list = metadata.get("contacted_quote_ids", [])
-            if quote.id not in contacted_list:
-                contacted_list.append(quote.id)
-            metadata["contacted_quote_ids"] = contacted_list
-            
+        metadata["accepted_quote_ids"] = [quote.id]
+        metadata["selected_quote_id"] = quote.id
+        metadata["selected_supplier_id"] = quote.supplier_id
+        metadata["confirmed_quote_id"] = quote.id
+        metadata["confirmed_supplier_id"] = quote.supplier_id
+        metadata["confirmed_at"] = datetime.now(UTC).isoformat()
+        metadata["confirmed_channel"] = channel
+        if supplier_user:
+            metadata["confirmed_supplier_phone"] = supplier_user.phone_e164
         inquiry.metadata_json = metadata
         from sqlalchemy.orm.attributes import flag_modified
         flag_modified(inquiry, "metadata_json")
@@ -1397,7 +1915,11 @@ class WorkflowOrchestrator:
         if is_confirm:
             if await self.is_credit_system_enabled(session):
                 # Deduct credits from the selected supplier
-                order_value = self.calculate_quote_order_value(quote.price, inquiry.structured_json or {})
+                order_value = self.calculate_quote_order_value(
+                    quote.price,
+                    inquiry.structured_json or {},
+                    (quote.structured_json or {}).get("price_basis"),
+                )
                 credit_cost = self.calculate_credit_cost(order_value)
 
                 # Tag the inquiry in metadata
@@ -1411,7 +1933,7 @@ class WorkflowOrchestrator:
                 if not quote_struct.get("credits_deducted"):
                     # Deduct credits
                     current_bal = supplier.credit_balance if supplier.credit_balance is not None else 0
-                    supplier.credit_balance = max(0, current_bal - credit_cost)
+                    supplier.credit_balance = current_bal - credit_cost
 
                     # Mark quote as deducted
                     quote_struct["credits_deducted"] = True
@@ -1432,7 +1954,7 @@ class WorkflowOrchestrator:
 
             # Send acceptance message to the accepted supplier
             if supplier_user and supplier_user.phone:
-                product = inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key") or "hardware item"
+                product = (inquiry.metadata_json or {}).get("product_name") or (inquiry.metadata_json or {}).get("product_key") or "hardware item"
                 price_str = f"{quote.currency or 'Rs'} {float(quote.price):g}"
                 if quote.unit:
                     price_str += f" per {quote.unit}"
@@ -1451,20 +1973,32 @@ class WorkflowOrchestrator:
                 f"Supplier: {(supplier.shop_name if supplier else 'Supplier')}\n"
                 f"Mobile Number: {(supplier_user.phone_e164 if supplier_user else 'not available')}\n\n"
                 "An acceptance notification has been sent to the supplier. You can also contact them directly via their mobile number. "
-                "You can still contact or confirm other quotes for this inquiry if needed."
-            )
-        else:
-            response_text = (
-                f"Contact details for {(supplier.shop_name if supplier else 'Supplier')} regarding {self._inquiry_code(inquiry)}:\n\n"
-                f"Mobile Number: {(supplier_user.phone_e164 if supplier_user else 'not available')}\n\n"
-                "You can contact the supplier directly via their mobile number. "
-                "You can still contact or confirm other quotes for this inquiry if needed."
+                "Your WhatsApp number was shared with this supplier. Yaar does not process payment "
+                "or guarantee the transaction."
             )
 
         return WorkflowResult(
             handled=True,
             response_text=response_text,
-            extra_outbound_messages=extra_messages
+            extra_outbound_messages=extra_messages,
+            mobile_push_messages=(
+                [
+                    MobilePushMessage(
+                        to_phone=supplier_user.phone_e164,
+                        title="Your quote was accepted",
+                        body=f"The buyer selected your quote for {self._inquiry_code(inquiry)}.",
+                        data={
+                            "event": "quote_confirmed",
+                            "persona": "supplier",
+                            "inquiry_id": inquiry.id,
+                            "quote_id": quote.id,
+                        },
+                        event_key=f"quote-confirmed:{quote.id}",
+                    )
+                ]
+                if supplier_user
+                else None
+            ),
         )
 
     async def _supplier_pending_inquiries(self, session: AsyncSession, user: User) -> WorkflowResult:
@@ -1483,7 +2017,8 @@ class WorkflowOrchestrator:
                 .join(Inquiry, Inquiry.id == InquirySupplierRoute.inquiry_id)
                 .where(
                     InquirySupplierRoute.supplier_id == supplier.id,
-                    InquirySupplierRoute.status.in_([InquirySupplierRouteStatus.sent, InquirySupplierRouteStatus.no_response]),
+                    InquirySupplierRoute.status == InquirySupplierRouteStatus.sent,
+                    Inquiry.status.in_(QUOTEABLE_INQUIRY_STATUSES),
                 )
                 .order_by(InquirySupplierRoute.created_at.desc())
             )
@@ -1493,13 +2028,13 @@ class WorkflowOrchestrator:
 
         rows = []
         for route, inquiry in routes[:10]:
-            product = inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key") or "hardware item"
+            product = (inquiry.metadata_json or {}).get("product_name") or (inquiry.metadata_json or {}).get("product_key") or "hardware item"
             code = self._inquiry_code(inquiry)
             rows.append(
                 ListRow(
                     id=f"inbox_inquiry_{code}",
                     title=code,
-                    description=f"{product} - {inquiry.location or 'location TBD'}"[:72]
+                    description=f"{product} - quote before {inquiry.expires_at.strftime('%H:%M') if inquiry.expires_at else 'closing'}"[:72]
                 )
             )
 
@@ -1513,6 +2048,301 @@ class WorkflowOrchestrator:
             )
         )
 
+    async def _buyer_inquiries(self, session: AsyncSession, user: User) -> WorkflowResult:
+        buyer = (
+            await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+        ).scalar_one_or_none()
+        if not buyer:
+            return WorkflowResult(
+                handled=True,
+                response_text="No buyer profile or sourcing inquiries were found for this account.",
+            )
+        inquiries = (
+            await session.execute(
+                select(Inquiry)
+                .where(Inquiry.buyer_id == buyer.id)
+                .order_by(Inquiry.created_at.desc())
+                .limit(10)
+            )
+        ).scalars().all()
+        if not inquiries:
+            return WorkflowResult(
+                handled=True,
+                response_text="You have no sourcing inquiries yet. Choose New Sourcing Inquiry to begin.",
+            )
+        rows = []
+        for inquiry in inquiries:
+            product = (inquiry.metadata_json or {}).get("product_name") or "Hardware request"
+            status = inquiry.status.value if hasattr(inquiry.status, "value") else str(inquiry.status)
+            rows.append(
+                ListRow(
+                    id=f"buyer_inquiry_{self._inquiry_code(inquiry)}",
+                    title=self._inquiry_code(inquiry),
+                    description=f"{product} - {status.replace('_', ' ')}"[:72],
+                )
+            )
+        return WorkflowResult(
+            handled=True,
+            response_interaction=OutboundInteraction(
+                body="Your latest Yaar sourcing inquiries. Select one to view its current status.",
+                rows=rows,
+                list_button_text="My Inquiries",
+            ),
+        )
+
+    async def _buyer_reorder_options(self, session: AsyncSession, user: User) -> WorkflowResult:
+        buyer = (
+            await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+        ).scalar_one_or_none()
+        if not buyer:
+            return WorkflowResult(handled=True, response_text="No previous buyer requests were found.")
+        inquiries = (
+            await session.execute(
+                select(Inquiry)
+                .where(
+                    Inquiry.buyer_id == buyer.id,
+                    Inquiry.status.in_(REORDERABLE_INQUIRY_STATUSES),
+                )
+                .order_by(Inquiry.created_at.desc())
+                .limit(10)
+            )
+        ).scalars().all()
+        if not inquiries:
+            return WorkflowResult(
+                handled=True,
+                response_text="No completed or expired request is available to reorder yet.",
+            )
+        rows = []
+        for inquiry in inquiries:
+            product = (inquiry.metadata_json or {}).get("product_name") or "Hardware request"
+            quantity = (inquiry.structured_json or {}).get("quantity")
+            description = f"{product}{f' - {quantity}' if quantity else ''}"
+            rows.append(
+                ListRow(
+                    id=f"reorder_inquiry_{self._inquiry_code(inquiry)}",
+                    title=self._inquiry_code(inquiry),
+                    description=description[:72],
+                )
+            )
+        return WorkflowResult(
+            handled=True,
+            response_interaction=OutboundInteraction(
+                body="Choose a previous request. Yaar will copy its details for review before contacting suppliers.",
+                rows=rows,
+                list_button_text="Order Again",
+            ),
+        )
+
+    async def _reorder_buyer_inquiry(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        body: str,
+        message_id: str,
+    ) -> WorkflowResult:
+        buyer = (
+            await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+        ).scalar_one_or_none()
+        if not buyer:
+            return WorkflowResult(handled=True, response_text="Buyer profile not found.")
+        code = body.removeprefix("reorder_inquiry_").upper()
+        inquiries = (
+            await session.execute(
+                select(Inquiry)
+                .where(Inquiry.buyer_id == buyer.id)
+                .order_by(Inquiry.created_at.desc())
+            )
+        ).scalars().all()
+        source = next((item for item in inquiries if self._inquiry_code(item) == code), None)
+        if not source:
+            return WorkflowResult(handled=True, response_text="I could not find that request in your account.")
+        draft, idempotent = await create_reorder_draft(
+            session,
+            buyer,
+            source,
+            source_channel="whatsapp",
+            idempotency_key=f"whatsapp:{message_id}",
+        )
+        return self._confirmation_response(
+            conversation,
+            draft,
+            "Previous details copied." if not idempotent else "This reorder draft is already open.",
+        )
+
+    async def _buyer_inquiry_detail(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        body: str,
+    ) -> WorkflowResult:
+        buyer = (
+            await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+        ).scalar_one_or_none()
+        if not buyer:
+            return WorkflowResult(handled=True, response_text="Buyer profile not found.")
+        code = body.removeprefix("buyer_inquiry_").upper()
+        inquiries = (
+            await session.execute(
+                select(Inquiry).where(Inquiry.buyer_id == buyer.id).order_by(Inquiry.created_at.desc())
+            )
+        ).scalars().all()
+        inquiry = next((item for item in inquiries if self._inquiry_code(item) == code), None)
+        if not inquiry:
+            return WorkflowResult(handled=True, response_text="I could not find that inquiry in your account.")
+
+        status = inquiry.status.value if hasattr(inquiry.status, "value") else str(inquiry.status)
+        product = (inquiry.metadata_json or {}).get("product_name") or "Hardware request"
+        lines = [
+            f"{code}: {product}",
+            f"Status: {status.replace('_', ' ').title()}",
+            f"Created: {inquiry.created_at.strftime('%d %b, %H:%M') if inquiry.created_at else 'Recently'}",
+        ]
+        if inquiry.expires_at and inquiry.status in QUOTEABLE_INQUIRY_STATUSES:
+            lines.append(f"Quote window closes: {inquiry.expires_at.strftime('%d %b, %H:%M')}")
+
+        if inquiry.status in {InquiryStatus.missing_specs, InquiryStatus.ready_to_route}:
+            conversation.active_inquiry_id = inquiry.id
+            conversation.current_state = inquiry.status.value
+            if inquiry.status == InquiryStatus.ready_to_route:
+                return self._confirmation_response(conversation, inquiry)
+            metadata = conversation.metadata_json or {}
+            if metadata.get("question"):
+                return self._missing_spec_response_from_plan(
+                    metadata.get("question"),
+                    metadata.get("next_label"),
+                    metadata.get("options") or [],
+                )
+            lines.append("Send the missing product detail to continue.")
+
+        if inquiry.status in {
+            InquiryStatus.waiting_for_quotes,
+            InquiryStatus.quotes_ready,
+            InquiryStatus.buyer_reviewing,
+        }:
+            quote_count = (
+                await session.execute(
+                    select(func.count(Quote.id)).where(
+                        Quote.inquiry_id == inquiry.id,
+                        Quote.is_current.is_(True),
+                    )
+                )
+            ).scalar_one()
+            lines.append(f"Quotes received: {quote_count}")
+        else:
+            quote_count = 0
+
+        rows = []
+        if quote_count:
+            rows.append(
+                ListRow(
+                    id=f"buyer_quotes_{code}",
+                    title="Review Quotes",
+                    description=f"Compare {quote_count} supplier quote{'s' if quote_count != 1 else ''}",
+                )
+            )
+        if inquiry.status not in {
+            InquiryStatus.closed,
+            InquiryStatus.cancelled,
+            InquiryStatus.expired,
+            InquiryStatus.supplier_selected,
+        }:
+            conversation.active_inquiry_id = inquiry.id
+            rows.append(ListRow(id="cancel_inquiry", title="Cancel Inquiry", description="Stop supplier quoting"))
+        if inquiry.status in REORDERABLE_INQUIRY_STATUSES:
+            rows.append(
+                ListRow(
+                    id=f"reorder_inquiry_{code}",
+                    title="Order Again",
+                    description="Copy these details into a new request",
+                )
+            )
+        rows.append(ListRow(id="buyer_inquiries", title="Back to Inquiries", description="View all recent inquiries"))
+        return WorkflowResult(
+            handled=True,
+            response_interaction=OutboundInteraction(
+                body="\n".join(lines),
+                rows=rows,
+                list_button_text="Inquiry Actions",
+            ),
+        )
+
+    async def _buyer_quotes_for_inquiry(
+        self,
+        session: AsyncSession,
+        user: User,
+        body: str,
+    ) -> WorkflowResult:
+        buyer = (
+            await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+        ).scalar_one_or_none()
+        code = body.removeprefix("buyer_quotes_").upper()
+        if not buyer:
+            return WorkflowResult(handled=True, response_text="Buyer profile not found.")
+        inquiries = (
+            await session.execute(select(Inquiry).where(Inquiry.buyer_id == buyer.id))
+        ).scalars().all()
+        inquiry = next((item for item in inquiries if self._inquiry_code(item) == code), None)
+        if not inquiry:
+            return WorkflowResult(handled=True, response_text="This inquiry does not belong to your account.")
+        summary, _quotes_by_id = await self._buyer_quote_summary_result(session, inquiry)
+        if not summary.options:
+            return WorkflowResult(
+                handled=True,
+                response_text=f"No usable quotes have been received for {code} yet.",
+            )
+        rows = [
+            ListRow(
+                id=f"buyer_quote_{option.quote_id}",
+                title=f"Option {option.option_number}: {option.price_text}"[:24],
+                description=f"{option.stock_text}, ETA {option.eta_text}, MOQ {option.moq_text}"[:72],
+            )
+            for option in summary.options
+        ]
+        return WorkflowResult(
+            handled=True,
+            response_interaction=OutboundInteraction(
+                body=summary.summary_text,
+                rows=rows,
+                list_button_text="View Quote",
+            ),
+        )
+
+    async def _buyer_quote_detail(
+        self,
+        session: AsyncSession,
+        user: User,
+        body: str,
+    ) -> WorkflowResult:
+        quote_id = body.removeprefix("buyer_quote_")
+        quote = await session.get(Quote, quote_id)
+        inquiry = await session.get(Inquiry, quote.inquiry_id) if quote else None
+        buyer = (
+            await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+        ).scalar_one_or_none()
+        if not quote or quote.is_current is False or not inquiry or not buyer or inquiry.buyer_id != buyer.id:
+            return WorkflowResult(handled=True, response_text="This quote does not belong to your account.")
+        price_basis = (quote.structured_json or {}).get("price_basis")
+        price_label = "per unit" if price_basis == "unit" else "total order"
+        body_text = (
+            f"Quote for {self._inquiry_code(inquiry)}\n\n"
+            f"Price: {quote.currency} {quote.price:g} ({price_label})\n"
+            f"Stock: {quote.availability or 'unclear'}\n"
+            f"ETA: {quote.delivery_time or 'TBD'}\n"
+            f"MOQ: {quote.minimum_order_qty if quote.minimum_order_qty is not None else 'TBD'}\n"
+            f"Notes: {quote.notes or 'None'}\n\n"
+            "Accepting shares your WhatsApp number with this supplier. Yaar does not process payment "
+            "or guarantee the transaction."
+        )
+        return WorkflowResult(
+            handled=True,
+            response_interaction=OutboundInteraction(
+                body=body_text,
+                buttons=[ReplyButton(id=f"confirm_quote_{quote.id}", title="Accept & Share")],
+            ),
+        )
+
     async def _show_credit_options(self, session: AsyncSession, user: User, conversation: Conversation) -> WorkflowResult:
         supplier = (await session.execute(select(Supplier).where(Supplier.user_id == user.id))).scalar_one_or_none()
         if not supplier:
@@ -1521,16 +2351,15 @@ class WorkflowOrchestrator:
                 response_text="Yaar Credits are used by suppliers to submit quotes. Please register as a supplier first by typing 'supply'."
             )
 
-        self._reset_conversation(conversation)
-
         interaction = OutboundInteraction(
             body=(
-                f"💳 **Yaar Credit Balance**\n\n"
-                f"Your current balance: **{supplier.credit_balance} Credits**\n\n"
-                f"To purchase more credits, please select a package below securely via PayU:\n\n"
-                f"• **50 Credits** - Rs 500\n"
-                f"• **100 Credits** - Rs 900\n"
-                f"• **1000 Credits** - Rs 8,000"
+                "Yaar Credit Balance\n\n"
+                f"Current balance: {supplier.credit_balance} credits\n\n"
+                "Select a PayU package:\n"
+                "50 credits - Rs 500\n"
+                "100 credits - Rs 900\n"
+                "1000 credits - Rs 8,000\n\n"
+                "Any quote draft you started will remain saved."
             ),
             buttons=[
                 ReplyButton(id="buy_pack_50", title="50 Credits"),
@@ -1550,8 +2379,6 @@ class WorkflowOrchestrator:
                 handled=True,
                 response_text="No supplier profile found. Please register as a supplier first by typing 'supply'."
             )
-
-        self._reset_conversation(conversation)
 
         if body == "buy_pack_50":
             credits = 50
@@ -1582,12 +2409,12 @@ class WorkflowOrchestrator:
         checkout_url = f"{base_url.rstrip('/')}{settings.api_v1_prefix}/payu/checkout?txnid={txnid}"
 
         response_text = (
-            f"🔗 **Complete Credit Purchase**\n\n"
-            f"You selected: **{credits} Credits**\n"
-            f"Amount to pay: **Rs. {amount}**\n\n"
-            f"Please click the link below to complete your payment securely via PayU:\n"
+            "Complete Credit Purchase\n\n"
+            f"Package: {credits} credits\n"
+            f"Amount: Rs {amount:g}\n\n"
+            "Complete payment securely through PayU:\n"
             f"{checkout_url}\n\n"
-            f"_Note: Your credit balance will be updated automatically on WhatsApp once the payment is completed._"
+            "Your balance updates automatically after payment. Your quote draft remains saved."
         )
         return WorkflowResult(
             handled=True,
@@ -1595,12 +2422,13 @@ class WorkflowOrchestrator:
         )
 
     async def _update_inquiry_after_supplier_reply(self, session: AsyncSession, inquiry: Inquiry) -> None:
-        # If every route has replied negatively, keep the inquiry open for human/backup routing.
+        # Close automated collection only when every routed supplier has made a terminal decision.
         routes = (
             await session.execute(select(InquirySupplierRoute).where(InquirySupplierRoute.inquiry_id == inquiry.id))
         ).scalars().all()
         if routes and all(route.status in {InquirySupplierRouteStatus.declined, InquirySupplierRouteStatus.replied} for route in routes):
-            inquiry.status = InquiryStatus.human_review
+            has_quote = any(route.status == InquirySupplierRouteStatus.replied for route in routes)
+            inquiry.status = InquiryStatus.buyer_reviewing if has_quote else InquiryStatus.human_review
 
     async def _cancel_active_inquiry(
         self,
@@ -1612,8 +2440,48 @@ class WorkflowOrchestrator:
         inquiry = await self._get_active_inquiry(session, conversation)
         if inquiry:
             inquiry.status = InquiryStatus.cancelled
+            route_rows = (
+                await session.execute(
+                    select(InquirySupplierRoute, Supplier, User)
+                    .join(Supplier, Supplier.id == InquirySupplierRoute.supplier_id)
+                    .join(User, User.id == Supplier.user_id)
+                    .where(
+                        InquirySupplierRoute.inquiry_id == inquiry.id,
+                        InquirySupplierRoute.status.in_(
+                            [
+                                InquirySupplierRouteStatus.sent,
+                                InquirySupplierRouteStatus.no_response,
+                                InquirySupplierRouteStatus.failed,
+                            ]
+                        ),
+                    )
+                )
+            ).all()
+            supplier_messages: list[OutboundMessage] = []
+            for route, _supplier, supplier_user in route_rows:
+                route.status = InquirySupplierRouteStatus.declined
+                route.metadata_json = {
+                    **(route.metadata_json or {}),
+                    "cancelled_by_buyer": True,
+                    "followup_generation": uuid4().hex,
+                }
+                supplier_messages.append(
+                    OutboundMessage(
+                        to_phone=supplier_user.phone_e164,
+                        body=(
+                            f"{self._inquiry_code(inquiry)} was cancelled by the buyer and is no longer "
+                            "accepting quotes. No action is required."
+                        ),
+                    )
+                )
             self._reset_conversation(conversation)
-            return WorkflowResult(handled=True, response_text=f"Cancelled {self._inquiry_code(inquiry)}.")
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    f"Cancelled {self._inquiry_code(inquiry)}. Suppliers can no longer submit quotes."
+                ),
+                extra_outbound_messages=supplier_messages,
+            )
         self._reset_conversation(conversation)
         return WorkflowResult(handled=True, response_text="No active inquiry to cancel. Type hi for the main menu.")
 
@@ -1630,6 +2498,11 @@ class WorkflowOrchestrator:
             "options": plan.options,
         }
 
+    def _store_inquiry_spec_prompt(self, inquiry: Inquiry, plan) -> None:
+        metadata = dict(inquiry.metadata_json or {})
+        metadata["spec_prompt"] = build_spec_prompt(plan)
+        inquiry.metadata_json = metadata
+
     def _confirmation_response(
         self,
         conversation: Conversation,
@@ -1645,7 +2518,8 @@ class WorkflowOrchestrator:
             lines.append(prefix_text)
             lines.append("")
         lines.extend([f"Please confirm before I send this to suppliers.", "", f"I understood request {self._inquiry_code(inquiry)}:"])
-        product = inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key") or "not sure"
+        inquiry_metadata = inquiry.metadata_json or {}
+        product = inquiry_metadata.get("product_name") or inquiry_metadata.get("product_key") or "not sure"
         lines.append(f"Item: {product}")
         
         standard_labels = {
@@ -1674,18 +2548,18 @@ class WorkflowOrchestrator:
                 lines.append(f"{label}: {value}")
                 
         lines.append("")
-        lines.append("If any specs is remaining according to you while in inquiry add in formatted manner (e.g. key: value)")
-        lines.append("")
-        lines.append("Is this correct?")
+        lines.append("Check these details before Yaar sends the request to suppliers.")
         return WorkflowResult(
             handled=True,
             response_interaction=OutboundInteraction(
                 body="\n".join(lines),
-                buttons=[
-                    ReplyButton(id="confirm_inquiry", title="Confirm"),
-                    ReplyButton(id="edit_inquiry", title="Edit"),
-                    ReplyButton(id="cancel_inquiry", title="Cancel"),
+                rows=[
+                    ListRow(id="confirm_inquiry", title="Confirm & Send", description="Send to matched suppliers"),
+                    ListRow(id="edit_inquiry", title="Edit Requirement", description="Replace the requirement text"),
+                    ListRow(id="add_inquiry_detail", title="Add Another Detail", description="Add one optional specification"),
+                    ListRow(id="cancel_inquiry", title="Cancel", description="Discard this inquiry"),
                 ],
+                list_button_text="Review Request",
             ),
         )
 
@@ -1746,20 +2620,52 @@ class WorkflowOrchestrator:
         # Supplier prompt includes the inquiry code because replies must map back cleanly.
         structured = inquiry.structured_json or {}
         lines = [f"Yaar Request {self._inquiry_code(inquiry)}"]
-        product = inquiry.metadata_json.get("product_name") or inquiry.metadata_json.get("product_key") or "hardware item"
+        inquiry_metadata = inquiry.metadata_json or {}
+        product = inquiry_metadata.get("product_name") or inquiry_metadata.get("product_key") or "hardware item"
         lines.append(f"Item: {product}")
-        for key, label in [
-            ("diameter", "Diameter"),
-            ("size", "Size"),
-            ("length", "Length"),
-            ("material", "Material"),
-            ("quantity", "Qty"),
-            ("location", "Location"),
-            ("urgency", "Urgency"),
-        ]:
-            value = structured.get(key) or getattr(inquiry, key, None)
-            if value:
-                lines.append(f"{label}: {value}")
+
+        standard_labels = {
+            "subcategory": "Type",
+            "diameter": "Diameter",
+            "size": "Size",
+            "length": "Length",
+            "material": "Material",
+            "quantity": "Qty",
+            "urgency": "Urgency",
+        }
+        private_location_keys = {
+            "address",
+            "buyer_location",
+            "coordinates",
+            "delivery_address",
+            "delivery_location",
+            "destination",
+            "gps",
+            "lat",
+            "latitude",
+            "lng",
+            "location",
+            "longitude",
+            "shipping_address",
+            "shipping_location",
+        }
+
+        # Preserve every buyer-confirmed specification instead of dropping fields
+        # that are not part of a fixed, product-agnostic allowlist. Buyer location
+        # remains stored for matching but is intentionally excluded from suppliers.
+        for key, value in structured.items():
+            normalized_key = key.strip().lower()
+            is_private_location = normalized_key in private_location_keys or normalized_key.endswith(
+                ("_address", "_coordinates", "_latitude", "_location", "_longitude")
+            )
+            if is_private_location or normalized_key == "urgency" or not value:
+                continue
+            label = standard_labels.get(normalized_key) or normalized_key.replace("_", " ").title()
+            lines.append(f"{label}: {value}")
+
+        urgency = structured.get("urgency") or inquiry.urgency
+        if urgency:
+            lines.append(f"Urgency: {urgency}")
         lines.append("")
         lines.append(f"Can you quote {self._inquiry_code(inquiry)}?")
         lines.append("Reply with price, stock, ETA, and MOQ.")
@@ -1810,7 +2716,7 @@ class WorkflowOrchestrator:
             InquiryStatus.ready_to_route.value,
         }:
             return True
-        if user.role in {UserRole.buyer, UserRole.both, UserRole.unknown} and routed.intent in {
+        if user.role in {UserRole.buyer, UserRole.unknown} and routed.intent in {
             MessageIntent.new_inquiry,
             MessageIntent.clarification_answer,
         }:
@@ -1902,6 +2808,121 @@ class WorkflowOrchestrator:
         if user.role == UserRole.unknown:
             user.role = role
 
+    def _privacy_consent_required(self, user: User) -> bool:
+        # Existing registered profiles are grandfathered; every new registration is gated.
+        return user.role == UserRole.unknown and user.privacy_consent_at is None
+
+    def _privacy_policy_cta(self) -> OutboundInteraction:
+        return OutboundInteraction(
+            body=(
+                "Yaar Privacy Policy\n\n"
+                "Review how Yaar handles WhatsApp messages, contact details, mandatory "
+                "location, AI processing, supplier routing, retention, and your choices."
+            ),
+            cta_url=settings.privacy_policy_url,
+            cta_label="View Privacy Policy",
+        )
+
+    def _privacy_consent_prompt(self, user: User) -> WorkflowResult:
+        consent_body = (
+            "Before you register\n\n"
+            "Please review and agree to Yaar's Privacy Policy. By tapping Agree & Continue, "
+            "you confirm that you are 18 or older and consent to Yaar processing your "
+            "WhatsApp messages, contact details, and mandatory location for registration, "
+            "matching, quotes, support, security, and service communications.\n\n"
+            "Your location is used internally for matching and is not shown in supplier RFQs. "
+            "Promotional messages can be stopped separately at any time."
+        )
+        return WorkflowResult(
+            handled=True,
+            extra_outbound_messages=[
+                OutboundMessage(
+                    to_phone=user.phone_e164,
+                    body=self._privacy_policy_cta().body,
+                    interaction=self._privacy_policy_cta(),
+                )
+            ],
+            response_interaction=OutboundInteraction(
+                body=consent_body,
+                buttons=[
+                    ReplyButton(id="privacy_agree", title="Agree & Continue"),
+                    ReplyButton(id="privacy_not_now", title="Not Now"),
+                ],
+            ),
+        )
+
+    def _privacy_policy_status(self, user: User) -> WorkflowResult:
+        status = (
+            f"Your agreement to Privacy Policy version {user.privacy_policy_version} is recorded."
+            if user.privacy_consent_at
+            else "Your existing registration remains active."
+        )
+        return WorkflowResult(
+            handled=True,
+            extra_outbound_messages=[
+                OutboundMessage(
+                    to_phone=user.phone_e164,
+                    body=self._privacy_policy_cta().body,
+                    interaction=self._privacy_policy_cta(),
+                )
+            ],
+            response_text=status,
+        )
+
+    async def _accept_privacy_consent(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        message: dict,
+    ) -> WorkflowResult:
+        accepted_at = datetime.now(UTC)
+        user.privacy_consent_at = accepted_at
+        user.privacy_policy_version = settings.privacy_policy_version
+        user.privacy_consent_source = "whatsapp_registration"
+        session.add(
+            AuditLog(
+                actor_user_id=user.id,
+                entity_type="privacy_consent",
+                entity_id=user.id,
+                event_name="privacy_policy_accepted",
+                description="User accepted the Yaar Privacy Policy before WhatsApp registration.",
+                metadata_json={
+                    "policy_version": settings.privacy_policy_version,
+                    "source": "whatsapp_registration",
+                    "provider_message_id": message.get("provider_message_id"),
+                },
+            )
+        )
+
+        metadata = dict(conversation.metadata_json or {})
+        pending_body = str(metadata.pop("pending_registration_body", "")).strip()
+        conversation.metadata_json = metadata
+        conversation.current_state = "registered"
+
+        if pending_body:
+            replay = {
+                "from_phone": user.phone_e164,
+                "display_name": user.display_name,
+                "body_text": pending_body,
+                "message_type": "text",
+            }
+            return await self.handle_inbound_message(session, replay)
+
+        menu = self._main_menu(user)
+        return WorkflowResult(
+            handled=True,
+            response_interaction=OutboundInteraction(
+                body=(
+                    f"Privacy choices saved for policy version {settings.privacy_policy_version}.\n\n"
+                    f"{menu.body}"
+                ),
+                buttons=menu.buttons,
+                rows=menu.rows,
+                list_button_text=menu.list_button_text,
+            ),
+        )
+
     def _reset_conversation(self, conversation: Conversation) -> None:
         # Reset only temporary state; persistent profiles, inquiries, and logs remain.
         conversation.current_state = "registered"
@@ -1910,7 +2931,7 @@ class WorkflowOrchestrator:
         conversation.metadata_json = {}
 
     def _main_menu(self, user: User) -> OutboundInteraction:
-        # WhatsApp list rows support four first-step options in one compact menu.
+        # Keep the first WhatsApp screen compact while exposing repeat purchase as a direct action.
         role = user.role.value if hasattr(user.role, "value") else str(user.role)
 
         if role == UserRole.buyer.value:
@@ -1921,10 +2942,12 @@ class WorkflowOrchestrator:
             )
             rows = [
                 ListRow(id="buyer_start", title="New Sourcing Inquiry", description="Start a new sourcing request"),
+                ListRow(id="buyer_reorder", title="Order Again", description="Repeat a previous request"),
+                ListRow(id="buyer_inquiries", title="My Inquiries", description="View status, quotes, or cancel"),
                 ListRow(id="main_help", title="Help", description="See options and about Yaar"),
                 ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
             ]
-        elif role == UserRole.supplier.value:
+        elif role in {UserRole.supplier.value, UserRole.both.value}:
             body = (
                 "Welcome back to Yaar!\n\n"
                 "Type \"inbox\" to view active pending inquiries from buyers. "
@@ -1933,27 +2956,18 @@ class WorkflowOrchestrator:
             rows = [
                 ListRow(id="supplier_pending", title="Inbox (Pending)", description="See active Yaar inquiries to quote"),
                 ListRow(id="supplier_start", title="Supplier Profile", description="Update your categories, MOQ, or details"),
-                ListRow(id="main_help", title="Help", description="See options and about Yaar"),
-                ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
-            ]
-        elif role == UserRole.both.value:
-            body = (
-                "Welcome back to Yaar!\n\n"
-                "Send a sourcing requirement to buy, or type \"inbox\" to check pending supplier requests. "
-                "Or choose an option below:"
-            )
-            rows = [
-                ListRow(id="buyer_start", title="New Sourcing Inquiry", description="Start a new sourcing request"),
-                ListRow(id="supplier_pending", title="Inbox (Pending)", description="See active Yaar inquiries to quote"),
-                ListRow(id="supplier_start", title="Supplier Profile", description="Update supplier details"),
+                ListRow(id="supplier_status", title="Account Status", description="View approval, activation, and credits"),
                 ListRow(id="main_help", title="Help", description="See options and about Yaar"),
                 ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
             ]
         else:
-            body = "Welcome to Yaar.\n\nWhat would you like to do?"
+            body = (
+                "Welcome to Yaar.\n\n"
+                "Send the hardware or industrial product you need. Yaar will structure the specifications "
+                "and find relevant suppliers."
+            )
             rows = [
-                ListRow(id="buyer_start", title="Buy / Source", description="Source hardware through Yaar"),
-                ListRow(id="supplier_start", title="Supply", description="Register or update supplier profile"),
+                ListRow(id="buyer_start", title="Start an Inquiry", description="Describe what you need"),
                 ListRow(id="main_help", title="Help", description="See options and about Yaar"),
                 ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
             ]
@@ -1968,10 +2982,9 @@ class WorkflowOrchestrator:
         # Help remains mode-aware while keeping the first screen simple.
         rows = [
             ListRow(id="help_about", title="About Yaar", description="What Yaar does for your current mode"),
-            ListRow(id="main_language", title="Language", description="English, Hindi, or Gujarati"),
             ListRow(id="main_feedback", title="Feedback", description="Share a problem or suggestion"),
         ]
-        if user.role in {UserRole.buyer, UserRole.both}:
+        if user.role == UserRole.buyer:
             rows.insert(0, ListRow(id="buyer_start", title="New Inquiry", description="Start a sourcing request"))
         if user.role in {UserRole.supplier, UserRole.both}:
             rows.insert(0, ListRow(id="supplier_start", title="Supplier Profile", description="Update supplier details"))
@@ -1980,13 +2993,10 @@ class WorkflowOrchestrator:
         return OutboundInteraction(body="Yaar help\n\nChoose an option below.", rows=rows[:10], list_button_text="Help")
 
     def _language_menu(self) -> OutboundInteraction:
-        # Reply buttons behave like radio options for one language choice.
         return OutboundInteraction(
-            body="Choose conversation language.",
+            body="Yaar currently supports English.",
             buttons=[
                 ReplyButton(id="lang_en", title="English"),
-                ReplyButton(id="lang_hi", title="Hindi"),
-                ReplyButton(id="lang_gu", title="Gujarati"),
             ],
         )
 
@@ -2004,7 +3014,7 @@ class WorkflowOrchestrator:
 
     def _unknown_message_response(self, user: User) -> WorkflowResult:
         # Unknown messages are guided back into the correct mode instead of dead-ending.
-        if user.role in {UserRole.buyer, UserRole.both}:
+        if user.role == UserRole.buyer:
             return WorkflowResult(
                 handled=True,
                 response_text=(
@@ -2013,11 +3023,11 @@ class WorkflowOrchestrator:
                     "Type help for more options."
                 ),
             )
-        if user.role == UserRole.supplier:
+        if user.role in {UserRole.supplier, UserRole.both}:
             return WorkflowResult(
                 handled=True,
                 response_text=(
-                    "You are in supplier mode. Type help to update your supplier profile, change language, "
+                    "You are in supplier mode. Type help to update your supplier profile, check inquiries, "
                     "or send feedback."
                 ),
             )
@@ -2082,9 +3092,19 @@ class WorkflowOrchestrator:
         conversation: Conversation,
         inquiry: Inquiry,
     ) -> WorkflowResult:
+        if not inquiry or inquiry.status not in QUOTEABLE_INQUIRY_STATUSES:
+            code = self._inquiry_code(inquiry) if inquiry else "This request"
+            return WorkflowResult(
+                handled=True,
+                response_text=f"{code} is closed and is no longer accepting quotes.",
+            )
         code = self._inquiry_code(inquiry)
-        details = self._supplier_inquiry_text(inquiry)
-        body = f"Here are the details for inquiry {code}:\n\n{details}\n\nSelect a quick response option to send your quote:"
+        product = (inquiry.metadata_json or {}).get("product_name") or "hardware item"
+        body = (
+            f"Quote {code}: {product}\n\n"
+            "Choose availability first. Yaar will then collect price basis, amount, MOQ, "
+            "and show a preview before submission."
+        )
         rows = [
             ListRow(id=f"opt_ready_{code}", title="We Have (Ready Stock)", description="Confirm you have ready stock"),
             ListRow(id=f"opt_eta12_{code}", title="We Have (ETA 1-2 Days)", description="Can dispatch in 1-2 days"),
@@ -2123,6 +3143,11 @@ class WorkflowOrchestrator:
         inquiry = await session.get(Inquiry, route.inquiry_id)
         if not inquiry:
             return WorkflowResult(handled=True, response_text="This Yaar request is no longer available.")
+        if inquiry.status not in QUOTEABLE_INQUIRY_STATUSES:
+            return WorkflowResult(
+                handled=True,
+                response_text=f"{code} is closed and is no longer accepting quotes.",
+            )
 
         if action == "nostock":
             parsed = await self.quote_parser.parse(
@@ -2160,27 +3185,74 @@ class WorkflowOrchestrator:
                 response_text=f"Thanks. I marked {code} as rejected.",
             )
 
-        # For quoting, we need to prompt the user for price or custom text
         conversation.metadata_json = {
-            **(conversation.metadata_json or {}),
             "quoting_code": code,
             "quoting_action": action,
+            "attempts": 0,
         }
 
         if action == "custom":
             conversation.current_state = f"quoting_custom_{code}"
             return WorkflowResult(
                 handled=True,
-                response_text=f"Please reply with your custom text quote for {code} (e.g. Rs 10 per pc, ready stock).",
+                response_text=(
+                    f"Send a complete quote for {code} in one message.\n\n"
+                    "Include price and whether it is per unit or total, stock, ETA, and MOQ.\n"
+                    "Example: Rs 10 per piece, ready stock, ETA today, MOQ 100."
+                ),
             )
 
-        conversation.current_state = f"quoting_price_{code}"
         return WorkflowResult(
             handled=True,
-            response_text=f"Please reply with the price/total money for {code} (e.g. Rs 500 or 15 per pc).",
+            response_interaction=OutboundInteraction(
+                body=f"How is the price for {code} quoted?",
+                rows=[
+                    ListRow(
+                        id=f"quote_basis_unit_{code}",
+                        title="Per Unit",
+                        description="Price for one piece, kg, metre, or other unit",
+                    ),
+                    ListRow(
+                        id=f"quote_basis_total_{code}",
+                        title="Total Order Price",
+                        description="Total amount for the requested quantity",
+                    ),
+                ],
+                list_button_text="Price Basis",
+            ),
         )
 
-    async def _handle_supplier_quote_input(
+    async def _handle_quote_basis_selection(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        body: str,
+    ) -> WorkflowResult:
+        match = re.match(r"^quote_basis_(unit|total)_(YQ-[A-Z0-9]{6})$", body, re.IGNORECASE)
+        if not match:
+            return WorkflowResult(handled=True, response_text="Invalid price basis selection.")
+        basis, code = match.group(1).lower(), match.group(2).upper()
+        supplier = await self._ensure_supplier(session, user)
+        route = await self._find_supplier_route_for_reply(session, supplier, code)
+        if not route:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_text="This quote request is no longer active.")
+        inquiry = await session.get(Inquiry, route.inquiry_id)
+        if not inquiry or inquiry.status not in QUOTEABLE_INQUIRY_STATUSES:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_text=f"{code} is no longer accepting quotes.")
+        metadata = dict(conversation.metadata_json or {})
+        metadata.update({"quoting_code": code, "price_basis": basis})
+        conversation.metadata_json = metadata
+        conversation.current_state = f"quoting_price_{code}"
+        label = "per-unit amount" if basis == "unit" else "total order amount"
+        return WorkflowResult(
+            handled=True,
+            response_text=f"Type the {label} for {code}, for example: 500",
+        )
+
+    async def _handle_supplier_quote_input_legacy(
         self,
         session: AsyncSession,
         user: User,
@@ -2302,6 +3374,348 @@ class WorkflowOrchestrator:
             handled=True,
             response_text=f"Thanks. I saved your quote for {code}.",
             extra_outbound_messages=buyer_messages,
+            mobile_push_messages=(
+                [
+                    MobilePushMessage(
+                        to_phone=buyer_phone,
+                        title="New supplier quote",
+                        body=f"A new quote is ready for {self._inquiry_code(inquiry)}.",
+                        data={"event": "quote_received", "persona": "buyer", "inquiry_id": inquiry.id},
+                        event_key=f"quote-received:{quote.id}",
+                    )
+                ]
+                if buyer_phone
+                else None
+            ),
+        )
+
+    async def _handle_supplier_quote_input(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        message: dict,
+    ) -> WorkflowResult:
+        supplier = await self._ensure_supplier(session, user)
+        text = (message.get("body_text") or "").strip()
+        if not text:
+            return WorkflowResult(handled=True, response_text="Please send your quote value as text.")
+
+        metadata = dict(conversation.metadata_json or {})
+        code = str(metadata.get("quoting_code") or "").upper()
+        action = str(metadata.get("quoting_action") or "")
+        if not code or not action:
+            self._reset_conversation(conversation)
+            return WorkflowResult(
+                handled=True,
+                response_text="This quote draft expired. Open the inquiry from your inbox and try again.",
+            )
+
+        route = await self._find_supplier_route_for_reply(session, supplier, code)
+        inquiry = await session.get(Inquiry, route.inquiry_id) if route else None
+        if not route or not inquiry or inquiry.status not in QUOTEABLE_INQUIRY_STATUSES:
+            self._reset_conversation(conversation)
+            return WorkflowResult(
+                handled=True,
+                response_text=f"{code} is closed and is no longer accepting quotes.",
+            )
+
+        if conversation.current_state.startswith("quoting_moq_"):
+            try:
+                moq = int(text)
+            except ValueError:
+                return WorkflowResult(handled=True, response_text="MOQ must be a whole number, for example 100.")
+            if moq < 1:
+                return WorkflowResult(handled=True, response_text="MOQ must be at least 1.")
+            draft = dict(metadata.get("quote_draft") or {})
+            draft["minimum_order_qty"] = moq
+            parsed = SupplierQuoteParseOutput.model_validate(draft)
+            return await self._quote_preview_result(
+                session,
+                supplier,
+                conversation,
+                inquiry,
+                route,
+                parsed,
+                str(metadata.get("quote_raw_reply") or text),
+                str(metadata.get("price_basis") or "unit"),
+            )
+
+        if action == "custom":
+            raw_reply = f"{code} {text}"
+        else:
+            price_basis = str(metadata.get("price_basis") or "unit")
+            basis_text = "per piece" if price_basis == "unit" else "total order price"
+            availability_text = {
+                "ready": "ready stock ETA today",
+                "eta12": "available ETA 1-2 days",
+                "eta35": "available ETA 3-5 days",
+            }.get(action, "available")
+            raw_reply = f"{code} Rs {text} {basis_text} {availability_text}"
+
+        parsed = await self.quote_parser.parse(
+            SupplierQuoteParseInput(
+                inquiry_id=code,
+                supplier_id=supplier.id,
+                raw_reply=raw_reply,
+                inquiry_context=inquiry.structured_json or {},
+                language=user.language,
+            )
+        )
+        if parsed.response_type != QuoteResponseType.quote or parsed.price is None:
+            attempts = int(metadata.get("attempts", 0)) + 1
+            if attempts >= 3:
+                self._reset_conversation(conversation)
+                return WorkflowResult(
+                    handled=True,
+                    response_text=(
+                        "I couldn't understand the quote after three attempts. The draft was discarded. "
+                        "Type inbox to try again."
+                    ),
+                )
+            metadata["attempts"] = attempts
+            conversation.metadata_json = metadata
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    f"I couldn't find a valid price. Use an amount such as Rs 500. "
+                    f"Attempt {attempts}/3."
+                ),
+            )
+
+        if action == "custom":
+            required_missing = [
+                field for field in parsed.missing_fields if field in {"stock", "eta"}
+            ]
+            if required_missing:
+                return WorkflowResult(
+                    handled=True,
+                    response_text=(
+                        f"Your quote is missing {', '.join(required_missing)}. "
+                        "Please resend one complete message with price basis, stock, ETA, and MOQ."
+                    ),
+                )
+
+        price_basis = str(metadata.get("price_basis") or ("unit" if parsed.unit else "total"))
+        if parsed.minimum_order_qty is None:
+            metadata["quote_draft"] = parsed.model_dump(mode="json")
+            metadata["quote_raw_reply"] = raw_reply
+            metadata["price_basis"] = price_basis
+            conversation.metadata_json = metadata
+            conversation.current_state = f"quoting_moq_{code}"
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    f"What is the minimum order quantity for {code}? "
+                    "Type 1 if there is no minimum."
+                ),
+            )
+
+        return await self._quote_preview_result(
+            session,
+            supplier,
+            conversation,
+            inquiry,
+            route,
+            parsed,
+            raw_reply,
+            price_basis,
+        )
+
+    async def _quote_preview_result(
+        self,
+        session: AsyncSession,
+        supplier: Supplier,
+        conversation: Conversation,
+        inquiry: Inquiry,
+        route: InquirySupplierRoute,
+        parsed: SupplierQuoteParseOutput,
+        raw_reply: str,
+        price_basis: str,
+    ) -> WorkflowResult:
+        code = self._inquiry_code(inquiry)
+        order_value = self.calculate_quote_order_value(
+            parsed.price,
+            inquiry.structured_json or {},
+            price_basis,
+        )
+        credit_cost = self.calculate_credit_cost(order_value)
+        credits_enabled = await self.is_credit_system_enabled(session)
+        balance = supplier.credit_balance if supplier.credit_balance is not None else 0
+        conversation.current_state = f"quote_review_{code}"
+        conversation.metadata_json = {
+            "quoting_code": code,
+            "quoting_action": "review",
+            "quote_route_id": route.id,
+            "quote_draft": parsed.model_dump(mode="json"),
+            "quote_raw_reply": raw_reply,
+            "price_basis": price_basis,
+            "credit_cost": credit_cost,
+        }
+        price_label = "per unit" if price_basis == "unit" else "total order"
+        body = (
+            f"Review quote for {code}\n\n"
+            f"Price: {parsed.currency} {parsed.price:g} ({price_label})\n"
+            f"Stock: {parsed.availability.value.replace('_', ' ')}\n"
+            f"ETA: {parsed.eta_text or 'Not provided'}\n"
+            f"MOQ: {parsed.minimum_order_qty}\n"
+            f"Notes: {parsed.notes or 'None'}"
+        )
+        if credits_enabled:
+            body += f"\nCredit cost on buyer acceptance: {credit_cost} (balance: {balance})"
+        rows = []
+        if not credits_enabled or balance >= credit_cost:
+            rows.append(
+                ListRow(
+                    id=f"quote_submit_{code}",
+                    title="Submit Quote",
+                    description="Send this quote to the buyer",
+                )
+            )
+        else:
+            rows.append(ListRow(id="buy_credits", title="Buy Credits", description="Keep this draft and top up"))
+        rows.extend(
+            [
+                ListRow(id=f"quote_edit_{code}", title="Edit Quote", description="Start this quote again"),
+                ListRow(id=f"quote_cancel_{code}", title="Discard Draft", description="Return to supplier inbox"),
+            ]
+        )
+        return WorkflowResult(
+            handled=True,
+            response_interaction=OutboundInteraction(
+                body=body,
+                rows=rows,
+                list_button_text="Review Quote",
+            ),
+        )
+
+    async def _submit_quote_draft(
+        self,
+        session: AsyncSession,
+        user: User,
+        conversation: Conversation,
+        body: str,
+    ) -> WorkflowResult:
+        code = body.removeprefix("quote_submit_").upper()
+        metadata = dict(conversation.metadata_json or {})
+        if metadata.get("quoting_code") != code or not metadata.get("quote_draft"):
+            self._reset_conversation(conversation)
+            return WorkflowResult(
+                handled=True,
+                response_text="This quote draft expired. Open the inquiry from your inbox and try again.",
+            )
+        supplier = await self._ensure_supplier(session, user)
+        route = await session.get(InquirySupplierRoute, metadata.get("quote_route_id"))
+        inquiry = await session.get(Inquiry, route.inquiry_id) if route else None
+        if not route or not inquiry or route.supplier_id != supplier.id:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_text="This quote draft does not belong to your account.")
+        if inquiry.status not in QUOTEABLE_INQUIRY_STATUSES:
+            self._reset_conversation(conversation)
+            return WorkflowResult(handled=True, response_text=f"{code} is no longer accepting quotes.")
+
+        parsed = SupplierQuoteParseOutput.model_validate(metadata["quote_draft"])
+        price_basis = str(metadata.get("price_basis") or "unit")
+        if await self.is_credit_system_enabled(session):
+            order_value = self.calculate_quote_order_value(
+                parsed.price,
+                inquiry.structured_json or {},
+                price_basis,
+            )
+            required = self.calculate_credit_cost(order_value)
+            balance = supplier.credit_balance if supplier.credit_balance is not None else 0
+            if balance < required:
+                return await self._quote_preview_result(
+                    session,
+                    supplier,
+                    conversation,
+                    inquiry,
+                    route,
+                    parsed,
+                    str(metadata.get("quote_raw_reply") or ""),
+                    price_basis,
+                )
+
+        existing = (
+            await session.execute(
+                select(Quote)
+                .where(
+                    Quote.inquiry_id == inquiry.id,
+                    Quote.supplier_id == supplier.id,
+                    Quote.is_current.is_(True),
+                )
+                .order_by(Quote.created_at.desc())
+                .with_for_update()
+            )
+        ).scalars().first()
+        quote = existing or Quote(inquiry_id=inquiry.id, supplier_id=supplier.id, is_current=True)
+        quote.raw_reply = str(metadata.get("quote_raw_reply") or "")
+        quote.structured_json = {
+            **parsed.model_dump(mode="json"),
+            "price_basis": price_basis,
+        }
+        quote.price = parsed.price
+        quote.currency = parsed.currency
+        quote.unit = parsed.unit if price_basis == "unit" else None
+        quote.availability = parsed.availability.value
+        quote.delivery_time = parsed.eta_text
+        quote.minimum_order_qty = parsed.minimum_order_qty
+        quote.notes = parsed.notes
+        if not existing:
+            session.add(quote)
+        await session.flush()
+
+        route.replied_at = datetime.now(UTC)
+        route.status = InquirySupplierRouteStatus.replied
+        inquiry.status = InquiryStatus.quotes_ready
+        self._reset_conversation(conversation)
+
+        buyer_phone = await self._buyer_phone_for_inquiry(session, inquiry)
+        buyer_messages = [self._buyer_new_quote_message(inquiry, quote, buyer_phone)] if buyer_phone else []
+        action = "updated" if existing else "submitted"
+        return WorkflowResult(
+            handled=True,
+            response_text=(
+                f"Quote {action} for {code}. The buyer received one new quote notification. "
+                "You can update it while the quote window remains open."
+            ),
+            extra_outbound_messages=buyer_messages,
+            mobile_push_messages=(
+                [
+                    MobilePushMessage(
+                        to_phone=buyer_phone,
+                        title="New supplier quote",
+                        body=f"A new quote is ready for {self._inquiry_code(inquiry)}.",
+                        data={"event": "quote_received", "persona": "buyer", "inquiry_id": inquiry.id},
+                        event_key=f"quote-received:{quote.id}",
+                    )
+                ]
+                if buyer_phone
+                else None
+            ),
+        )
+
+    def _buyer_new_quote_message(self, inquiry: Inquiry, quote: Quote, buyer_phone: str) -> OutboundMessage:
+        price_basis = (quote.structured_json or {}).get("price_basis")
+        price_label = "per unit" if price_basis == "unit" else "total order"
+        body = (
+            f"New quote received for {self._inquiry_code(inquiry)}\n\n"
+            f"Price: {quote.currency} {quote.price:g} ({price_label})\n"
+            f"Stock: {quote.availability or 'unclear'}\n"
+            f"ETA: {quote.delivery_time or 'TBD'}\n"
+            f"MOQ: {quote.minimum_order_qty if quote.minimum_order_qty is not None else 'TBD'}\n\n"
+            "Accepting shares your WhatsApp number with this supplier. Yaar does not process payment "
+            "or guarantee the transaction."
+        )
+        return OutboundMessage(
+            to_phone=buyer_phone,
+            body=body,
+            interaction=OutboundInteraction(
+                body=body,
+                buttons=[
+                    ReplyButton(id=f"confirm_quote_{quote.id}", title="Accept & Share"),
+                ],
+            ),
         )
 
     async def _process_image_ocr(self, media_id: str) -> str | None:
@@ -2377,9 +3791,16 @@ class WorkflowOrchestrator:
         else:
             return 4
 
-    def calculate_quote_order_value(self, price: float | None, inquiry_structured: dict) -> float:
+    def calculate_quote_order_value(
+        self,
+        price: float | None,
+        inquiry_structured: dict,
+        price_basis: str | None = "unit",
+    ) -> float:
         if price is None:
             return 0.0
+        if price_basis == "total":
+            return float(price)
         qty = inquiry_structured.get("quantity")
         try:
             qty_val = int(qty) if qty not in (None, "") else 1

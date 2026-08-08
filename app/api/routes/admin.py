@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
 
 from app.core.config import settings
+from app.core.phone import PhoneNormalizationError, normalize_phone, phone_lookup_values
 from app.core.database import get_session
 from app.core.queue import outbound_queue
 from app.models.user import User, Buyer, Supplier, UserRole
@@ -206,7 +207,7 @@ async def get_dashboard(
     quotes_today = (await session.execute(
         select(func.count())
         .select_from(Quote)
-        .where(Quote.created_at >= today_start_utc)
+        .where(Quote.created_at >= today_start_utc, Quote.is_current.is_(True))
     )).scalar() or 0
     
     # Active suppliers
@@ -284,7 +285,12 @@ async def get_inquiries(
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    quotes_sub = select(Quote.inquiry_id, func.count(Quote.id).label("quote_count")).group_by(Quote.inquiry_id).subquery()
+    quotes_sub = (
+        select(Quote.inquiry_id, func.count(Quote.id).label("quote_count"))
+        .where(Quote.is_current.is_(True))
+        .group_by(Quote.inquiry_id)
+        .subquery()
+    )
     stmt = select(
         Inquiry, Buyer, User, func.coalesce(quotes_sub.c.quote_count, 0)
     ).join(
@@ -381,7 +387,12 @@ async def get_inquiry_detail(
     ]
     
     # Quotes received
-    quotes_stmt = select(Quote, Supplier).join(Supplier, Supplier.id == Quote.supplier_id).where(Quote.inquiry_id == id).order_by(Quote.created_at.desc())
+    quotes_stmt = (
+        select(Quote, Supplier)
+        .join(Supplier, Supplier.id == Quote.supplier_id)
+        .where(Quote.inquiry_id == id, Quote.is_current.is_(True))
+        .order_by(Quote.created_at.desc())
+    )
     quotes_result = (await session.execute(quotes_stmt)).all()
     
     quotes_received = [
@@ -632,6 +643,13 @@ async def route_suppliers(
                 )
                 
     inquiry.status = InquiryStatus.waiting_for_quotes
+    if not inquiry.expires_at or inquiry.expires_at <= datetime.now(UTC):
+        inquiry.expires_at = datetime.now(UTC) + timedelta(minutes=settings.quote_timeout_minutes)
+    expiry_delay = max(
+        1,
+        int((inquiry.expires_at - datetime.now(UTC)).total_seconds() // 60),
+    )
+    CloudTasksService().schedule_inquiry_expiry(id, delay_minutes=expiry_delay)
     await session.commit()
     return {"status": "success", "message": f"Routed to {len(supplier_ids)} suppliers."}
 
@@ -829,11 +847,17 @@ async def create_supplier(
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    phone = data.get("phone")
-    if not phone:
+    raw_phone = data.get("phone")
+    if not raw_phone:
         raise HTTPException(status_code=400, detail="Phone number is required")
-        
-    user_stmt = select(User).where(User.phone == phone)
+    try:
+        phone = normalize_phone(raw_phone, settings.default_country_code)
+    except PhoneNormalizationError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    user_stmt = select(User).where(
+        User.phone.in_(phone_lookup_values(phone, settings.default_country_code))
+    )
     user = (await session.execute(user_stmt)).scalar_one_or_none()
     
     if not user:
@@ -846,10 +870,20 @@ async def create_supplier(
         session.add(user)
         await session.flush()
     else:
+        user.phone = phone
         if user.role == UserRole.buyer:
-            user.role = UserRole.both
+            raise HTTPException(
+                status_code=409,
+                detail="This phone belongs to a buyer account. Use a dedicated supplier phone number.",
+            )
+        if user.role == UserRole.both:
+            raise HTTPException(
+                status_code=409,
+                detail="This legacy dual-role account must be resolved before adding a supplier.",
+            )
         elif user.role == UserRole.unknown:
             user.role = UserRole.supplier
+        user.is_active = True
             
     supp_stmt = select(Supplier).where(Supplier.user_id == user.id)
     supplier = (await session.execute(supp_stmt)).scalar_one_or_none()
@@ -923,7 +957,12 @@ async def get_supplier_detail(
     ]
     
     # Quote history
-    quotes_stmt = select(Quote, Inquiry).join(Inquiry, Inquiry.id == Quote.inquiry_id).where(Quote.supplier_id == id).order_by(Quote.created_at.desc())
+    quotes_stmt = (
+        select(Quote, Inquiry)
+        .join(Inquiry, Inquiry.id == Quote.inquiry_id)
+        .where(Quote.supplier_id == id, Quote.is_current.is_(True))
+        .order_by(Quote.created_at.desc())
+    )
     quotes_result = (await session.execute(quotes_stmt)).all()
     quote_history = [
         {
@@ -1095,7 +1134,11 @@ async def approve_supplier(
         await _enqueue_outbound_message(
             "app.workers.tasks.send_buyer_message",
             user.phone,
-            "Your Yaar supplier account has been approved! You are now active and will receive matching sourcing inquiries on WhatsApp."
+            (
+                "Your Yaar supplier profile is approved and active.\n\n"
+                f"Starting credit balance: {supplier.credit_balance if supplier.credit_balance is not None else 0}\n\n"
+                "Type inbox to view open sourcing requests, or type status to review your supplier status."
+            )
         )
             
     await session.commit()
@@ -1106,7 +1149,13 @@ async def get_quotes(
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    stmt = select(Quote, Supplier, Inquiry).join(Supplier, Supplier.id == Quote.supplier_id).join(Inquiry, Inquiry.id == Quote.inquiry_id).order_by(Quote.created_at.desc())
+    stmt = (
+        select(Quote, Supplier, Inquiry)
+        .join(Supplier, Supplier.id == Quote.supplier_id)
+        .join(Inquiry, Inquiry.id == Quote.inquiry_id)
+        .where(Quote.is_current.is_(True))
+        .order_by(Quote.created_at.desc())
+    )
     results = (await session.execute(stmt)).all()
     
     return [

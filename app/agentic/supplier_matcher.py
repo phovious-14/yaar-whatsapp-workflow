@@ -9,6 +9,7 @@ ALL_TOKENS = {"all", "any", "*", "everything", "all_products", "all_categories"}
 class SupplierCandidate(BaseModel):
     # Compact supplier shape used by the agent before DB-backed matching is connected.
     supplier_id: str
+    user_id: str | None = None
     shop_name: str
     phone: str | None = None
     location: str | None = None

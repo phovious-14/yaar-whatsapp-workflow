@@ -39,13 +39,14 @@ def test_handle_inbound_message_with_image_ocr() -> None:
     orchestrator = WorkflowOrchestrator()
     
     session = AsyncMock()
-    user = User(id="user-123", phone="919999999999", role=UserRole.buyer, language="en")
+    user = User(id="user-123", phone="919999999999", role=UserRole.buyer, language="en", is_active=True)
     conversation = MagicMock()
     conversation.current_state = "registered"
     conversation.metadata_json = {}
     
     orchestrator._get_or_create_user = AsyncMock(return_value=user)
     orchestrator._get_or_create_conversation = AsyncMock(return_value=conversation)
+    orchestrator._privacy_consent_required = MagicMock(return_value=False)
     
     # Mock routing classification so it classifies as a new inquiry
     mock_router_result = MagicMock()
@@ -79,13 +80,14 @@ def test_handle_inbound_message_with_audio_transcription() -> None:
     orchestrator = WorkflowOrchestrator()
     
     session = AsyncMock()
-    user = User(id="user-123", phone="919999999999", role=UserRole.buyer, language="en")
+    user = User(id="user-123", phone="919999999999", role=UserRole.buyer, language="en", is_active=True)
     conversation = MagicMock()
     conversation.current_state = "registered"
     conversation.metadata_json = {}
     
     orchestrator._get_or_create_user = AsyncMock(return_value=user)
     orchestrator._get_or_create_conversation = AsyncMock(return_value=conversation)
+    orchestrator._privacy_consent_required = MagicMock(return_value=False)
     
     # Mock routing classification so it classifies as a new inquiry
     mock_router_result = MagicMock()

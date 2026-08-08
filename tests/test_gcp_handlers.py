@@ -62,7 +62,7 @@ def test_pubsub_message_processing(client) -> None:
         "body_text": "Need steel bolts",
     }
     session = AsyncMock()
-    workflow = MagicMock(handled=True)
+    workflow = MagicMock(handled=True, mobile_push_messages=None)
     orchestrator = AsyncMock()
     orchestrator.handle_inbound_message.return_value = workflow
     client.app.dependency_overrides[get_session] = lambda: session
@@ -92,6 +92,47 @@ def test_pubsub_message_processing(client) -> None:
     queue.assert_called_once_with(session, workflow, "919999999999", "msg-123")
     session.commit.assert_awaited_once()
     deliver.assert_awaited_once_with(session, "msg-123")
+
+
+def test_pubsub_mobile_push_is_not_blocked_by_whatsapp_delivery_failure(client) -> None:
+    message = {
+        "provider_message_id": "msg-closed-window",
+        "from_phone": "919999999999",
+        "message_type": "text",
+        "body_text": "Need steel bolts",
+    }
+    session = AsyncMock()
+    push_messages = [MagicMock()]
+    workflow = MagicMock(handled=True, mobile_push_messages=push_messages)
+    orchestrator = AsyncMock()
+    orchestrator.handle_inbound_message.return_value = workflow
+    client.app.dependency_overrides[get_session] = lambda: session
+    delivery_order: list[str] = []
+
+    async def dispatch_pushes(*_args):
+        delivery_order.append("mobile")
+        return 1
+
+    async def fail_whatsapp(*_args):
+        delivery_order.append("whatsapp")
+        raise RuntimeError("WhatsApp template unavailable")
+
+    with (
+        patch(
+            "app.api.routes.pubsub_handlers._message_already_processed",
+            new=AsyncMock(return_value=False),
+        ),
+        patch("app.api.routes.pubsub_handlers.WorkflowOrchestrator", return_value=orchestrator),
+        patch("app.api.routes.pubsub_handlers._log_inbound_message", new=AsyncMock()),
+        patch("app.api.routes.pubsub_handlers.queue_workflow_responses"),
+        patch("app.api.routes.pubsub_handlers.dispatch_mobile_pushes", side_effect=dispatch_pushes) as dispatch,
+        patch("app.api.routes.pubsub_handlers.deliver_pending_outbox", side_effect=fail_whatsapp),
+        pytest.raises(RuntimeError, match="WhatsApp template unavailable"),
+    ):
+        client.post("/pubsub/inbound-message", json=_envelope(message))
+
+    dispatch.assert_awaited_once_with(session, push_messages)
+    assert delivery_order == ["mobile", "whatsapp"]
 
 
 def test_pubsub_duplicate_message_drains_outbox(client) -> None:
@@ -184,7 +225,8 @@ def test_tasks_supplier_followup_success(client) -> None:
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     assert route.retry_count == 1
-    queue.assert_called_once_with(
+    assert queue.call_count == 1
+    queue.assert_any_call(
         session,
         source_message_id="task:supplier-followup:inq-1:sup-1:initial:0",
         index=0,
@@ -257,12 +299,15 @@ def test_tasks_inquiry_expiry_success(client) -> None:
     buyer = Buyer(id="buyer-1", user_id="user-b1")
     user = User(id="user-b1", phone="919777777777")
     routes_result = MagicMock()
-    routes_result.scalars.return_value.all.return_value = [route]
+    routes_result.all.return_value = [(route, Supplier(id="sup-1", user_id="user-s1"), User(id="user-s1", phone="919888888888"))]
+    quote_count_result = MagicMock()
+    quote_count_result.scalar_one.return_value = 0
     session.execute.side_effect = [
         _scalar_result(inquiry),
         routes_result,
         _scalar_result(buyer),
         _scalar_result(user),
+        quote_count_result,
     ]
     client.app.dependency_overrides[get_session] = lambda: session
 
@@ -279,16 +324,22 @@ def test_tasks_inquiry_expiry_success(client) -> None:
     assert response.json() == {"status": "ok"}
     assert inquiry.status == InquiryStatus.expired
     assert route.status == InquirySupplierRouteStatus.no_response
-    queue.assert_called_once_with(
+    assert queue.call_count == 2
+    queue.assert_any_call(
         session,
         source_message_id="task:inquiry-expiry:inq-1",
         index=0,
         to_phone="919777777777",
         kind="text",
-        body=(
-            "Your inquiry for *SS Bolts 10mm* has expired without enough supplier "
-            "quotes. You can submit a new inquiry anytime by sending your requirement."
-        ),
+        body="Your inquiry for SS Bolts 10mm expired without a usable supplier quote. You can submit a new inquiry anytime.",
+    )
+    queue.assert_any_call(
+        session,
+        source_message_id="task:inquiry-expiry:inq-1",
+        index=1,
+        to_phone="919888888888",
+        kind="text",
+        body="The quote window for inq-1 has closed. No further quote is required.",
     )
 
 

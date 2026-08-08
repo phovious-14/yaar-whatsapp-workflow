@@ -28,6 +28,17 @@ class Settings(BaseSettings):
     sync_database_url: str = "postgresql://yaar:yaar@localhost:5432/yaar_whatsapp"
     redis_url: str = "redis://localhost:6379/0"
     supabase_url: str = ""
+    supabase_jwt_secret: str = ""
+    mobile_auth_secret: str = "yaar-mobile-auth-secret-change-me-in-env"
+    mobile_access_token_ttl_seconds: int = 900
+    mobile_refresh_token_ttl_seconds: int = 2_592_000
+    mobile_otp_ttl_seconds: int = 300
+    mobile_otp_resend_seconds: int = 60
+    mobile_otp_max_attempts: int = 5
+    mobile_otp_template_name: str = "yaar_login_otp"
+    mobile_otp_template_language: str = "en_US"
+    mobile_otp_expiration_minutes: int = 5
+    mobile_auth_debug_otp: bool = False
     db_pool_size: int = 5
     db_max_overflow: int = 5
     db_pool_timeout_seconds: int = 15
@@ -40,6 +51,9 @@ class Settings(BaseSettings):
     whatsapp_phone_number_id: str = "replace-me"
     whatsapp_business_account_id: str = "replace-me"
     whatsapp_api_version: str = "v20.0"
+    whatsapp_activity_template_name: str = "yaar_activity_update"
+    whatsapp_activity_template_language: str = "en_US"
+    whatsapp_window_reminder_minutes: int = 1380
     # Comma-separated E.164 numbers reserved for staging traffic at the webhook router.
     staging_test_numbers: str = ""
     staging_webhook_url: str = ""
@@ -81,6 +95,9 @@ class Settings(BaseSettings):
     cloud_tasks_location: str = "asia-south1"
     supplier_followup_queue: str = "supplier-followup-queue"
     inquiry_expiry_queue: str = "inquiry-expiry-queue"
+    whatsapp_window_queue: str = "whatsapp-window-queue"
+    mobile_push_receipt_queue: str = "mobile-push-receipt-queue"
+    mobile_push_queue: str = "mobile-push-queue"
     email_campaign_queue: str = "email-campaign-queue"
     cloud_tasks_oidc_service_account: str = ""
     gcp_oidc_allowed_service_accounts: str = ""
@@ -101,9 +118,15 @@ class Settings(BaseSettings):
     email_reply_to: str = "krishn@yaar.buzz"
     email_public_base_url: str = "https://yaar.buzz"
     email_max_campaign_recipients: int = 5000
+    privacy_policy_url: str = "https://www.yaar.buzz/privacy-policy"
+    privacy_policy_version: str = "2026-07-28"
 
     @model_validator(mode="after")
     def validate_managed_environment(self) -> "Settings":
+        if self.mobile_otp_expiration_minutes * 60 != self.mobile_otp_ttl_seconds:
+            raise ValueError(
+                "MOBILE_OTP_EXPIRATION_MINUTES must match MOBILE_OTP_TTL_SECONDS"
+            )
         if self.app_env not in {"staging", "production"}:
             return self
 
@@ -132,6 +155,14 @@ class Settings(BaseSettings):
             raise ValueError("ADMIN_PASSWORD must be at least 16 characters in managed environments")
         if len(self.secret_key) < 32:
             raise ValueError("SECRET_KEY must be at least 32 characters in managed environments")
+        if (
+            len(self.mobile_auth_secret) < 32
+            or "change-me" in self.mobile_auth_secret
+            or "replace-" in self.mobile_auth_secret
+        ):
+            raise ValueError("MOBILE_AUTH_SECRET must be at least 32 characters in managed environments")
+        if self.mobile_auth_debug_otp:
+            raise ValueError("MOBILE_AUTH_DEBUG_OTP must be false in managed environments")
         if self.payu_enabled:
             if not self.payu_merchant_key or not self.payu_merchant_salt:
                 raise ValueError("PayU is enabled but PAYU_MERCHANT_KEY/PAYU_MERCHANT_SALT are missing")

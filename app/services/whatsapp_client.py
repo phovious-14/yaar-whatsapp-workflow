@@ -2,6 +2,7 @@ import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.core.config import settings
+from app.core.phone import normalize_phone
 from app.schemas.interaction import ListRow, ReplyButton
 
 
@@ -29,7 +30,7 @@ class WhatsAppClient:
         payload = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            "to": normalize_phone(to_phone, settings.default_country_code),
             "type": "text",
             "text": {"preview_url": False, "body": body},
         }
@@ -48,7 +49,7 @@ class WhatsAppClient:
         payload = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            "to": normalize_phone(to_phone, settings.default_country_code),
             "type": "interactive",
             "interactive": {
                 "type": "button",
@@ -76,7 +77,7 @@ class WhatsAppClient:
         payload = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            "to": normalize_phone(to_phone, settings.default_country_code),
             "type": "interactive",
             "interactive": {
                 "type": "list",
@@ -109,12 +110,41 @@ class WhatsAppClient:
         return response.json()
 
     @retry(wait=wait_exponential(min=1, max=20), stop=stop_after_attempt(3))
+    async def send_cta_url(self, to_phone: str, body: str, button_text: str, url: str) -> dict:
+        # CTA URL messages open the policy in WhatsApp's in-app browser.
+        payload = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": normalize_phone(to_phone, settings.default_country_code),
+            "type": "interactive",
+            "interactive": {
+                "type": "cta_url",
+                "body": {"text": body},
+                "action": {
+                    "name": "cta_url",
+                    "parameters": {
+                        "display_text": button_text[:20],
+                        "url": url,
+                    },
+                },
+            },
+        }
+        client = self.get_client()
+        response = await client.post(
+            f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
+            headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    @retry(wait=wait_exponential(min=1, max=20), stop=stop_after_attempt(3))
     async def request_location(self, to_phone: str, body: str) -> dict:
         # Ask a user to share GPS so Yaar can match nearby suppliers faster.
         payload = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            "to": normalize_phone(to_phone, settings.default_country_code),
             "type": "interactive",
             "interactive": {
                 "type": "location_request_message",
@@ -136,7 +166,7 @@ class WhatsAppClient:
         # Templates are required for outbound messages outside the service window.
         payload = {
             "messaging_product": "whatsapp",
-            "to": to_phone,
+            "to": normalize_phone(to_phone, settings.default_country_code),
             "type": "template",
             "template": {
                 "name": template_name,
@@ -148,6 +178,76 @@ class WhatsAppClient:
         response = await client.post(
             f"{self.base_url}/{settings.whatsapp_phone_number_id}/messages",
             headers={"Authorization": f"Bearer {settings.whatsapp_access_token}"},
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def send_authentication_template(
+        self,
+        to_phone: str,
+        otp: str,
+        template_name: str,
+        language: str,
+    ) -> dict:
+        # Meta authentication templates use the code in the body and copy-code button.
+        return await self.send_template(
+            to_phone,
+            template_name,
+            language,
+            [
+                {
+                    "type": "body",
+                    "parameters": [{"type": "text", "text": otp}],
+                },
+                {
+                    "type": "button",
+                    "sub_type": "url",
+                    "index": "0",
+                    "parameters": [{"type": "text", "text": otp}],
+                },
+            ],
+        )
+
+    @retry(wait=wait_exponential(min=1, max=20), stop=stop_after_attempt(3))
+    async def upsert_copy_code_authentication_template(
+        self,
+        template_name: str,
+        languages: list[str],
+        expiration_minutes: int,
+    ) -> dict:
+        # Authentication copy is preset by Meta; only security, expiry, and OTP button are configurable.
+        payload = {
+            "name": template_name,
+            "languages": languages,
+            "category": "AUTHENTICATION",
+            "components": [
+                {
+                    "type": "BODY",
+                    "add_security_recommendation": True,
+                },
+                {
+                    "type": "FOOTER",
+                    "code_expiration_minutes": expiration_minutes,
+                },
+                {
+                    "type": "BUTTONS",
+                    "buttons": [
+                        {
+                            "type": "OTP",
+                            "otp_type": "COPY_CODE",
+                        }
+                    ],
+                },
+            ],
+        }
+        client = self.get_client()
+        response = await client.post(
+            f"{self.base_url}/{settings.whatsapp_business_account_id}/upsert_message_templates",
+            headers={
+                "Authorization": f"Bearer {settings.whatsapp_access_token}",
+                "Content-Type": "application/json",
+            },
             json=payload,
         )
         response.raise_for_status()
