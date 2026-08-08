@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     whatsapp_phone_number_id: str = "replace-me"
     whatsapp_business_account_id: str = "replace-me"
     whatsapp_api_version: str = "v20.0"
+    whatsapp_activity_template_name: str = "yaar_activity_update"
+    whatsapp_activity_template_language: str = "en_US"
+    whatsapp_window_reminder_minutes: int = 1380
     # Comma-separated E.164 numbers reserved for staging traffic at the webhook router.
     staging_test_numbers: str = ""
     staging_webhook_url: str = ""
@@ -92,6 +95,9 @@ class Settings(BaseSettings):
     cloud_tasks_location: str = "asia-south1"
     supplier_followup_queue: str = "supplier-followup-queue"
     inquiry_expiry_queue: str = "inquiry-expiry-queue"
+    whatsapp_window_queue: str = "whatsapp-window-queue"
+    mobile_push_receipt_queue: str = "mobile-push-receipt-queue"
+    mobile_push_queue: str = "mobile-push-queue"
     email_campaign_queue: str = "email-campaign-queue"
     cloud_tasks_oidc_service_account: str = ""
     gcp_oidc_allowed_service_accounts: str = ""

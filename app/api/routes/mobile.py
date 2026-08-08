@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from hashlib import sha1
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
@@ -13,10 +14,15 @@ from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.quote import Quote
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
 from app.models.user import Buyer, Supplier, User, UserRole
+from app.core.config import settings
 from app.core.database import get_session
+from app.core.phone import normalize_phone
 from app.services.mobile_auth import MobileAuthError, decode_access_token
+from app.services.inquiry_reorder import create_reorder_draft
 from app.core.queue import outbound_queue
 from app.services.workflow_orchestrator import QUOTEABLE_INQUIRY_STATUSES, OutboundMessage, WorkflowOrchestrator, WorkflowResult
+from app.services.mobile_push import MobilePushMessage, dispatch_mobile_pushes
+from app.services.mobile_retention import build_buyer_weekly_digest
 
 
 router = APIRouter()
@@ -78,6 +84,18 @@ class UpdateMobileProfilePayload(BaseModel):
     gender: str | None = Field(default=None, max_length=40)
     available_for: list[str] | None = Field(default=None, max_length=100)
     accepting_leads: bool | None = None
+    notification_frequency: Literal["essential", "balanced", "more"] | None = None
+    quiet_hours_enabled: bool | None = None
+    quiet_hours_start: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    quiet_hours_end: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    notification_timezone: str | None = Field(default=None, max_length=64)
+    weekly_digest_enabled: bool | None = None
+    retention_push_enabled: bool | None = None
+    urgent_leads_during_quiet_hours: bool | None = None
+
+
+class ReorderInquiryPayload(BaseModel):
+    idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
 
 
 def _mobile_phone_key(external_user_id: str) -> str:
@@ -129,24 +147,11 @@ async def _actor_from_headers(
 
 
 async def _get_or_create_mobile_user(session: AsyncSession, actor: MobileActor) -> User:
-    phone = actor.phone or _mobile_phone_key(actor.user_id)
-    result = await session.execute(select(User).where(User.phone == phone))
-    user = result.scalar_one_or_none()
-    if user is None:
-        user = User(
-            phone=phone,
-            name=actor.name or actor.business_name or "Yaar app user",
-            role=UserRole(actor.role),
-            privacy_consent_at=datetime.now(UTC),
-            privacy_policy_version="mobile-app",
-            privacy_consent_source="mobile",
-        )
-        session.add(user)
-        await session.flush()
-    else:
-        user.name = actor.name or user.name
-        if actor.role != "buyer" or user.role == UserRole.unknown:
-            user.role = UserRole(actor.role)
+    user = await session.get(User, actor.user_id)
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=401, detail="Mobile account is unavailable")
+    if actor.phone and user.phone != normalize_phone(actor.phone, settings.default_country_code):
+        raise HTTPException(status_code=403, detail="Token phone does not match account")
     return user
 
 
@@ -205,23 +210,10 @@ async def _ensure_supplier(session: AsyncSession, user: User, actor: MobileActor
     result = await session.execute(select(Supplier).where(Supplier.user_id == user.id))
     supplier = result.scalar_one_or_none()
     if supplier is None:
-        supplier = Supplier(
-            user_id=user.id,
-            shop_name=actor.business_name or actor.name or "Mobile supplier",
-            location=actor.location,
-            categories=actor.categories,
-            products=[],
-            materials=[],
-            metadata_json={"mobile_user_id": actor.user_id, "source": "mobile_app"},
-        )
-        session.add(supplier)
-        await session.flush()
-    else:
-        supplier.shop_name = actor.business_name or supplier.shop_name
-        supplier.location = actor.location or supplier.location
-        if actor.categories:
-            supplier.categories = actor.categories
-        supplier.metadata_json = {**(supplier.metadata_json or {}), "mobile_user_id": actor.user_id}
+        raise HTTPException(status_code=403, detail="Supplier access must be created by a Yaar admin")
+    if not supplier.is_active or (supplier.metadata_json or {}).get("verification_status") != "approved":
+        raise HTTPException(status_code=403, detail="Supplier access is not active")
+    supplier.metadata_json = {**(supplier.metadata_json or {}), "mobile_user_id": actor.user_id}
     return supplier
 
 
@@ -338,8 +330,22 @@ async def _refresh_spec_plan(
 
     if template:
         plan = catalog.plan_missing_specs(template, inquiry.structured_json or {})
-        inquiry.missing_fields = plan.missing_fields
-        metadata["spec_prompt"] = _spec_prompt_dict(plan)
+        inquiry.missing_fields = list(plan.missing_fields)
+        if not (inquiry.structured_json or {}).get("location") and not inquiry.location:
+            inquiry.missing_fields.append("location")
+        metadata["spec_prompt"] = (
+            {
+                "field": "location",
+                "label": "Delivery area",
+                "question": "Which city or area should suppliers serve for this request?",
+                "options": [],
+                "input_type": "text",
+                "allow_custom": True,
+                "progress": {"current": 1, "total": 1, "remaining": 1},
+            }
+            if inquiry.missing_fields == ["location"]
+            else _spec_prompt_dict(plan, inquiry.missing_fields)
+        )
     else:
         remaining = [
             field
@@ -382,6 +388,14 @@ def _profile_dict(
         "gender": metadata.get("gender"),
         "available_for": metadata.get("available_for", []),
         "accepting_leads": metadata.get("accepting_leads", True) if supplier else None,
+        "notification_frequency": metadata.get("notification_frequency", "balanced"),
+        "quiet_hours_enabled": metadata.get("quiet_hours_enabled", True),
+        "quiet_hours_start": metadata.get("quiet_hours_start", "21:00"),
+        "quiet_hours_end": metadata.get("quiet_hours_end", "08:00"),
+        "notification_timezone": metadata.get("notification_timezone", "Asia/Kolkata"),
+        "weekly_digest_enabled": metadata.get("weekly_digest_enabled", True) if buyer else False,
+        "retention_push_enabled": metadata.get("retention_push_enabled", True) if buyer else False,
+        "urgent_leads_during_quiet_hours": metadata.get("urgent_leads_during_quiet_hours", False),
     }
 
 
@@ -434,6 +448,14 @@ async def update_mobile_profile(
             "gender",
             "available_for",
             "accepting_leads",
+            "notification_frequency",
+            "quiet_hours_enabled",
+            "quiet_hours_start",
+            "quiet_hours_end",
+            "notification_timezone",
+            "weekly_digest_enabled",
+            "retention_push_enabled",
+            "urgent_leads_during_quiet_hours",
         }:
             if key in updates:
                 metadata[key] = updates[key]
@@ -498,6 +520,25 @@ async def mobile_buyer_request_detail(
     return {
         "request": _inquiry_dict(inquiry, len(quote_rows)),
         "quotes": [_quote_dict(quote, supplier) for quote, supplier in quote_rows],
+    }
+
+
+@router.get("/buyer/weekly-digest")
+async def mobile_buyer_weekly_digest(
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _require_mobile_role(actor, "buyer")
+    user = await _get_or_create_mobile_user(session, actor)
+    buyer = await _ensure_buyer(session, user, actor)
+    digest = await build_buyer_weekly_digest(session, buyer)
+    await session.commit()
+    return {
+        "digest": (
+            {"title": digest.title, "body": digest.body, "metrics": digest.metrics}
+            if digest
+            else None
+        )
     }
 
 
@@ -648,6 +689,8 @@ async def create_mobile_inquiry(
             if not value
         ]
     )
+    if not structured.get("location") and "location" not in missing_fields:
+        missing_fields.append("location")
 
     inquiry = Inquiry(
         buyer_id=buyer.id,
@@ -664,7 +707,19 @@ async def create_mobile_inquiry(
             "product_key": intake_plan.extraction.product_key,
             "product_name": intake_plan.extraction.product_name,
             "raw_intake_plan": intake_plan.model_dump(mode="json"),
-            "spec_prompt": _spec_prompt_dict(intake_plan.missing_spec_plan, missing_fields),
+            "spec_prompt": (
+                {
+                    "field": "location",
+                    "label": "Delivery area",
+                    "question": "Which city or area should suppliers serve for this request?",
+                    "options": [],
+                    "input_type": "text",
+                    "allow_custom": True,
+                    "progress": {"current": 1, "total": 1, "remaining": 1},
+                }
+                if missing_fields == ["location"]
+                else _spec_prompt_dict(intake_plan.missing_spec_plan, missing_fields)
+            ),
             "source_channel": "app",
             "mobile_user_id": actor.user_id,
         },
@@ -679,6 +734,7 @@ async def create_mobile_inquiry(
 
     await session.commit()
     _enqueue_workflow_outbound(workflow)
+    await dispatch_mobile_pushes(session, workflow.mobile_push_messages if workflow else None)
     return {
         "inquiry": _inquiry_dict(inquiry),
         "workflow": {
@@ -740,6 +796,28 @@ async def get_mobile_inquiry(
         ),
         "quotes": [_quote_dict(quote, quote_supplier) for quote, quote_supplier in quote_rows],
     }
+
+
+@router.post("/inquiries/{inquiry_id}/reorder")
+async def reorder_mobile_inquiry(
+    inquiry_id: str,
+    payload: ReorderInquiryPayload,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _user, buyer, source = await _owned_buyer_inquiry(session, actor, inquiry_id)
+    reorder_key = payload.idempotency_key or f"app:{actor.user_id}:{source.id}:{uuid4().hex}"
+    draft, idempotent = await create_reorder_draft(
+        session,
+        buyer,
+        source,
+        source_channel="app",
+        idempotency_key=reorder_key,
+    )
+    if not idempotent:
+        await _refresh_spec_plan(session, WorkflowOrchestrator(), draft)
+    await session.commit()
+    return {"inquiry": _inquiry_dict(draft), "idempotent": idempotent}
 
 
 @router.post("/inquiries/{inquiry_id}/specs/answer")
@@ -852,6 +930,7 @@ async def approve_mobile_inquiry(
     workflow = await orchestrator._route_ready_inquiry(session, user, conversation, inquiry)
     await session.commit()
     _enqueue_workflow_outbound(workflow)
+    await dispatch_mobile_pushes(session, workflow.mobile_push_messages)
     return {
         "inquiry": _inquiry_dict(inquiry),
         "workflow": {
@@ -933,9 +1012,19 @@ async def submit_mobile_quote(
             extra_outbound_messages=[
                 orchestrator._buyer_new_quote_message(inquiry, quote, buyer_phone_value),
             ],
+            mobile_push_messages=[
+                MobilePushMessage(
+                    to_phone=buyer_phone_value,
+                    title="New supplier quote",
+                    body=f"A new quote is ready for {orchestrator._inquiry_code(inquiry)}.",
+                    data={"event": "quote_received", "persona": "buyer", "inquiry_id": inquiry.id},
+                    event_key=f"quote-received:{quote.id}",
+                )
+            ],
         )
     await session.commit()
     _enqueue_workflow_outbound(workflow)
+    await dispatch_mobile_pushes(session, workflow.mobile_push_messages if workflow else None)
     return {"quote": _quote_dict(quote, supplier), "inquiry": _inquiry_dict(inquiry)}
 
 
@@ -978,6 +1067,7 @@ async def confirm_mobile_quote(
         raise HTTPException(status_code=409, detail=workflow.response_text or "Could not confirm this quote")
     await session.commit()
     _enqueue_workflow_outbound(workflow)
+    await dispatch_mobile_pushes(session, workflow.mobile_push_messages)
     return {"inquiry": _inquiry_dict(inquiry), "quote": _quote_dict(quote, supplier)}
 
 

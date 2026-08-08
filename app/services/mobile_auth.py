@@ -10,6 +10,7 @@ from sqlalchemy import delete
 
 from app.core.config import settings
 from app.core.database import SessionLocal
+from app.core.phone import PhoneNormalizationError, normalize_phone as canonical_phone
 from app.models.system_setting import SystemSetting
 
 
@@ -21,12 +22,10 @@ class MobileAuthError(ValueError):
 
 
 def normalize_phone(value: str) -> str:
-    digits = "".join(character for character in value if character.isdigit())
-    if len(digits) == 10:
-        digits = f"{settings.default_country_code}{digits}"
-    if len(digits) < 8 or len(digits) > 15:
-        raise MobileAuthError("Enter a valid WhatsApp number")
-    return f"+{digits}"
+    try:
+        return canonical_phone(value, settings.default_country_code)
+    except PhoneNormalizationError as error:
+        raise MobileAuthError(str(error)) from error
 
 
 def _secret() -> bytes:

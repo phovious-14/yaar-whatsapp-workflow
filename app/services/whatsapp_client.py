@@ -2,6 +2,7 @@ import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.core.config import settings
+from app.core.phone import normalize_phone
 from app.schemas.interaction import ListRow, ReplyButton
 
 
@@ -29,7 +30,7 @@ class WhatsAppClient:
         payload = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            "to": normalize_phone(to_phone, settings.default_country_code),
             "type": "text",
             "text": {"preview_url": False, "body": body},
         }
@@ -48,7 +49,7 @@ class WhatsAppClient:
         payload = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            "to": normalize_phone(to_phone, settings.default_country_code),
             "type": "interactive",
             "interactive": {
                 "type": "button",
@@ -76,7 +77,7 @@ class WhatsAppClient:
         payload = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            "to": normalize_phone(to_phone, settings.default_country_code),
             "type": "interactive",
             "interactive": {
                 "type": "list",
@@ -114,7 +115,7 @@ class WhatsAppClient:
         payload = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            "to": normalize_phone(to_phone, settings.default_country_code),
             "type": "interactive",
             "interactive": {
                 "type": "cta_url",
@@ -143,7 +144,7 @@ class WhatsAppClient:
         payload = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "to": to_phone,
+            "to": normalize_phone(to_phone, settings.default_country_code),
             "type": "interactive",
             "interactive": {
                 "type": "location_request_message",
@@ -165,7 +166,7 @@ class WhatsAppClient:
         # Templates are required for outbound messages outside the service window.
         payload = {
             "messaging_product": "whatsapp",
-            "to": to_phone,
+            "to": normalize_phone(to_phone, settings.default_country_code),
             "type": "template",
             "template": {
                 "name": template_name,

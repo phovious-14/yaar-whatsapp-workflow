@@ -30,6 +30,7 @@ gcloud services enable \
   run.googleapis.com \
   pubsub.googleapis.com \
   cloudtasks.googleapis.com \
+  cloudscheduler.googleapis.com \
   secretmanager.googleapis.com \
   artifactregistry.googleapis.com \
   cloudbuild.googleapis.com \
@@ -77,6 +78,9 @@ done
 QUEUES=(
   "${ENVIRONMENT}-supplier-followup-queue"
   "${ENVIRONMENT}-inquiry-expiry-queue"
+  "${ENVIRONMENT}-whatsapp-window-queue"
+  "${ENVIRONMENT}-mobile-push-receipt-queue"
+  "${ENVIRONMENT}-mobile-push-queue"
   "${ENVIRONMENT}-email-campaign-queue"
 )
 for queue in "${QUEUES[@]}"; do
@@ -150,6 +154,27 @@ if [ -z "$BASE_URL" ]; then
     --format='value(status.url)' 2>/dev/null || true)"
 fi
 if [ -n "$BASE_URL" ]; then
+  DIGEST_JOB="${ENVIRONMENT}-mobile-weekly-digest"
+  if gcloud scheduler jobs describe "$DIGEST_JOB" --location="$REGION" >/dev/null 2>&1; then
+    gcloud scheduler jobs update http "$DIGEST_JOB" \
+      --location="$REGION" \
+      --schedule="0 10 * * 1" \
+      --time-zone="Asia/Kolkata" \
+      --uri="${BASE_URL}/api/v1/tasks/mobile-weekly-digest" \
+      --http-method=POST \
+      --oidc-service-account-email="$SA_EMAIL" \
+      --oidc-token-audience="$BASE_URL"
+  else
+    gcloud scheduler jobs create http "$DIGEST_JOB" \
+      --location="$REGION" \
+      --schedule="0 10 * * 1" \
+      --time-zone="Asia/Kolkata" \
+      --uri="${BASE_URL}/api/v1/tasks/mobile-weekly-digest" \
+      --http-method=POST \
+      --oidc-service-account-email="$SA_EMAIL" \
+      --oidc-token-audience="$BASE_URL"
+  fi
+
   SUBSCRIPTION="${ENVIRONMENT}-whatsapp-inbound-push"
   if ! gcloud pubsub subscriptions describe "$SUBSCRIPTION" >/dev/null 2>&1; then
     gcloud pubsub subscriptions create "$SUBSCRIPTION" \

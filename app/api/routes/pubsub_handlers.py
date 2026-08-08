@@ -17,9 +17,12 @@ from app.core.gcp_auth import verify_gcp_oidc_token
 
 from app.core.config import settings
 from app.core.database import get_session
+from app.core.phone import normalize_phone
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.services.outbox import deliver_pending_outbox, queue_workflow_responses
+from app.services.mobile_push import dispatch_mobile_pushes
 from app.services.workflow_orchestrator import WorkflowOrchestrator
+from app.cloud.cloud_tasks_service import CloudTasksService
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
@@ -75,7 +78,7 @@ async def _log_inbound_message(session: AsyncSession, message: dict) -> None:
             direction=MessageDirection.inbound,
             provider_message_id=message.get("provider_message_id"),
             provider_status=MessageProviderStatus.received,
-            from_phone=message.get("from_phone"),
+            from_phone=normalize_phone(message.get("from_phone"), settings.default_country_code),
             message_type=message.get("message_type") or "unknown",
             body_text=message.get("body_text"),
             payload_json=message.get("raw") or {},
@@ -133,6 +136,19 @@ async def handle_inbound_push(
     await session.commit()
 
     if workflow.handled and message.get("provider_message_id"):
+        # Mobile is an independent delivery channel. Dispatch it before WhatsApp
+        # so a closed session window or Meta template failure cannot block an
+        # approved supplier from receiving the lead in the app.
+        await dispatch_mobile_pushes(session, workflow.mobile_push_messages)
         await deliver_pending_outbox(session, message["provider_message_id"])
+
+    if message.get("provider_message_id") and message.get("from_phone"):
+        try:
+            CloudTasksService().schedule_whatsapp_window_reminder(
+                message["from_phone"],
+                message["provider_message_id"],
+            )
+        except Exception:
+            logger.exception("whatsapp_window_reminder_schedule_failed")
 
     return {"status": "ok"}

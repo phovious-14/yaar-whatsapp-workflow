@@ -1,3 +1,7 @@
+from app.core.config import settings
+from app.core.phone import normalize_phone
+
+
 def parse_whatsapp_messages(payload: dict) -> list[dict]:
     # Normalize Meta's nested webhook shape into simple message dictionaries.
     messages: list[dict] = []
@@ -9,7 +13,8 @@ def parse_whatsapp_messages(payload: dict) -> list[dict]:
                 for contact in value.get("contacts", [])
             }
             for message in value.get("messages", []):
-                phone = message.get("from")
+                raw_phone = message.get("from")
+                phone = normalize_phone(raw_phone, settings.default_country_code) if raw_phone else None
                 interactive = message.get("interactive") or {}
                 button_reply = interactive.get("button_reply") or {}
                 list_reply = interactive.get("list_reply") or {}
@@ -24,7 +29,7 @@ def parse_whatsapp_messages(payload: dict) -> list[dict]:
                     {
                         "provider_message_id": message.get("id"),
                         "from_phone": phone,
-                        "display_name": contacts_by_wa_id.get(phone),
+                        "display_name": contacts_by_wa_id.get(raw_phone),
                         "message_type": message.get("type", "unknown"),
                         "body_text": text or (media or {}).get("caption"),
                         "interactive_id": button_reply.get("id") or list_reply.get("id"),

@@ -6,11 +6,16 @@ from sqlalchemy import select
 from tenacity import RetryError
 
 from app.core.database import SessionLocal
+from app.core.config import settings
+from app.core.phone import normalize_phone
 from app.core.queue import outbound_queue
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.schemas.interaction import ListRow, ReplyButton
 from app.services.workflow_orchestrator import OutboundMessage, WorkflowOrchestrator, WorkflowResult
 from app.services.whatsapp_client import WhatsAppClient
+from app.services.mobile_push import MobilePushMessage, MobilePushService
+from app.services.whatsapp_window import WhatsAppWindowClosedError, send_window_safe
+from app.cloud.cloud_tasks_service import CloudTasksService
 
 logger = structlog.get_logger(__name__)
 
@@ -42,6 +47,15 @@ async def _process_inbound_message(message: dict) -> None:
             return
 
         _enqueue_extra_outbound_messages(workflow)
+        _enqueue_mobile_push_messages(workflow)
+        if message.get("provider_message_id") and message.get("from_phone"):
+            try:
+                CloudTasksService().schedule_whatsapp_window_reminder(
+                    message["from_phone"],
+                    message["provider_message_id"],
+                )
+            except Exception:
+                logger.exception("whatsapp_window_reminder_schedule_failed")
 
         if workflow.response_interaction:
             interaction = workflow.response_interaction
@@ -86,6 +100,58 @@ def _enqueue_extra_outbound_messages(workflow: WorkflowResult) -> None:
         _enqueue_outbound_message(outbound)
 
 
+def _enqueue_mobile_push_messages(workflow: WorkflowResult) -> None:
+    for push in workflow.mobile_push_messages or []:
+        outbound_queue.enqueue(
+            "app.workers.tasks.send_mobile_push",
+            push.to_phone,
+            push.title,
+            push.body,
+            push.data,
+            push.category,
+            push.priority,
+            push.event_key,
+        )
+
+
+def send_mobile_push(
+    to_phone: str,
+    title: str,
+    body: str,
+    data: dict,
+    category: str = "operational",
+    priority: str = "normal",
+    event_key: str | None = None,
+) -> None:
+    asyncio.run(_send_mobile_push(to_phone, title, body, data, category, priority, event_key))
+
+
+async def _send_mobile_push(
+    to_phone: str,
+    title: str,
+    body: str,
+    data: dict,
+    category: str,
+    priority: str,
+    event_key: str | None,
+) -> None:
+    to_phone = normalize_phone(to_phone, settings.default_country_code)
+    async with SessionLocal() as session:
+        await MobilePushService().send_to_phone(
+            session,
+            MobilePushMessage(
+                to_phone=to_phone,
+                title=title,
+                body=body,
+                data=data,
+                category=category,
+                priority=priority,
+                event_key=event_key,
+            ),
+        )
+        await session.commit()
+
+
 def _enqueue_outbound_message(outbound: OutboundMessage) -> None:
     # Use the same outbound workers for buyer and supplier messages.
     if outbound.location_request:
@@ -120,6 +186,7 @@ def send_cta_url_message(to_phone: str, body: str, button_text: str, url: str) -
 
 
 async def _send_cta_url_message(to_phone: str, body: str, button_text: str, url: str) -> None:
+    to_phone = normalize_phone(to_phone, settings.default_country_code)
     # A visible URL fallback keeps the policy reachable if Meta rejects the CTA type.
     logger.info("send_cta_url_message", to_phone=to_phone, url=url)
     try:
@@ -169,6 +236,7 @@ def send_location_request(to_phone: str, body: str) -> None:
 
 
 async def _send_location_request(to_phone: str, body: str) -> None:
+    to_phone = normalize_phone(to_phone, settings.default_country_code)
     # Fall back to text if Meta rejects native location request messages.
     logger.info("send_location_request", to_phone=to_phone, body_preview=body[:80])
     try:
@@ -214,22 +282,31 @@ def send_buyer_message(to_phone: str, body: str) -> None:
 
 
 async def _send_buyer_message(to_phone: str, body: str) -> None:
+    to_phone = normalize_phone(to_phone, settings.default_country_code)
     # Store failures instead of crashing the worker, especially when Meta tokens expire.
     logger.info("send_buyer_message", to_phone=to_phone, body_preview=body[:80])
-    try:
-        response = await WhatsAppClient().send_text(to_phone, body)
-        provider_status = MessageProviderStatus.sent
-        provider_message_id = response.get("messages", [{}])[0].get("id")
-        error_message = None
-        logger.info("send_buyer_message_ok", to_phone=to_phone, response=response)
-    except RetryError as exc:
-        response = {"error": _describe_http_failure(exc)}
-        provider_status = MessageProviderStatus.failed
-        provider_message_id = None
-        error_message = response["error"]
-        logger.warning("send_buyer_message_failed", to_phone=to_phone, error=error_message)
-
     async with SessionLocal() as session:
+        client = WhatsAppClient()
+        try:
+            response, used_template = await send_window_safe(
+                session,
+                client,
+                to_phone,
+                body,
+                lambda: client.send_text(to_phone, body),
+            )
+            provider_status = MessageProviderStatus.sent
+            provider_message_id = response.get("messages", [{}])[0].get("id")
+            error_message = None
+            message_type = "template" if used_template else "text"
+            logger.info("send_buyer_message_ok", to_phone=to_phone, response=response)
+        except (RetryError, WhatsAppWindowClosedError) as exc:
+            response = {"error": _describe_http_failure(exc) if isinstance(exc, RetryError) else str(exc)}
+            provider_status = MessageProviderStatus.failed
+            provider_message_id = None
+            error_message = response["error"]
+            message_type = "template" if isinstance(exc, WhatsAppWindowClosedError) else "text"
+            logger.warning("send_buyer_message_failed", to_phone=to_phone, error=error_message)
         session.add(
             MessageLog(
                 direction=MessageDirection.outbound,
@@ -237,7 +314,7 @@ async def _send_buyer_message(to_phone: str, body: str) -> None:
                 provider_status=provider_status,
                 to_phone=to_phone,
                 body_text=body,
-                message_type="text",
+                message_type=message_type,
                 payload_json=response,
                 error_message=error_message,
             )
@@ -263,35 +340,48 @@ async def _send_interactive_message(
     rows: list[dict],
     list_button_text: str,
 ) -> None:
+    to_phone = normalize_phone(to_phone, settings.default_country_code)
     # Send native WhatsApp controls, then fall back to plain text if Meta rejects them.
     reply_buttons = [ReplyButton(**button) for button in buttons]
     list_rows = [ListRow(**row) for row in rows]
     logger.info("send_interactive_message", to_phone=to_phone, body_preview=body[:80])
 
-    try:
-        if list_rows:
-            response = await WhatsAppClient().send_list(to_phone, body, list_button_text, list_rows)
-            message_type = "interactive_list"
-        else:
-            response = await WhatsAppClient().send_reply_buttons(to_phone, body, reply_buttons)
-            message_type = "interactive_button"
-        provider_status = MessageProviderStatus.sent
-        error_message = None
-    except RetryError as exc:
-        error_message = _describe_http_failure(exc)
-        logger.warning("interactive_message_failed_falling_back_to_text", to_phone=to_phone, error=error_message)
-        fallback = _interactive_fallback_text(body, reply_buttons, list_rows)
-        try:
-            response = await WhatsAppClient().send_text(to_phone, fallback)
-            provider_status = MessageProviderStatus.sent
-            message_type = "text"
-        except RetryError as fallback_exc:
-            response = {"error": _describe_http_failure(fallback_exc), "interactive_error": error_message}
-            provider_status = MessageProviderStatus.failed
-            message_type = "text"
-            error_message = response["error"]
-
     async with SessionLocal() as session:
+        client = WhatsAppClient()
+        async def send_interaction() -> dict:
+            if list_rows:
+                return await client.send_list(to_phone, body, list_button_text, list_rows)
+            return await client.send_reply_buttons(to_phone, body, reply_buttons)
+
+        try:
+            response, used_template = await send_window_safe(
+                session,
+                client,
+                to_phone,
+                body,
+                send_interaction,
+            )
+            message_type = "template" if used_template else ("interactive_list" if list_rows else "interactive_button")
+            provider_status = MessageProviderStatus.sent
+            error_message = None
+        except WhatsAppWindowClosedError as exc:
+            response = {"error": str(exc)}
+            provider_status = MessageProviderStatus.failed
+            message_type = "template"
+            error_message = str(exc)
+        except RetryError as exc:
+            error_message = _describe_http_failure(exc)
+            logger.warning("interactive_message_failed_falling_back_to_text", to_phone=to_phone, error=error_message)
+            fallback = _interactive_fallback_text(body, reply_buttons, list_rows)
+            try:
+                response = await client.send_text(to_phone, fallback)
+                provider_status = MessageProviderStatus.sent
+                message_type = "text"
+            except RetryError as fallback_exc:
+                response = {"error": _describe_http_failure(fallback_exc), "interactive_error": error_message}
+                provider_status = MessageProviderStatus.failed
+                message_type = "text"
+                error_message = response["error"]
         session.add(
             MessageLog(
                 direction=MessageDirection.outbound,
@@ -330,7 +420,7 @@ async def _log_inbound_message(session, message: dict) -> None:
             direction=MessageDirection.inbound,
             provider_message_id=message.get("provider_message_id"),
             provider_status=MessageProviderStatus.received,
-            from_phone=message.get("from_phone"),
+            from_phone=normalize_phone(message.get("from_phone"), settings.default_country_code),
             message_type=message.get("message_type") or "unknown",
             body_text=message.get("body_text"),
             payload_json=message.get("raw") or {},

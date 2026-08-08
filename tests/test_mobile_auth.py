@@ -10,13 +10,21 @@ def clear_mobile_auth_store():
     mobile_auth._local_store.clear()
 
 
+@pytest.mark.parametrize(
+    "raw",
+    ["9876543210", "09876543210", "+91 98765 43210", "919876543210"],
+)
+def test_phone_normalization_uses_whatsapp_digits_format(raw: str):
+    assert mobile_auth.normalize_phone(raw) == "919876543210"
+
+
 def test_mobile_access_token_rejects_tampering():
     token, _expires_at = mobile_auth._encode_access_token(
-        {"sub": "user-1", "phone": "+919876543210", "role": "buyer"}
+        {"sub": "user-1", "phone": "919876543210", "role": "buyer"}
     )
     claims = mobile_auth.decode_access_token(token)
     assert claims["sub"] == "user-1"
-    assert claims["phone"] == "+919876543210"
+    assert claims["phone"] == "919876543210"
 
     header, payload, signature = token.split(".")
     replacement = "A" if signature[0] != "A" else "B"
@@ -27,7 +35,7 @@ def test_mobile_access_token_rejects_tampering():
 
 @pytest.mark.asyncio
 async def test_otp_is_single_use_and_attempt_limited():
-    phone = "+919876543210"
+    phone = "919876543210"
     otp, _expires_in = await mobile_auth.create_otp(phone)
 
     with pytest.raises(mobile_auth.MobileAuthError, match="Incorrect WhatsApp code"):
@@ -40,7 +48,7 @@ async def test_otp_is_single_use_and_attempt_limited():
 
 @pytest.mark.asyncio
 async def test_refresh_token_rotates():
-    claims = {"sub": "user-1", "phone": "+919876543210", "role": "supplier"}
+    claims = {"sub": "user-1", "phone": "919876543210", "role": "supplier"}
     first = await mobile_auth.issue_session(claims)
     second, stored_claims = await mobile_auth.rotate_session(first["refresh_token"])
 

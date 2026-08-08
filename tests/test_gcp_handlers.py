@@ -62,7 +62,7 @@ def test_pubsub_message_processing(client) -> None:
         "body_text": "Need steel bolts",
     }
     session = AsyncMock()
-    workflow = MagicMock(handled=True)
+    workflow = MagicMock(handled=True, mobile_push_messages=None)
     orchestrator = AsyncMock()
     orchestrator.handle_inbound_message.return_value = workflow
     client.app.dependency_overrides[get_session] = lambda: session
@@ -92,6 +92,47 @@ def test_pubsub_message_processing(client) -> None:
     queue.assert_called_once_with(session, workflow, "919999999999", "msg-123")
     session.commit.assert_awaited_once()
     deliver.assert_awaited_once_with(session, "msg-123")
+
+
+def test_pubsub_mobile_push_is_not_blocked_by_whatsapp_delivery_failure(client) -> None:
+    message = {
+        "provider_message_id": "msg-closed-window",
+        "from_phone": "919999999999",
+        "message_type": "text",
+        "body_text": "Need steel bolts",
+    }
+    session = AsyncMock()
+    push_messages = [MagicMock()]
+    workflow = MagicMock(handled=True, mobile_push_messages=push_messages)
+    orchestrator = AsyncMock()
+    orchestrator.handle_inbound_message.return_value = workflow
+    client.app.dependency_overrides[get_session] = lambda: session
+    delivery_order: list[str] = []
+
+    async def dispatch_pushes(*_args):
+        delivery_order.append("mobile")
+        return 1
+
+    async def fail_whatsapp(*_args):
+        delivery_order.append("whatsapp")
+        raise RuntimeError("WhatsApp template unavailable")
+
+    with (
+        patch(
+            "app.api.routes.pubsub_handlers._message_already_processed",
+            new=AsyncMock(return_value=False),
+        ),
+        patch("app.api.routes.pubsub_handlers.WorkflowOrchestrator", return_value=orchestrator),
+        patch("app.api.routes.pubsub_handlers._log_inbound_message", new=AsyncMock()),
+        patch("app.api.routes.pubsub_handlers.queue_workflow_responses"),
+        patch("app.api.routes.pubsub_handlers.dispatch_mobile_pushes", side_effect=dispatch_pushes) as dispatch,
+        patch("app.api.routes.pubsub_handlers.deliver_pending_outbox", side_effect=fail_whatsapp),
+        pytest.raises(RuntimeError, match="WhatsApp template unavailable"),
+    ):
+        client.post("/pubsub/inbound-message", json=_envelope(message))
+
+    dispatch.assert_awaited_once_with(session, push_messages)
+    assert delivery_order == ["mobile", "whatsapp"]
 
 
 def test_pubsub_duplicate_message_drains_outbox(client) -> None:

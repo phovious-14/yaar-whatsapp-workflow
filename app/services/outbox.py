@@ -2,10 +2,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
 
+from app.core.config import settings
+from app.core.phone import normalize_phone
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.models.outbox import OutboundMessageOutbox, OutboxStatus
 from app.schemas.interaction import ListRow, ReplyButton
 from app.services.whatsapp_client import WhatsAppClient
+from app.services.whatsapp_window import WhatsAppWindowClosedError, send_window_safe
 
 
 logger = structlog.get_logger(__name__)
@@ -45,7 +48,7 @@ def queue_outbox_message(
         OutboundMessageOutbox(
             dedupe_key=f"{source_message_id}:{index}",
             source_message_id=source_message_id,
-            to_phone=to_phone,
+            to_phone=normalize_phone(to_phone, settings.default_country_code),
             message_kind=kind,
             body_text=body,
             payload_json=payload or {},
@@ -119,9 +122,13 @@ def queue_workflow_responses(
         )
 
 
-async def _send_outbox_message(client: WhatsAppClient, item: OutboundMessageOutbox) -> dict:
+async def _send_outbox_message(
+    session: AsyncSession,
+    client: WhatsAppClient,
+    item: OutboundMessageOutbox,
+) -> tuple[dict, str]:
     payload = item.payload_json or {}
-    try:
+    async def send_session_message() -> dict:
         if item.message_kind == "location_request":
             return await client.request_location(item.to_phone, item.body_text)
         if item.message_kind == "interactive_list":
@@ -143,19 +150,31 @@ async def _send_outbox_message(client: WhatsAppClient, item: OutboundMessageOutb
             buttons = [ReplyButton(**button) for button in payload.get("buttons", [])]
             return await client.send_reply_buttons(item.to_phone, item.body_text, buttons)
         return await client.send_text(item.to_phone, item.body_text)
+
+    try:
+        response, used_template = await send_window_safe(
+            session,
+            client,
+            item.to_phone,
+            item.body_text,
+            send_session_message,
+        )
+        return response, "template" if used_template else item.message_kind
+    except WhatsAppWindowClosedError:
+        raise
     except Exception:
         if item.message_kind == "location_request":
             fallback = (
                 f"{item.body_text}\n\nHow to send it:\n1. Tap attach/paperclip or +\n"
                 "2. Tap Location\n3. Tap Send your current location"
             )
-            return await client.send_text(item.to_phone, fallback)
+            return await client.send_text(item.to_phone, fallback), "text"
         if item.message_kind == "interactive_cta_url":
             fallback = (
                 f"{item.body_text}\n\n"
                 f"{payload.get('cta_label') or 'Open link'}: {payload.get('cta_url')}"
             )
-            return await client.send_text(item.to_phone, fallback)
+            return await client.send_text(item.to_phone, fallback), "text"
         if item.message_kind in {"interactive_list", "interactive_buttons"}:
             choices = [
                 f"- {button.get('title')}: reply {button.get('id')}"
@@ -166,7 +185,7 @@ async def _send_outbox_message(client: WhatsAppClient, item: OutboundMessageOutb
                 for row in payload.get("rows", [])
             )
             fallback = item.body_text if not choices else f"{item.body_text}\n\n" + "\n".join(choices)
-            return await client.send_text(item.to_phone, fallback)
+            return await client.send_text(item.to_phone, fallback), "text"
         raise
 
 
@@ -185,7 +204,7 @@ async def deliver_pending_outbox(session: AsyncSession, source_message_id: str) 
     delivered = 0
     for item in items:
         try:
-            response = await _send_outbox_message(client, item)
+            response, delivered_type = await _send_outbox_message(session, client, item)
             provider_message_id = response.get("messages", [{}])[0].get("id")
             item.status = OutboxStatus.sent
             item.provider_message_id = provider_message_id
@@ -196,7 +215,7 @@ async def deliver_pending_outbox(session: AsyncSession, source_message_id: str) 
                     provider_message_id=provider_message_id,
                     provider_status=MessageProviderStatus.sent,
                     to_phone=item.to_phone,
-                    message_type=item.message_kind,
+                    message_type=delivered_type,
                     body_text=item.body_text,
                     payload_json=response,
                 )

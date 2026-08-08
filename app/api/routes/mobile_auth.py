@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_session
+from app.core.phone import phone_lookup_values
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.services.mobile_auth import (
     MobileAuthError,
@@ -32,6 +33,8 @@ class RequestOtpPayload(BaseModel):
 class VerifyOtpPayload(BaseModel):
     phone: str = Field(min_length=8, max_length=24)
     code: str = Field(pattern=r"^\d{6}$")
+    # Kept for older app builds. New accounts are always buyers; supplier
+    # access is resolved from an admin-created active supplier profile.
     role: Literal["buyer", "supplier"] = "buyer"
     name: str | None = Field(default=None, max_length=160)
     business_name: str | None = Field(default=None, max_length=180)
@@ -65,12 +68,26 @@ async def _claims_for_user(session: AsyncSession, user_id: str) -> dict:
     user = await session.get(User, user_id)
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="Account is unavailable")
+    role = await _login_role(session, user)
     return {
         "sub": user.id,
         "phone": user.phone_e164,
         "name": user.display_name,
-        "role": user.role.value if hasattr(user.role, "value") else str(user.role),
+        "role": role.value,
     }
+
+
+async def _login_role(session: AsyncSession, user: User) -> UserRole:
+    supplier = (
+        await session.execute(select(Supplier).where(Supplier.user_id == user.id))
+    ).scalar_one_or_none()
+    if supplier:
+        verification = (supplier.metadata_json or {}).get("verification_status")
+        if supplier.is_active and verification == "approved":
+            return UserRole.supplier
+        if user.role in {UserRole.supplier, UserRole.both}:
+            raise HTTPException(status_code=403, detail="Supplier access is not active. Contact Yaar support.")
+    return UserRole.buyer
 
 
 @router.post("/request-otp")
@@ -80,6 +97,15 @@ async def request_whatsapp_otp(
 ) -> dict:
     try:
         phone = normalize_phone(payload.phone)
+        lookup_values = phone_lookup_values(phone, settings.default_country_code)
+        existing_user = (
+            await session.execute(select(User).where(User.phone_e164.in_(lookup_values)))
+        ).scalar_one_or_none()
+        if existing_user and existing_user.phone != phone:
+            existing_user.phone = phone
+        if existing_user and not existing_user.is_active:
+            raise HTTPException(status_code=403, detail="This Yaar account is inactive")
+        account_role = (await _login_role(session, existing_user)).value if existing_user else UserRole.buyer.value
         otp, expires_in = await create_otp(phone)
         debug_otp = otp if settings.app_env == "local" and settings.mobile_auth_debug_otp else None
         if not debug_otp:
@@ -96,14 +122,6 @@ async def request_whatsapp_otp(
                     status_code=502,
                     detail="WhatsApp could not deliver the code. Please try again.",
                 )
-        existing_user = (
-            await session.execute(select(User).where(User.phone_e164 == phone))
-        ).scalar_one_or_none()
-        account_role = (
-            existing_user.role.value
-            if existing_user and existing_user.role in {UserRole.buyer, UserRole.supplier}
-            else None
-        )
         return {
             "phone": phone,
             "delivery": "whatsapp",
@@ -127,15 +145,15 @@ async def verify_whatsapp_otp(
         raise _auth_error(error, status_code=401)
 
     user = (
-        await session.execute(select(User).where(User.phone_e164 == phone))
+        await session.execute(
+            select(User).where(User.phone_e164.in_(phone_lookup_values(phone, settings.default_country_code)))
+        )
     ).scalar_one_or_none()
-    requested_role = UserRole(payload.role)
-    role = requested_role
     if user is None:
         user = User(
             phone=phone,
-            name=payload.name or payload.business_name or f"Yaar {payload.role}",
-            role=role,
+            name=None,
+            role=UserRole.buyer,
             privacy_consent_at=datetime.now(UTC),
             privacy_consent_source="mobile_whatsapp_otp",
             privacy_policy_version=settings.privacy_policy_version,
@@ -145,36 +163,18 @@ async def verify_whatsapp_otp(
     else:
         if not user.is_active:
             raise HTTPException(status_code=403, detail="This Yaar account is inactive")
-        if user.role in {UserRole.buyer, UserRole.supplier}:
-            role = user.role
-        elif user.role == UserRole.both:
-            role = requested_role
-        else:
-            user.role = requested_role
-            role = requested_role
-        user.name = payload.name or payload.business_name or user.name
+        user.phone = phone
+        user.name = user.name or payload.name or payload.business_name
 
+    role = await _login_role(session, user)
     if role == UserRole.buyer:
+        if user.role in {UserRole.unknown, UserRole.buyer}:
+            user.role = UserRole.buyer
         buyer = (
             await session.execute(select(Buyer).where(Buyer.user_id == user.id))
         ).scalar_one_or_none()
         if buyer is None:
             session.add(Buyer(user_id=user.id, business_name=payload.business_name, metadata_json={}))
-    else:
-        supplier = (
-            await session.execute(select(Supplier).where(Supplier.user_id == user.id))
-        ).scalar_one_or_none()
-        if supplier is None:
-            session.add(
-                Supplier(
-                    user_id=user.id,
-                    shop_name=payload.business_name or payload.name or "Yaar supplier",
-                    categories=[],
-                    products=[],
-                    materials=[],
-                    metadata_json={"source": "mobile_whatsapp_otp"},
-                )
-            )
 
     await session.commit()
     await session.refresh(user)
@@ -200,8 +200,6 @@ async def refresh_mobile_session(
         try:
             claims = await _claims_for_user(session, stored_claims["sub"])
             stored_role = stored_claims.get("role")
-            if claims["role"] == UserRole.both.value and stored_role in {UserRole.buyer.value, UserRole.supplier.value}:
-                claims["role"] = stored_role
         finally:
             # Replace the temporary rotation with claims refreshed from the database.
             await revoke_session(rotated["refresh_token"])

@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
 
 from app.core.config import settings
+from app.core.phone import PhoneNormalizationError, normalize_phone, phone_lookup_values
 from app.core.database import get_session
 from app.core.queue import outbound_queue
 from app.models.user import User, Buyer, Supplier, UserRole
@@ -846,11 +847,17 @@ async def create_supplier(
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    phone = data.get("phone")
-    if not phone:
+    raw_phone = data.get("phone")
+    if not raw_phone:
         raise HTTPException(status_code=400, detail="Phone number is required")
-        
-    user_stmt = select(User).where(User.phone == phone)
+    try:
+        phone = normalize_phone(raw_phone, settings.default_country_code)
+    except PhoneNormalizationError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    user_stmt = select(User).where(
+        User.phone.in_(phone_lookup_values(phone, settings.default_country_code))
+    )
     user = (await session.execute(user_stmt)).scalar_one_or_none()
     
     if not user:
@@ -863,10 +870,20 @@ async def create_supplier(
         session.add(user)
         await session.flush()
     else:
+        user.phone = phone
         if user.role == UserRole.buyer:
-            user.role = UserRole.both
+            raise HTTPException(
+                status_code=409,
+                detail="This phone belongs to a buyer account. Use a dedicated supplier phone number.",
+            )
+        if user.role == UserRole.both:
+            raise HTTPException(
+                status_code=409,
+                detail="This legacy dual-role account must be resolved before adding a supplier.",
+            )
         elif user.role == UserRole.unknown:
             user.role = UserRole.supplier
+        user.is_active = True
             
     supp_stmt = select(Supplier).where(Supplier.user_id == user.id)
     supplier = (await session.execute(supp_stmt)).scalar_one_or_none()

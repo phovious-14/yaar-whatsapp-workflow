@@ -121,6 +121,50 @@ class CloudTasksService:
             task_id=f"inquiry-expiry-{inquiry_id}",
         )
 
+    def schedule_whatsapp_window_reminder(
+        self,
+        phone: str,
+        provider_message_id: str,
+        delay_minutes: int | None = None,
+    ) -> dict[str, Any]:
+        safe_message_id = "".join(ch for ch in provider_message_id if ch.isalnum() or ch in "-_")[-120:]
+        return self.create_http_task(
+            settings.whatsapp_window_queue,
+            f"{settings.cloud_run_base_url}{settings.api_v1_prefix}/tasks/whatsapp-window-reminder",
+            {"phone": phone, "provider_message_id": provider_message_id},
+            delay_minutes=delay_minutes or settings.whatsapp_window_reminder_minutes,
+            task_id=f"whatsapp-window-{safe_message_id}",
+        )
+
+    def schedule_mobile_push_receipt(
+        self,
+        receipt_id: str,
+        user_id: str,
+        delay_minutes: int = 15,
+    ) -> dict[str, Any]:
+        return self.create_http_task(
+            settings.mobile_push_receipt_queue,
+            f"{settings.cloud_run_base_url}{settings.api_v1_prefix}/tasks/mobile-push-receipt",
+            {"receipt_id": receipt_id, "user_id": user_id},
+            delay_minutes=delay_minutes,
+            task_id=f"mobile-push-receipt-{receipt_id}",
+        )
+
+    def schedule_mobile_push_delivery(
+        self,
+        payload: dict[str, Any],
+        *,
+        delay_minutes: int,
+        task_id: str,
+    ) -> dict[str, Any]:
+        return self.create_http_task(
+            settings.mobile_push_queue,
+            f"{settings.cloud_run_base_url}{settings.api_v1_prefix}/tasks/mobile-push-delivery",
+            payload,
+            delay_minutes=delay_minutes,
+            task_id=f"mobile-push-{task_id}",
+        )
+
     def schedule_email_recipient(
         self,
         recipient_id: str,
