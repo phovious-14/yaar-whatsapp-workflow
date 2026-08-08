@@ -11,8 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agentic.inquiry_extractor import InquiryExtractionInput
 from app.agentic.spec_templates import build_spec_prompt
 from app.models.inquiry import Inquiry, InquiryStatus
+from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.models.quote import Quote
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
+from app.models.system_setting import SystemSetting
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.core.config import settings
 from app.core.database import get_session
@@ -96,6 +98,15 @@ class UpdateMobileProfilePayload(BaseModel):
 
 class ReorderInquiryPayload(BaseModel):
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
+
+
+class SupportRequestPayload(BaseModel):
+    channel: Literal["whatsapp", "email"]
+    message: str = Field(
+        default="I need help from the Yaar team.",
+        min_length=3,
+        max_length=1000,
+    )
 
 
 def _mobile_phone_key(external_user_id: str) -> str:
@@ -362,6 +373,8 @@ def _profile_dict(
     user: User,
     buyer: Buyer | None,
     supplier: Supplier | None,
+    *,
+    credit_system_enabled: bool = True,
 ) -> dict:
     metadata = dict((supplier or buyer).metadata_json or {}) if (supplier or buyer) else {}
     return {
@@ -375,7 +388,8 @@ def _profile_dict(
         "business_address": supplier.location if supplier else buyer.location if buyer else None,
         "service_radius_km": metadata.get("service_radius_km", 50),
         "catalog": supplier.categories or supplier.products or [] if supplier else [],
-        "wallet_balance": supplier.credit_balance if supplier else 0,
+        "wallet_balance": supplier.credit_balance if supplier and credit_system_enabled else None,
+        "credit_system_enabled": credit_system_enabled,
         "reputation": supplier.response_score if supplier else 0,
         "is_verified_shop": (
             (supplier.metadata_json or {}).get("verification_status") == "approved"
@@ -399,6 +413,11 @@ def _profile_dict(
     }
 
 
+async def _is_credit_system_enabled(session: AsyncSession) -> bool:
+    setting = await session.get(SystemSetting, "credit_system_enabled")
+    return setting is None or str(setting.value).lower() == "true"
+
+
 @router.get("/me")
 async def get_mobile_profile(
     actor: MobileActor = Depends(_actor_from_headers),
@@ -407,8 +426,16 @@ async def get_mobile_profile(
     user = await _get_or_create_mobile_user(session, actor)
     buyer = await _ensure_buyer(session, user, actor) if actor.role in {"buyer", "both"} else None
     supplier = await _ensure_supplier(session, user, actor) if actor.role in {"supplier", "both"} else None
+    credit_system_enabled = await _is_credit_system_enabled(session)
     await session.commit()
-    return {"profile": _profile_dict(user, buyer, supplier)}
+    return {
+        "profile": _profile_dict(
+            user,
+            buyer,
+            supplier,
+            credit_system_enabled=credit_system_enabled,
+        )
+    }
 
 
 @router.patch("/me")
@@ -421,6 +448,24 @@ async def update_mobile_profile(
     buyer = await _ensure_buyer(session, user, actor) if actor.role in {"buyer", "both"} else None
     supplier = await _ensure_supplier(session, user, actor) if actor.role in {"supplier", "both"} else None
     updates = payload.model_dump(exclude_unset=True)
+    if supplier:
+        admin_managed_fields = {
+            "name",
+            "business_name",
+            "business_address",
+            "service_radius_km",
+            "catalog",
+            "bio",
+            "upi_id",
+            "gender",
+            "available_for",
+        }
+        attempted = sorted(admin_managed_fields.intersection(updates))
+        if attempted:
+            raise HTTPException(
+                status_code=403,
+                detail="Supplier profile and catalog are managed by the Yaar admin team",
+            )
     if updates.get("name"):
         user.display_name = updates["name"].strip()
 
@@ -461,8 +506,44 @@ async def update_mobile_profile(
                 metadata[key] = updates[key]
         profile.metadata_json = metadata
 
+    credit_system_enabled = await _is_credit_system_enabled(session)
     await session.commit()
-    return {"profile": _profile_dict(user, buyer, supplier)}
+    return {
+        "profile": _profile_dict(
+            user,
+            buyer,
+            supplier,
+            credit_system_enabled=credit_system_enabled,
+        )
+    }
+
+
+@router.post("/support-requests", status_code=201)
+async def create_mobile_support_request(
+    payload: SupportRequestPayload,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    request = MessageLog(
+        phone=user.phone_e164,
+        direction=MessageDirection.inbound,
+        role=actor.role,
+        message_type="support_request",
+        raw_payload={"source": "mobile_app", "channel": payload.channel},
+        text=payload.message.strip(),
+        processed=False,
+        provider_status=MessageProviderStatus.received,
+        user_id=user.id,
+    )
+    session.add(request)
+    await session.flush()
+    await session.commit()
+    return {
+        "request_id": request.id,
+        "message": "Your request is with the Yaar team. We will contact you shortly.",
+        "contact_email": "krishn@yaar.buzz",
+    }
 
 
 def _require_mobile_role(actor: MobileActor, role: Literal["buyer", "supplier"]) -> None:
@@ -814,8 +895,6 @@ async def reorder_mobile_inquiry(
         source_channel="app",
         idempotency_key=reorder_key,
     )
-    if not idempotent:
-        await _refresh_spec_plan(session, WorkflowOrchestrator(), draft)
     await session.commit()
     return {"inquiry": _inquiry_dict(draft), "idempotent": idempotent}
 

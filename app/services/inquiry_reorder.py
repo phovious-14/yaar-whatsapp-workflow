@@ -26,6 +26,7 @@ def _reorder_metadata(source: Inquiry, source_channel: str, idempotency_key: str
         "reordered_from_inquiry_id": source.id,
         "reorder_key": idempotency_key,
         "review_required": True,
+        "prefilled_review": True,
     }
 
 
