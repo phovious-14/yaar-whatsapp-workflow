@@ -2690,7 +2690,15 @@ class WorkflowOrchestrator:
         return 6371 * 2 * asin(sqrt(a))
 
     def _location_label(self, location: dict) -> str:
-        # Store a compact label while preserving the full GPS payload in metadata.
+        # Prefer the human-readable WhatsApp place fields when they are present.
+        human_parts = [location.get("name"), location.get("address")]
+        human_label = ", ".join(
+            str(part).strip()
+            for index, part in enumerate(human_parts)
+            if part and str(part).strip() not in [str(value).strip() for value in human_parts[:index] if value]
+        )
+        if human_label:
+            return human_label
         latitude = location.get("latitude")
         longitude = location.get("longitude")
         if latitude is None or longitude is None:

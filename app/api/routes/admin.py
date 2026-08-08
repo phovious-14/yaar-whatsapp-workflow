@@ -1272,6 +1272,7 @@ async def get_messages(
             "direction": m.direction,
             "role": m.role,
             "message_type": m.message_type,
+            "raw_payload": m.raw_payload,
             "text": m.text,
             "processed": m.processed,
             "provider_status": m.provider_status,
@@ -1280,6 +1281,47 @@ async def get_messages(
         }
         for m in results
     ]
+
+
+@router.get("/admin/api/support-requests")
+async def get_support_requests(
+    processed: bool | None = None,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    stmt = select(MessageLog).where(MessageLog.message_type == "support_request")
+    if processed is not None:
+        stmt = stmt.where(MessageLog.processed == processed)
+    requests = (
+        await session.execute(stmt.order_by(MessageLog.created_at.desc()).limit(200))
+    ).scalars().all()
+    return [
+        {
+            "id": item.id,
+            "phone": item.phone,
+            "role": item.role,
+            "message": item.text,
+            "channel": (item.raw_payload or {}).get("channel"),
+            "processed": item.processed,
+            "user_id": item.user_id,
+            "created_at": item.created_at,
+        }
+        for item in requests
+    ]
+
+
+@router.post("/admin/api/support-requests/{request_id}/resolve")
+async def resolve_support_request(
+    request_id: str,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    support_request = await session.get(MessageLog, request_id)
+    if not support_request or support_request.message_type != "support_request":
+        raise HTTPException(status_code=404, detail="Support request not found")
+    support_request.processed = True
+    await session.commit()
+    return {"status": "success", "id": support_request.id, "processed": True}
 
 @router.get("/admin/api/human-review")
 async def get_human_review(
