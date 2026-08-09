@@ -5,11 +5,13 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.routes.mobile import (
+    CreateInquiryPayload,
     MobileActor,
     SupportRequestPayload,
     UpdateMobileProfilePayload,
     _profile_dict,
     create_mobile_support_request,
+    create_mobile_inquiry,
     update_mobile_profile,
 )
 from app.models.message_log import MessageDirection, MessageProviderStatus
@@ -86,3 +88,21 @@ def test_mobile_support_request_is_added_to_admin_message_queue() -> None:
     assert support_request.raw_payload == {"source": "mobile_app", "channel": "whatsapp"}
     assert response["contact_email"] == "krishn@yaar.buzz"
     assert "contact you shortly" in response["message"]
+
+
+def test_mobile_rejects_consumer_goods_before_ai_spec_extraction() -> None:
+    session = AsyncMock()
+    actor = MobileActor(user_id="user-1", role="buyer", phone="+919999999999")
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(
+            create_mobile_inquiry(
+                CreateInquiryPayload(message="I need towl"),
+                actor,
+                session,
+            )
+        )
+
+    assert error.value.status_code == 422
+    assert "fasteners and industrial hardware" in error.value.detail
+    session.add.assert_not_called()

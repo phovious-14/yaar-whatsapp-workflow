@@ -469,6 +469,8 @@ def test_out_of_scope_guard_blocks_non_hardware_requests() -> None:
     service = WorkflowOrchestrator()
 
     assert service._looks_like_out_of_scope_request("i want milk") is True
+    assert service._looks_like_out_of_scope_request("i need towl") is True
+    assert service._looks_like_out_of_scope_request("need towel") is True
     assert service._looks_like_out_of_scope_request("need m8 bolts") is False
 
 
@@ -486,10 +488,22 @@ def test_out_of_scope_item_extraction() -> None:
     service = WorkflowOrchestrator()
     assert service._extract_out_of_scope_item("i want milk") == "milk"
     assert service._extract_out_of_scope_item("need tea") == "tea"
+    assert service._extract_out_of_scope_item("i need towl") == "towl"
     assert service._extract_out_of_scope_item("looking for MCB") is None
     assert service._looks_like_out_of_scope_request("milk") is True
     assert service._looks_like_out_of_scope_request("i want milk") is True
     assert service._looks_like_out_of_scope_request("need food") is True
+
+
+def test_mobile_urgent_value_uses_urgent_inquiry_timeout() -> None:
+    service = WorkflowOrchestrator()
+    now = datetime.now(UTC)
+
+    urgent_minutes = (service._expiry_for("urgent") - now).total_seconds() / 60
+    normal_minutes = (service._expiry_for("normal") - now).total_seconds() / 60
+
+    assert settings.urgent_inquiry_timeout_minutes - 1 < urgent_minutes <= settings.urgent_inquiry_timeout_minutes
+    assert settings.normal_inquiry_timeout_minutes - 1 < normal_minutes <= settings.normal_inquiry_timeout_minutes
 
 
 from unittest.mock import AsyncMock

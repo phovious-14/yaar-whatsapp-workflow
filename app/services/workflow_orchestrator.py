@@ -35,6 +35,11 @@ from app.models.user import Buyer, Supplier, User, UserRole
 from app.schemas.interaction import ListRow, OutboundInteraction, ReplyButton
 from app.services.inquiry_reorder import REORDERABLE_INQUIRY_STATUSES, create_reorder_draft
 from app.services.mobile_push import MobilePushMessage
+from app.services.inquiry_scope import (
+    extract_out_of_scope_item,
+    looks_like_out_of_scope_request,
+    out_of_scope_message,
+)
 import structlog
 logger = structlog.get_logger(__name__)
 
@@ -442,10 +447,9 @@ class WorkflowOrchestrator:
             return await self._cancel_active_inquiry(session, user, conversation)
 
         if self._looks_like_out_of_scope_request(body):
-            item = self._extract_out_of_scope_item(body) or "milk"
             return WorkflowResult(
                 handled=True,
-                response_text=f"Please request only industrial hardware and tools. Items like '{item}' are not in our scope.",
+                response_text=out_of_scope_message(body),
             )
 
         if self._is_supplier_context(user, conversation, routed):
@@ -925,10 +929,9 @@ class WorkflowOrchestrator:
         buyer = await self._ensure_buyer(session, user)
         text = (message.get("body_text") or "").strip()
         if self._looks_like_out_of_scope_request(text):
-            item = self._extract_out_of_scope_item(text) or "milk"
             return WorkflowResult(
                 handled=True,
-                response_text=f"Please request only industrial hardware and tools. Items like '{item}' are not in our scope.",
+                response_text=out_of_scope_message(text),
             )
 
         inquiry = await self._get_active_inquiry(session, conversation)
@@ -2744,13 +2747,7 @@ class WorkflowOrchestrator:
         return body.startswith("quote_yq-") or body.startswith("reject_yq-") or body.startswith("nostock_yq-")
 
     def _looks_like_out_of_scope_request(self, body: str) -> bool:
-        # Deterministic scope guard avoids wasting agent calls on obvious non-Yaar requests.
-        request_words = {"need", "want", "buy", "source", "looking for", "require", "chahiye", "joiye"}
-        blocked_goods = {"milk", "food", "tea", "coffee", "pizza", "medicine", "clothes", "shoes", "grocery"}
-        normalized = body.lower()
-        has_request = any(word in normalized for word in request_words)
-        has_blocked = any(item in normalized for item in blocked_goods)
-        return has_blocked and (has_request or normalized.strip() in blocked_goods)
+        return looks_like_out_of_scope_request(body)
 
     def _answer_text(self, message: dict) -> str:
         # For interactive spec options, WhatsApp title is the human answer.
@@ -2774,7 +2771,12 @@ class WorkflowOrchestrator:
 
     def _expiry_for(self, urgency: str | None) -> datetime:
         # Urgent inquiries expire faster; normal ones stay open for longer quote collection.
-        minutes = settings.urgent_inquiry_timeout_minutes if urgency == "today" else settings.normal_inquiry_timeout_minutes
+        normalized = (urgency or "").strip().lower()
+        minutes = (
+            settings.urgent_inquiry_timeout_minutes
+            if normalized in {"urgent", "today", "asap"}
+            else settings.normal_inquiry_timeout_minutes
+        )
         return datetime.now(UTC) + timedelta(minutes=minutes)
 
     async def _save_feedback(
@@ -3055,11 +3057,7 @@ class WorkflowOrchestrator:
         return str(text).strip().lower()
 
     def _extract_out_of_scope_item(self, body: str) -> str | None:
-        blocked_goods = {"milk", "food", "tea", "coffee", "pizza", "medicine", "clothes", "shoes", "grocery"}
-        for item in blocked_goods:
-            if item in body.lower():
-                return item
-        return None
+        return extract_out_of_scope_item(body)
 
     async def _handle_inbox_inquiry_selection(
         self,

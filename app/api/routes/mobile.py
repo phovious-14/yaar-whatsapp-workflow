@@ -21,6 +21,7 @@ from app.core.database import get_session
 from app.core.phone import normalize_phone
 from app.services.mobile_auth import MobileAuthError, decode_access_token
 from app.services.inquiry_reorder import create_reorder_draft
+from app.services.inquiry_scope import looks_like_out_of_scope_request, out_of_scope_message
 from app.core.queue import outbound_queue
 from app.services.workflow_orchestrator import QUOTEABLE_INQUIRY_STATUSES, OutboundMessage, WorkflowOrchestrator, WorkflowResult
 from app.services.mobile_push import MobilePushMessage, dispatch_mobile_pushes
@@ -102,11 +103,7 @@ class ReorderInquiryPayload(BaseModel):
 
 class SupportRequestPayload(BaseModel):
     channel: Literal["whatsapp", "email"]
-    message: str = Field(
-        default="I need help from the Yaar team.",
-        min_length=3,
-        max_length=1000,
-    )
+    message: str = Field(min_length=10, max_length=1000)
 
 
 def _mobile_phone_key(external_user_id: str) -> str:
@@ -524,6 +521,9 @@ async def create_mobile_support_request(
     actor: MobileActor = Depends(_actor_from_headers),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
+    message = payload.message.strip()
+    if len(message) < 10:
+        raise HTTPException(status_code=422, detail="Please describe what you need help with.")
     user = await _get_or_create_mobile_user(session, actor)
     request = MessageLog(
         phone=user.phone_e164,
@@ -531,7 +531,7 @@ async def create_mobile_support_request(
         role=actor.role,
         message_type="support_request",
         raw_payload={"source": "mobile_app", "channel": payload.channel},
-        text=payload.message.strip(),
+        text=message,
         processed=False,
         provider_status=MessageProviderStatus.received,
         user_id=user.id,
@@ -744,6 +744,8 @@ async def create_mobile_inquiry(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     _require_mobile_role(actor, "buyer")
+    if looks_like_out_of_scope_request(payload.message):
+        raise HTTPException(status_code=422, detail=out_of_scope_message(payload.message))
     orchestrator = WorkflowOrchestrator()
     user = await _get_or_create_mobile_user(session, actor)
     buyer = await _ensure_buyer(session, user, actor)
