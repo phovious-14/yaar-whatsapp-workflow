@@ -51,6 +51,7 @@ def test_reorder_copies_specs_without_winner_or_routing_state() -> None:
     assert draft.structured_json["quantity"] == 500
     assert draft.metadata_json["reordered_from_inquiry_id"] == source.id
     assert draft.metadata_json["review_required"] is True
+    assert draft.metadata_json["prefilled_review"] is True
     assert "confirmed_supplier_id" not in draft.metadata_json
     session.add.assert_called_once_with(draft)
 
