@@ -14,6 +14,7 @@ from app.services.mobile_auth import (
     MobileAuthError,
     create_otp,
     discard_otp,
+    get_otp_context,
     issue_session,
     normalize_phone,
     revoke_session,
@@ -28,6 +29,7 @@ router = APIRouter()
 
 class RequestOtpPayload(BaseModel):
     phone: str = Field(min_length=8, max_length=24)
+    privacy_consent_accepted: bool = False
 
 
 class VerifyOtpPayload(BaseModel):
@@ -109,7 +111,14 @@ async def request_whatsapp_otp(
             raise HTTPException(status_code=403, detail="This Yaar account is inactive")
         account_role = (await _login_role(session, existing_user)).value if existing_user else UserRole.buyer.value
         client_ip = request.client.host if request.client else "unknown"
-        otp, expires_in = await create_otp(phone, rate_scope=f"{client_ip}:{phone}")
+        otp, expires_in = await create_otp(
+            phone,
+            rate_scope=f"{client_ip}:{phone}",
+            context={
+                "user_id": existing_user.id if existing_user else None,
+                "privacy_consent_accepted": payload.privacy_consent_accepted,
+            },
+        )
         debug_otp = otp if settings.app_env == "local" and settings.mobile_auth_debug_otp else None
         if not debug_otp:
             try:
@@ -148,7 +157,20 @@ async def verify_whatsapp_otp(
                 select(User).where(User.phone_e164.in_(phone_lookup_values(phone, settings.default_country_code)))
             )
         ).scalar_one_or_none()
-        if user is None and not payload.privacy_consent_accepted:
+        otp_context = await get_otp_context(phone)
+        challenge_user_id = otp_context.get("user_id")
+        if user is None and challenge_user_id:
+            challenge_user = await session.get(User, challenge_user_id)
+            if (
+                challenge_user
+                and normalize_phone(challenge_user.phone_e164) == phone
+            ):
+                user = challenge_user
+        consent_accepted = (
+            payload.privacy_consent_accepted
+            or otp_context.get("privacy_consent_accepted") is True
+        )
+        if user is None and not consent_accepted:
             raise HTTPException(
                 status_code=422,
                 detail="Accept the Privacy Policy and Terms before creating your Yaar account",
@@ -173,6 +195,10 @@ async def verify_whatsapp_otp(
             raise HTTPException(status_code=403, detail="This Yaar account is inactive")
         user.phone = phone
         user.name = user.name or payload.name or payload.business_name
+        if consent_accepted and user.privacy_consent_at is None:
+            user.privacy_consent_at = datetime.now(UTC)
+            user.privacy_consent_source = "mobile_whatsapp_otp"
+            user.privacy_policy_version = settings.privacy_policy_version
 
     role = await _login_role(session, user)
     if role == UserRole.buyer:

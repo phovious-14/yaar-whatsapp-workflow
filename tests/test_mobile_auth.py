@@ -47,6 +47,22 @@ async def test_otp_is_single_use_and_attempt_limited():
 
 
 @pytest.mark.asyncio
+async def test_otp_preserves_server_verified_login_context():
+    phone = "919876543210"
+    otp, _expires_in = await mobile_auth.create_otp(
+        phone,
+        context={"user_id": "supplier-1", "privacy_consent_accepted": True},
+    )
+
+    assert await mobile_auth.get_otp_context(phone) == {
+        "user_id": "supplier-1",
+        "privacy_consent_accepted": True,
+    }
+    await mobile_auth.verify_otp(phone, otp)
+    assert await mobile_auth.get_otp_context(phone) == {}
+
+
+@pytest.mark.asyncio
 async def test_refresh_token_rotates():
     claims = {"sub": "user-1", "phone": "919876543210", "role": "supplier"}
     first = await mobile_auth.issue_session(claims)

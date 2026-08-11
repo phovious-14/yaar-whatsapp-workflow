@@ -168,7 +168,11 @@ def _hash_otp(phone: str, otp: str) -> str:
     return hmac.new(_secret(), f"{phone}:{otp}".encode("utf-8"), sha256).hexdigest()
 
 
-async def create_otp(phone: str, rate_scope: str | None = None) -> tuple[str, int]:
+async def create_otp(
+    phone: str,
+    rate_scope: str | None = None,
+    context: dict[str, Any] | None = None,
+) -> tuple[str, int]:
     if rate_scope:
         rate_key = _otp_rate_key(rate_scope)
         rate_raw = await _store_get(rate_key)
@@ -192,9 +196,21 @@ async def create_otp(phone: str, rate_scope: str | None = None) -> tuple[str, in
         "hash": _hash_otp(phone, otp),
         "attempts": 0,
         "resend_after": now + settings.mobile_otp_resend_seconds,
+        "context": context or {},
     }
     await _store_set(key, json.dumps(record), settings.mobile_otp_ttl_seconds)
     return otp, settings.mobile_otp_ttl_seconds
+
+
+async def get_otp_context(phone: str) -> dict[str, Any]:
+    raw = await _store_get(_otp_key(phone))
+    if not raw:
+        return {}
+    try:
+        context = json.loads(raw).get("context")
+        return context if isinstance(context, dict) else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
 
 
 async def discard_otp(phone: str) -> None:
