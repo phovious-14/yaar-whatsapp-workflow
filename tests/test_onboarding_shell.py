@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 from app.models.user import User, UserRole
@@ -497,13 +497,17 @@ def test_out_of_scope_item_extraction() -> None:
 
 def test_mobile_urgent_value_uses_urgent_inquiry_timeout() -> None:
     service = WorkflowOrchestrator()
-    now = datetime.now(UTC)
+    urgent_before = datetime.now(UTC)
+    urgent_expiry = service._expiry_for("urgent")
+    urgent_after = datetime.now(UTC)
+    normal_before = datetime.now(UTC)
+    normal_expiry = service._expiry_for("normal")
+    normal_after = datetime.now(UTC)
 
-    urgent_minutes = (service._expiry_for("urgent") - now).total_seconds() / 60
-    normal_minutes = (service._expiry_for("normal") - now).total_seconds() / 60
-
-    assert settings.urgent_inquiry_timeout_minutes - 1 < urgent_minutes <= settings.urgent_inquiry_timeout_minutes
-    assert settings.normal_inquiry_timeout_minutes - 1 < normal_minutes <= settings.normal_inquiry_timeout_minutes
+    urgent_delta = timedelta(minutes=settings.urgent_inquiry_timeout_minutes)
+    normal_delta = timedelta(minutes=settings.normal_inquiry_timeout_minutes)
+    assert urgent_before + urgent_delta <= urgent_expiry <= urgent_after + urgent_delta
+    assert normal_before + normal_delta <= normal_expiry <= normal_after + normal_delta
 
 
 from unittest.mock import AsyncMock
