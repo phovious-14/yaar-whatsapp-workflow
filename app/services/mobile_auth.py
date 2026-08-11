@@ -154,6 +154,11 @@ def _otp_key(phone: str) -> str:
     return f"yaar:mobile:otp:{phone}"
 
 
+def _otp_rate_key(scope: str) -> str:
+    digest = sha256(scope.encode("utf-8")).hexdigest()
+    return f"yaar:mobile:otp-rate:{digest}"
+
+
 def _refresh_key(token: str) -> str:
     digest = sha256(token.encode("utf-8")).hexdigest()
     return f"yaar:mobile:refresh:{digest}"
@@ -163,7 +168,16 @@ def _hash_otp(phone: str, otp: str) -> str:
     return hmac.new(_secret(), f"{phone}:{otp}".encode("utf-8"), sha256).hexdigest()
 
 
-async def create_otp(phone: str) -> tuple[str, int]:
+async def create_otp(phone: str, rate_scope: str | None = None) -> tuple[str, int]:
+    if rate_scope:
+        rate_key = _otp_rate_key(rate_scope)
+        rate_raw = await _store_get(rate_key)
+        rate = json.loads(rate_raw) if rate_raw else {"count": 0}
+        if int(rate.get("count") or 0) >= 5:
+            raise MobileAuthError("Too many code requests. Please try again in one hour")
+        rate["count"] = int(rate.get("count") or 0) + 1
+        await _store_set(rate_key, json.dumps(rate), 60 * 60)
+
     key = _otp_key(phone)
     existing_raw = await _store_get(key)
     if existing_raw:

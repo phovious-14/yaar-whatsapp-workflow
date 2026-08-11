@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from hashlib import sha1
+import json
 from typing import Literal
 from uuid import uuid4
 
@@ -13,7 +14,9 @@ from app.agentic.spec_templates import build_spec_prompt
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.models.quote import Quote
+from app.models.outbox import OutboundMessageOutbox
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
+from app.models.support_request import SupportRequest, SupportRequestStatus
 from app.models.system_setting import SystemSetting
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.core.config import settings
@@ -21,10 +24,17 @@ from app.core.database import get_session
 from app.core.phone import normalize_phone
 from app.services.mobile_auth import MobileAuthError, decode_access_token
 from app.services.inquiry_reorder import create_reorder_draft
-from app.core.queue import outbound_queue
+from app.services.inquiry_policy import mark_scope_metadata, routing_block_reason
+from app.services.inquiry_scope import (
+    classify_inquiry_scope,
+    looks_like_out_of_scope_request,
+    out_of_scope_message,
+    validate_spec_value,
+)
 from app.services.workflow_orchestrator import QUOTEABLE_INQUIRY_STATUSES, OutboundMessage, WorkflowOrchestrator, WorkflowResult
 from app.services.mobile_push import MobilePushMessage, dispatch_mobile_pushes
 from app.services.mobile_retention import build_buyer_weekly_digest
+from app.services.outbox import deliver_pending_outbox, interaction_payload, queue_outbox_message
 
 
 router = APIRouter()
@@ -45,6 +55,7 @@ class CreateInquiryPayload(BaseModel):
     location: str | None = Field(default=None, max_length=180)
     urgency: str | None = Field(default=None, max_length=80)
     auto_route: bool = False
+    idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
 
 
 class SubmitQuotePayload(BaseModel):
@@ -54,6 +65,7 @@ class SubmitQuotePayload(BaseModel):
     delivery_time: str | None = Field(default=None, max_length=160)
     minimum_order_qty: int | None = Field(default=None, ge=1)
     notes: str | None = Field(default=None, max_length=1000)
+    idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
 
 
 class AnswerSpecPayload(BaseModel):
@@ -101,12 +113,9 @@ class ReorderInquiryPayload(BaseModel):
 
 
 class SupportRequestPayload(BaseModel):
-    channel: Literal["whatsapp", "email"]
-    message: str = Field(
-        default="I need help from the Yaar team.",
-        min_length=3,
-        max_length=1000,
-    )
+    channel: Literal["app"] = "app"
+    message: str = Field(min_length=10, max_length=1000)
+    category: Literal["general", "account_deletion"] = "general"
 
 
 def _mobile_phone_key(external_user_id: str) -> str:
@@ -166,36 +175,52 @@ async def _get_or_create_mobile_user(session: AsyncSession, actor: MobileActor) 
     return user
 
 
-def _enqueue_outbound_message(outbound: OutboundMessage) -> None:
-    if outbound.location_request:
-        outbound_queue.enqueue("app.workers.tasks.send_location_request", outbound.to_phone, outbound.body)
+async def _queue_workflow_outbound(
+    session: AsyncSession,
+    workflow: WorkflowResult | None,
+    source_id: str,
+) -> None:
+    if not workflow:
         return
-    if outbound.interaction:
-        interaction = outbound.interaction
-        if interaction.cta_url:
-            outbound_queue.enqueue(
-                "app.workers.tasks.send_cta_url_message",
-                outbound.to_phone,
-                interaction.body,
-                interaction.cta_label,
-                interaction.cta_url,
-            )
-            return
-        outbound_queue.enqueue(
-            "app.workers.tasks.send_interactive_message",
-            outbound.to_phone,
-            interaction.body,
-            [button.__dict__ for button in interaction.buttons or []],
-            [row.__dict__ for row in interaction.rows or []],
-            interaction.list_button_text,
+    existing = (
+        await session.execute(
+            select(OutboundMessageOutbox.id)
+            .where(OutboundMessageOutbox.source_message_id == source_id)
+            .limit(1)
         )
+    ).scalar_one_or_none()
+    if existing:
         return
-    outbound_queue.enqueue("app.workers.tasks.send_buyer_message", outbound.to_phone, outbound.body)
+    for index, outbound in enumerate(workflow.extra_outbound_messages or []):
+        if outbound.location_request:
+            kind = "location_request"
+            payload = {}
+        elif outbound.interaction:
+            payload = interaction_payload(outbound.interaction)
+            kind = "interactive_cta_url" if payload["cta_url"] else (
+                "interactive_list" if payload["rows"] else "interactive_buttons"
+            )
+        else:
+            kind = "text"
+            payload = {}
+        queue_outbox_message(
+            session,
+            source_message_id=source_id,
+            index=index,
+            to_phone=outbound.to_phone,
+            kind=kind,
+            body=outbound.body,
+            payload=payload,
+        )
 
 
-def _enqueue_workflow_outbound(workflow: WorkflowResult | None) -> None:
-    for outbound in (workflow.extra_outbound_messages if workflow else None) or []:
-        _enqueue_outbound_message(outbound)
+async def _deliver_mobile_workflow(
+    session: AsyncSession,
+    source_id: str,
+    push_messages: list[MobilePushMessage] | None,
+) -> None:
+    await dispatch_mobile_pushes(session, push_messages)
+    await deliver_pending_outbox(session, source_id)
 
 
 async def _ensure_buyer(session: AsyncSession, user: User, actor: MobileActor) -> Buyer:
@@ -277,20 +302,54 @@ def _inquiry_dict(
     quote_count: int = 0,
     route_status: str | None = None,
     route_id: str | None = None,
+    audience: Literal["buyer", "supplier"] = "buyer",
 ) -> dict:
+    structured = dict(inquiry.structured_json or {})
+    metadata = dict(inquiry.metadata_json or {})
+    if audience == "supplier":
+        for key in ("location", "address", "delivery_address", "gps", "phone", "mobile"):
+            structured.pop(key, None)
+        public_metadata = {
+            key: metadata.get(key)
+            for key in (
+                "short_code",
+                "product_category",
+                "product_key",
+                "product_name",
+                "source_channel",
+            )
+            if metadata.get(key) is not None
+        }
+        product_label = (
+            metadata.get("product_name")
+            or metadata.get("product_key")
+            or structured.get("product")
+            or structured.get("item")
+            or "Industrial hardware request"
+        )
+        raw_message = str(product_label)
+        location = None
+    else:
+        public_metadata = {
+            key: value
+            for key, value in metadata.items()
+            if key not in {"raw_intake_plan", "mobile_user_id", "gps"}
+        }
+        raw_message = inquiry.raw_message
+        location = inquiry.location
     return {
         "id": inquiry.id,
         "code": _inquiry_code(inquiry),
-        "buyer_id": inquiry.buyer_id,
-        "raw_message": inquiry.raw_message,
-        "structured_json": inquiry.structured_json or {},
+        **({"buyer_id": inquiry.buyer_id} if audience == "buyer" else {}),
+        "raw_message": raw_message,
+        "structured_json": structured,
         "status": str(inquiry.status),
         "missing_fields": inquiry.missing_fields or [],
-        "next_question": (inquiry.metadata_json or {}).get("spec_prompt"),
-        "location": inquiry.location,
+        "next_question": metadata.get("spec_prompt") if audience == "buyer" else None,
+        "location": location,
         "urgency": inquiry.urgency,
         "expires_at": inquiry.expires_at.isoformat() if inquiry.expires_at else None,
-        "metadata_json": inquiry.metadata_json or {},
+        "metadata_json": public_metadata,
         "quote_count": quote_count,
         "route_id": route_id,
         "route_status": route_status,
@@ -524,17 +583,19 @@ async def create_mobile_support_request(
     actor: MobileActor = Depends(_actor_from_headers),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
+    message = payload.message.strip()
+    if len(message) < 10:
+        raise HTTPException(status_code=422, detail="Please describe what you need help with.")
     user = await _get_or_create_mobile_user(session, actor)
-    request = MessageLog(
-        phone=user.phone_e164,
-        direction=MessageDirection.inbound,
-        role=actor.role,
-        message_type="support_request",
-        raw_payload={"source": "mobile_app", "channel": payload.channel},
-        text=payload.message.strip(),
-        processed=False,
-        provider_status=MessageProviderStatus.received,
+    request = SupportRequest(
         user_id=user.id,
+        phone=user.phone_e164,
+        role=actor.role,
+        category=payload.category,
+        channel="app",
+        message=message,
+        status=SupportRequestStatus.open,
+        metadata_json={"source": "mobile_app"},
     )
     session.add(request)
     await session.flush()
@@ -543,6 +604,76 @@ async def create_mobile_support_request(
         "request_id": request.id,
         "message": "Your request is with the Yaar team. We will contact you shortly.",
         "contact_email": "krishn@yaar.buzz",
+    }
+
+
+@router.get("/support-requests")
+async def get_mobile_support_requests(
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    requests = (
+        await session.execute(
+            select(SupportRequest)
+            .where(SupportRequest.user_id == user.id)
+            .order_by(SupportRequest.created_at.desc())
+            .limit(50)
+        )
+    ).scalars().all()
+    return {
+        "requests": [
+            {
+                "id": item.id,
+                "category": item.category,
+                "channel": item.channel,
+                "message": item.message,
+                "status": str(item.status),
+                "admin_response": item.admin_response,
+                "responded_at": item.responded_at.isoformat() if item.responded_at else None,
+                "created_at": item.created_at.isoformat() if item.created_at else None,
+            }
+            for item in requests
+        ]
+    }
+
+
+@router.post("/account/deletion-request", status_code=202)
+async def request_mobile_account_deletion(
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    existing = (
+        await session.execute(
+            select(SupportRequest).where(
+                SupportRequest.user_id == user.id,
+                SupportRequest.category == "account_deletion",
+                SupportRequest.status.in_([
+                    SupportRequestStatus.open,
+                    SupportRequestStatus.in_progress,
+                ]),
+            )
+        )
+    ).scalar_one_or_none()
+    if not existing:
+        existing = SupportRequest(
+            user_id=user.id,
+            phone=user.phone_e164,
+            role=actor.role,
+            category="account_deletion",
+            channel="app",
+            message="Delete my Yaar account and associated personal data.",
+            status=SupportRequestStatus.open,
+            metadata_json={"source": "mobile_app", "identity_verified_by": "whatsapp_otp"},
+        )
+        session.add(existing)
+        await session.flush()
+    await session.commit()
+    return {
+        "request_id": existing.id,
+        "status": str(existing.status),
+        "message": "Your verified account-deletion request has been submitted.",
     }
 
 
@@ -644,7 +775,7 @@ async def mobile_supplier_leads(
     await session.commit()
     return {
         "leads": [
-            _inquiry_dict(inquiry, int(count or 0), route.status, route.id)
+            _inquiry_dict(inquiry, int(count or 0), route.status, route.id, audience="supplier")
             for route, inquiry, count in rows
         ]
     }
@@ -683,7 +814,7 @@ async def mobile_supplier_lead_detail(
     ).scalar_one_or_none()
     await session.commit()
     return {
-        "lead": _inquiry_dict(inquiry, 1 if quote else 0, route.status, route.id),
+        "lead": _inquiry_dict(inquiry, 1 if quote else 0, route.status, route.id, audience="supplier"),
         "quote": _quote_dict(quote, supplier) if quote else None,
     }
 
@@ -731,7 +862,7 @@ async def mobile_work(
         "actor": {"role": actor.role, "buyer_id": buyer.id if buyer else None, "supplier_id": supplier.id if supplier else None},
         "buyer_work": [_inquiry_dict(inquiry, int(count or 0)) for inquiry, count in buyer_rows],
         "supplier_work": [
-            _inquiry_dict(inquiry, int(count or 0), route.status, route.id)
+            _inquiry_dict(inquiry, int(count or 0), route.status, route.id, audience="supplier")
             for route, inquiry, count in supplier_rows
         ],
     }
@@ -744,15 +875,37 @@ async def create_mobile_inquiry(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     _require_mobile_role(actor, "buyer")
+    if looks_like_out_of_scope_request(payload.message):
+        raise HTTPException(status_code=422, detail=out_of_scope_message(payload.message))
     orchestrator = WorkflowOrchestrator()
     user = await _get_or_create_mobile_user(session, actor)
     buyer = await _ensure_buyer(session, user, actor)
     conversation = await orchestrator._get_or_create_conversation(session, user)
 
+    if payload.idempotency_key:
+        existing = (
+            await session.execute(
+                select(Inquiry).where(
+                    Inquiry.buyer_id == buyer.id,
+                    Inquiry.client_request_id == payload.idempotency_key,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing:
+            return {"inquiry": _inquiry_dict(existing), "workflow": None, "idempotent": True}
+
     intake_plan = await orchestrator.inquiry_extractor.build_intake_plan(
         InquiryExtractionInput(raw_message=payload.message, language=user.language),
         session=session,
     )
+    scope = classify_inquiry_scope(
+        payload.message,
+        product_key=intake_plan.extraction.product_key,
+        product_category=intake_plan.extraction.product_category,
+        product_name=intake_plan.extraction.product_name,
+    )
+    if scope.status != "in_scope":
+        raise HTTPException(status_code=422, detail=out_of_scope_message(payload.message))
     structured = dict(intake_plan.extraction.structured_json or {})
     structured["location"] = payload.location or structured.get("location") or buyer.location
     if payload.urgency:
@@ -775,6 +928,7 @@ async def create_mobile_inquiry(
 
     inquiry = Inquiry(
         buyer_id=buyer.id,
+        client_request_id=payload.idempotency_key,
         raw_message=payload.message,
         structured_json=structured,
         status=InquiryStatus.ready_to_route if not missing_fields else InquiryStatus.missing_specs,
@@ -803,6 +957,8 @@ async def create_mobile_inquiry(
             ),
             "source_channel": "app",
             "mobile_user_id": actor.user_id,
+            "scope_status": scope.status,
+            "scope_reason": scope.reason,
         },
     )
     session.add(inquiry)
@@ -813,9 +969,14 @@ async def create_mobile_inquiry(
         conversation.active_inquiry_id = inquiry.id
         workflow = await orchestrator._route_ready_inquiry(session, user, conversation, inquiry)
 
+    source_id = f"mobile:create-inquiry:{inquiry.id}"
+    await _queue_workflow_outbound(session, workflow, source_id)
     await session.commit()
-    _enqueue_workflow_outbound(workflow)
-    await dispatch_mobile_pushes(session, workflow.mobile_push_messages if workflow else None)
+    await _deliver_mobile_workflow(
+        session,
+        source_id,
+        workflow.mobile_push_messages if workflow else None,
+    )
     return {
         "inquiry": _inquiry_dict(inquiry),
         "workflow": {
@@ -874,6 +1035,7 @@ async def get_mobile_inquiry(
             len(quote_rows),
             supplier_route.status if supplier_route else None,
             supplier_route.id if supplier_route else None,
+            audience="supplier" if supplier else "buyer",
         ),
         "quotes": [_quote_dict(quote, quote_supplier) for quote, quote_supplier in quote_rows],
     }
@@ -915,9 +1077,10 @@ async def answer_mobile_inquiry_spec(
     }:
         raise HTTPException(status_code=409, detail="Specifications cannot be changed after routing")
 
-    value = payload.value.strip() if isinstance(payload.value, str) else payload.value
-    if value == "":
-        raise HTTPException(status_code=422, detail="Specification value is required")
+    try:
+        value = validate_spec_value(payload.field, payload.value)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
     current_prompt = (inquiry.metadata_json or {}).get("spec_prompt") or {}
     current_field = current_prompt.get("field")
@@ -939,6 +1102,7 @@ async def answer_mobile_inquiry_spec(
 
     orchestrator = WorkflowOrchestrator()
     await _refresh_spec_plan(session, orchestrator, inquiry)
+    mark_scope_metadata(inquiry)
     inquiry.location = str(structured.get("location") or inquiry.location or "") or None
     inquiry.urgency = str(structured.get("urgency") or inquiry.urgency or "") or None
     await session.commit()
@@ -969,11 +1133,15 @@ async def update_mobile_inquiry_specs(
         if value is None or (isinstance(value, str) and not value.strip()):
             structured.pop(key, None)
         else:
-            structured[key] = value.strip() if isinstance(value, str) else value
+            try:
+                structured[key] = validate_spec_value(key, value)
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=f"{key}: {error}") from error
     inquiry.structured_json = structured
 
     orchestrator = WorkflowOrchestrator()
     await _refresh_spec_plan(session, orchestrator, inquiry)
+    mark_scope_metadata(inquiry)
     inquiry.location = str(structured.get("location") or inquiry.location or "") or None
     inquiry.urgency = str(structured.get("urgency") or inquiry.urgency or "") or None
     await session.commit()
@@ -987,6 +1155,16 @@ async def approve_mobile_inquiry(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     user, _buyer, inquiry = await _owned_buyer_inquiry(session, actor, inquiry_id)
+    source_id = f"mobile:approve-inquiry:{inquiry.id}"
+    if inquiry.status in {
+        InquiryStatus.routed_to_suppliers,
+        InquiryStatus.waiting_for_quotes,
+        InquiryStatus.quotes_ready,
+        InquiryStatus.buyer_reviewing,
+        InquiryStatus.supplier_selected,
+    }:
+        await deliver_pending_outbox(session, source_id)
+        return {"inquiry": _inquiry_dict(inquiry), "idempotent": True}
     if inquiry.status not in {
         InquiryStatus.draft_inquiry,
         InquiryStatus.missing_specs,
@@ -997,19 +1175,21 @@ async def approve_mobile_inquiry(
 
     orchestrator = WorkflowOrchestrator()
     await _refresh_spec_plan(session, orchestrator, inquiry)
-    if inquiry.missing_fields:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Answer the remaining specification: {inquiry.missing_fields[0]}",
-        )
+    mark_scope_metadata(inquiry)
+    block_reason = routing_block_reason(inquiry)
+    if block_reason:
+        if not inquiry.missing_fields:
+            inquiry.status = InquiryStatus.human_review
+            await session.commit()
+        raise HTTPException(status_code=409, detail=block_reason)
 
     inquiry.status = InquiryStatus.ready_to_route
     conversation = await orchestrator._get_or_create_conversation(session, user)
     conversation.active_inquiry_id = inquiry.id
     workflow = await orchestrator._route_ready_inquiry(session, user, conversation, inquiry)
+    await _queue_workflow_outbound(session, workflow, source_id)
     await session.commit()
-    _enqueue_workflow_outbound(workflow)
-    await dispatch_mobile_pushes(session, workflow.mobile_push_messages)
+    await _deliver_mobile_workflow(session, source_id, workflow.mobile_push_messages)
     return {
         "inquiry": _inquiry_dict(inquiry),
         "workflow": {
@@ -1051,6 +1231,16 @@ async def submit_mobile_quote(
     if route.status in {InquirySupplierRouteStatus.declined}:
         raise HTTPException(status_code=409, detail="This lead has already been declined")
 
+    request_payload = payload.model_dump(mode="json", exclude={"idempotency_key"})
+    request_fingerprint = sha1(
+        json.dumps(request_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:24]
+    source_id = (
+        f"mobile:quote:{inquiry.id}:{supplier.id}:{payload.idempotency_key}:{request_fingerprint}"
+        if payload.idempotency_key
+        else f"mobile:quote:{inquiry.id}:{supplier.id}:{request_fingerprint}"
+    )
+
     existing = (
         await session.execute(
             select(Quote)
@@ -1060,7 +1250,7 @@ async def submit_mobile_quote(
     ).scalar_one_or_none()
     quote = existing or Quote(inquiry_id=inquiry.id, supplier_id=supplier.id, is_current=True)
     quote.raw_reply = payload.notes
-    quote.structured_json = payload.model_dump(mode="json")
+    quote.structured_json = request_payload
     quote.price = payload.price
     quote.currency = "INR"
     quote.unit = payload.unit
@@ -1101,10 +1291,17 @@ async def submit_mobile_quote(
                 )
             ],
         )
+    await _queue_workflow_outbound(session, workflow, source_id)
     await session.commit()
-    _enqueue_workflow_outbound(workflow)
-    await dispatch_mobile_pushes(session, workflow.mobile_push_messages if workflow else None)
-    return {"quote": _quote_dict(quote, supplier), "inquiry": _inquiry_dict(inquiry)}
+    await _deliver_mobile_workflow(
+        session,
+        source_id,
+        workflow.mobile_push_messages if workflow else None,
+    )
+    return {
+        "quote": _quote_dict(quote, supplier),
+        "inquiry": _inquiry_dict(inquiry, audience="supplier"),
+    }
 
 
 @router.post("/quotes/{quote_id}/confirm")
@@ -1128,6 +1325,7 @@ async def confirm_mobile_quote(
     if not row:
         raise HTTPException(status_code=404, detail="Quote not found")
     quote, inquiry, supplier = row
+    source_id = f"mobile:confirm-quote:{quote.id}"
     if inquiry.buyer_id != buyer.id:
         raise HTTPException(status_code=403, detail="Not authorized to confirm this quote")
 
@@ -1135,6 +1333,7 @@ async def confirm_mobile_quote(
     selected_quote_id = metadata.get("selected_quote_id") or metadata.get("confirmed_quote_id")
     if inquiry.status == InquiryStatus.supplier_selected:
         if selected_quote_id == quote.id:
+            await deliver_pending_outbox(session, source_id)
             return {"inquiry": _inquiry_dict(inquiry), "quote": _quote_dict(quote, supplier), "idempotent": True}
         raise HTTPException(status_code=409, detail="Another supplier is already confirmed for this inquiry")
     if inquiry.status not in {InquiryStatus.buyer_reviewing, InquiryStatus.quotes_ready}:
@@ -1144,9 +1343,9 @@ async def confirm_mobile_quote(
     if inquiry.status != InquiryStatus.supplier_selected:
         await session.rollback()
         raise HTTPException(status_code=409, detail=workflow.response_text or "Could not confirm this quote")
+    await _queue_workflow_outbound(session, workflow, source_id)
     await session.commit()
-    _enqueue_workflow_outbound(workflow)
-    await dispatch_mobile_pushes(session, workflow.mobile_push_messages)
+    await _deliver_mobile_workflow(session, source_id, workflow.mobile_push_messages)
     return {"inquiry": _inquiry_dict(inquiry), "quote": _quote_dict(quote, supplier)}
 
 

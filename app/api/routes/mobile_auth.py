@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,6 +38,7 @@ class VerifyOtpPayload(BaseModel):
     role: Literal["buyer", "supplier"] = "buyer"
     name: str | None = Field(default=None, max_length=160)
     business_name: str | None = Field(default=None, max_length=180)
+    privacy_consent_accepted: bool = False
 
 
 class RefreshPayload(BaseModel):
@@ -93,6 +94,7 @@ async def _login_role(session: AsyncSession, user: User) -> UserRole:
 @router.post("/request-otp")
 async def request_whatsapp_otp(
     payload: RequestOtpPayload,
+    request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     try:
@@ -106,7 +108,8 @@ async def request_whatsapp_otp(
         if existing_user and not existing_user.is_active:
             raise HTTPException(status_code=403, detail="This Yaar account is inactive")
         account_role = (await _login_role(session, existing_user)).value if existing_user else UserRole.buyer.value
-        otp, expires_in = await create_otp(phone)
+        client_ip = request.client.host if request.client else "unknown"
+        otp, expires_in = await create_otp(phone, rate_scope=f"{client_ip}:{phone}")
         debug_otp = otp if settings.app_env == "local" and settings.mobile_auth_debug_otp else None
         if not debug_otp:
             try:
@@ -140,15 +143,20 @@ async def verify_whatsapp_otp(
 ) -> dict:
     try:
         phone = normalize_phone(payload.phone)
+        user = (
+            await session.execute(
+                select(User).where(User.phone_e164.in_(phone_lookup_values(phone, settings.default_country_code)))
+            )
+        ).scalar_one_or_none()
+        if user is None and not payload.privacy_consent_accepted:
+            raise HTTPException(
+                status_code=422,
+                detail="Accept the Privacy Policy and Terms before creating your Yaar account",
+            )
         await verify_otp(phone, payload.code)
     except MobileAuthError as error:
         raise _auth_error(error, status_code=401)
 
-    user = (
-        await session.execute(
-            select(User).where(User.phone_e164.in_(phone_lookup_values(phone, settings.default_country_code)))
-        )
-    ).scalar_one_or_none()
     if user is None:
         user = User(
             phone=phone,

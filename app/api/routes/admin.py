@@ -6,7 +6,7 @@ import hashlib
 import json
 import secrets
 import time
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -40,6 +40,13 @@ from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.quote import Quote
 from app.models.message_log import MessageLog, MessageDirection
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
+from app.models.support_request import SupportRequest, SupportRequestStatus
+from app.models.audit import AuditLog
+from app.services.mobile_push import MobilePushMessage, dispatch_mobile_pushes
+from app.services.inquiry_policy import ROUTABLE_INQUIRY_STATUSES, TERMINAL_INQUIRY_STATUSES, mark_scope_metadata, routing_block_reason
+from app.services.inquiry_scope import validate_spec_value
+from app.services.outbox import deliver_pending_outbox, interaction_payload, queue_outbox_message
+from app.schemas.interaction import ListRow, OutboundInteraction
 from app.agentic.inquiry_extractor import InquiryExtractorAgent, InquiryExtractionInput
 
 router = APIRouter()
@@ -48,9 +55,60 @@ _login_attempts: dict[str, deque[float]] = defaultdict(deque)
 _login_attempts_lock = asyncio.Lock()
 
 
+def _audit_admin(
+    session: AsyncSession,
+    event_name: str,
+    entity_type: str,
+    entity_id: str,
+    metadata: dict | None = None,
+) -> None:
+    session.add(
+        AuditLog(
+            actor_user_id=None,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            event_name=event_name,
+            description="Admin console action",
+            metadata_json={"actor": "admin", **(metadata or {})},
+        )
+    )
+
+
 class AdminLoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=512)
+
+
+class SupportResponsePayload(BaseModel):
+    response: str = Field(min_length=2, max_length=4000)
+    assigned_to: str | None = Field(default=None, max_length=160)
+    resolve: bool = False
+
+
+class UpdateInquiryFieldsPayload(BaseModel):
+    structured_json: dict[str, Any] | None = None
+    missing_fields: list[str] | None = None
+    status: InquiryStatus | None = None
+
+
+class ApproveFeedbackSpecPayload(BaseModel):
+    spec_key: str = Field(pattern=r"^[a-z][a-z0-9_]{1,39}$")
+
+
+class RouteSuppliersPayload(BaseModel):
+    supplier_ids: list[str] = Field(min_length=1, max_length=50)
+
+
+class UpdateQuotePayload(BaseModel):
+    price: float | None = Field(default=None, gt=0, le=999_999_999)
+    availability: str | None = Field(default=None, min_length=1, max_length=120)
+    delivery_time: str | None = Field(default=None, min_length=1, max_length=160)
+    notes: str | None = Field(default=None, max_length=2000)
+    parse_status: Literal["valid", "incomplete", "needs_review"] | None = None
+
+
+class QuoteClarificationPayload(BaseModel):
+    message: str = Field(min_length=2, max_length=1000)
 
 # Custom secure signature methods for session cookies without external itsdangerous dependency
 def sign_data(data: str, secret: str) -> str:
@@ -259,6 +317,18 @@ async def get_dashboard(
     
     # Total buyers count
     total_buyers = (await session.execute(select(func.count()).select_from(Buyer))).scalar() or 0
+    routed_inquiries = (await session.execute(
+        select(func.count(func.distinct(InquirySupplierRoute.inquiry_id)))
+    )).scalar() or 0
+    inquiries_with_quotes = (await session.execute(
+        select(func.count(func.distinct(Quote.inquiry_id))).where(Quote.is_current.is_(True))
+    )).scalar() or 0
+    completed_inquiries = (await session.execute(
+        select(func.count()).select_from(Inquiry).where(Inquiry.status == InquiryStatus.supplier_selected)
+    )).scalar() or 0
+    total_current_quotes = (await session.execute(
+        select(func.count()).select_from(Quote).where(Quote.is_current.is_(True))
+    )).scalar() or 0
     
     return {
         "total_inquiries": total_inquiries,
@@ -270,7 +340,13 @@ async def get_dashboard(
         "average_supplier_response_time": f"{avg_response_minutes} min",
         "inquiries_needing_human_review": human_review_count,
         "pending_supplier_registrations": pending_suppliers,
-        "total_buyers": total_buyers
+        "total_buyers": total_buyers,
+        "routed_inquiries": routed_inquiries,
+        "inquiries_with_quotes": inquiries_with_quotes,
+        "completed_inquiries": completed_inquiries,
+        "total_current_quotes": total_current_quotes,
+        "routing_yield_percent": round((routed_inquiries / total_inquiries) * 100, 1) if total_inquiries else 0,
+        "quote_response_percent": round((inquiries_with_quotes / routed_inquiries) * 100, 1) if routed_inquiries else 0,
     }
 
 @router.get("/admin/api/inquiries")
@@ -468,26 +544,44 @@ async def get_inquiry_detail(
 @router.post("/admin/api/inquiries/{id}/update-fields")
 async def update_inquiry_fields(
     id: str,
-    data: dict,
+    data: UpdateInquiryFieldsPayload,
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    inquiry = await session.get(Inquiry, id)
+    inquiry = await session.get(Inquiry, id, with_for_update=True)
     if not inquiry:
         raise HTTPException(status_code=404, detail="Inquiry not found")
         
-    if "structured_json" in data:
-        inquiry.structured_json = data["structured_json"]
-        if "location" in data["structured_json"]:
-            inquiry.location = data["structured_json"]["location"]
-        if "urgency" in data["structured_json"]:
-            inquiry.urgency = data["structured_json"]["urgency"]
+    if inquiry.status in TERMINAL_INQUIRY_STATUSES:
+        raise HTTPException(status_code=409, detail="Closed inquiries cannot be edited")
+
+    if data.structured_json is not None:
+        validated: dict[str, Any] = {}
+        for raw_key, raw_value in data.structured_json.items():
+            key = raw_key.strip().lower().replace(" ", "_")
+            if not key or not key.replace("_", "").isalnum():
+                raise HTTPException(status_code=422, detail=f"Invalid specification field: {raw_key}")
+            try:
+                validated[key] = validate_spec_value(key, raw_value)
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=f"{key}: {error}") from error
+        inquiry.structured_json = validated
+        inquiry.location = str(validated.get("location") or "") or None
+        inquiry.urgency = str(validated.get("urgency") or "") or None
             
-    if "missing_fields" in data:
-        inquiry.missing_fields = data["missing_fields"]
+    if data.missing_fields is not None:
+        inquiry.missing_fields = [
+            field.strip().lower().replace(" ", "_")
+            for field in data.missing_fields
+            if field.strip()
+        ]
         
-    if "status" in data:
-        inquiry.status = data["status"]
+    if data.status is not None:
+        if data.status not in ROUTABLE_INQUIRY_STATUSES:
+            raise HTTPException(status_code=422, detail="Use the dedicated route, close, or confirmation action for this status")
+        inquiry.status = data.status
+    mark_scope_metadata(inquiry)
+    _audit_admin(session, "inquiry_fields_updated", "inquiry", inquiry.id, {"status": str(inquiry.status)})
         
     from sqlalchemy.orm.attributes import flag_modified
     flag_modified(inquiry, "structured_json")
@@ -500,21 +594,31 @@ async def update_inquiry_fields(
 @router.post("/admin/api/inquiries/{id}/approve-feedback-spec")
 async def approve_feedback_spec(
     id: str,
-    data: dict,
+    data: ApproveFeedbackSpecPayload,
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    inquiry = await session.get(Inquiry, id)
+    inquiry = await session.get(Inquiry, id, with_for_update=True)
     if not inquiry:
         raise HTTPException(status_code=404, detail="Inquiry not found")
+    if inquiry.status in TERMINAL_INQUIRY_STATUSES:
+        raise HTTPException(status_code=409, detail="This inquiry is already closed")
         
-    spec_key = data.get("spec_key")
-    if not spec_key:
-        raise HTTPException(status_code=400, detail="Specification key not provided")
+    spec_key = data.spec_key
+    if spec_key == "custom_spec":
+        raise HTTPException(status_code=422, detail="Give this specification a technical field name before approval")
         
     product_key = (inquiry.metadata_json or {}).get("product_key")
     if not product_key:
         raise HTTPException(status_code=400, detail="Product key not found in inquiry metadata")
+
+    submitted_feedback = (inquiry.metadata_json or {}).get("feedback_specs") or {}
+    if spec_key not in submitted_feedback:
+        raise HTTPException(status_code=422, detail="This field was not submitted with the inquiry")
+    try:
+        validate_spec_value(spec_key, submitted_feedback[spec_key])
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
         
     from app.models.product_spec import ProductSpecification
     stmt = select(ProductSpecification).where(ProductSpecification.product_key == product_key)
@@ -546,12 +650,13 @@ async def approve_feedback_spec(
         
     inquiry_meta = dict(inquiry.metadata_json or {})
     feedback_specs = inquiry_meta.get("feedback_specs", {})
-    if spec_key in feedback_specs or "custom_spec" in feedback_specs or spec_key == "custom_spec":
+    if spec_key in feedback_specs:
         inquiry_meta["feedback_approved"] = True
         inquiry_meta["feedback_approved_spec_keys"] = inquiry_meta.get("feedback_approved_spec_keys", []) + [spec_key]
         inquiry.metadata_json = inquiry_meta
         from sqlalchemy.orm.attributes import flag_modified
         flag_modified(inquiry, "metadata_json")
+    _audit_admin(session, "feedback_spec_approved", "inquiry", inquiry.id, {"spec_key": spec_key, "product_key": product_key})
         
     await session.commit()
     return {"status": "success", "message": f"Feedback specification '{spec_key}' approved and added to catalog for product '{product_key}'."}
@@ -560,22 +665,29 @@ async def approve_feedback_spec(
 @router.post("/admin/api/inquiries/{id}/route-suppliers")
 async def route_suppliers(
     id: str,
-    data: dict,
+    data: RouteSuppliersPayload,
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    inquiry = await session.get(Inquiry, id)
+    inquiry = await session.get(Inquiry, id, with_for_update=True)
     if not inquiry:
         raise HTTPException(status_code=404, detail="Inquiry not found")
         
-    supplier_ids = data.get("supplier_ids", [])
-    if not supplier_ids:
-        raise HTTPException(status_code=400, detail="No supplier IDs provided")
+    mark_scope_metadata(inquiry)
+    block_reason = routing_block_reason(inquiry)
+    if block_reason:
+        raise HTTPException(status_code=409, detail=block_reason)
+
+    supplier_ids = list(dict.fromkeys(data.supplier_ids))
         
     from app.services.workflow_orchestrator import WorkflowOrchestrator
     orchestrator = WorkflowOrchestrator()
     code = orchestrator._inquiry_code(inquiry)
     
+    source_id = f"admin:route-suppliers:{id}:{hashlib.sha1(','.join(sorted(supplier_ids)).encode()).hexdigest()[:16]}"
+    scheduled_followups: list[tuple[str, str]] = []
+    push_messages: list[MobilePushMessage] = []
+    outbound_index = 0
     for supplier_id in supplier_ids:
         route_stmt = select(InquirySupplierRoute).where(
             InquirySupplierRoute.inquiry_id == id,
@@ -583,11 +695,10 @@ async def route_suppliers(
         )
         existing_route = (await session.execute(route_stmt)).scalar_one_or_none()
         
-        from app.cloud.cloud_tasks_service import CloudTasksService
-        tasks_service = CloudTasksService()
-        
         followup_generation = uuid4().hex
         if existing_route:
+            if existing_route.status in {InquirySupplierRouteStatus.replied, InquirySupplierRouteStatus.declined}:
+                continue
             existing_route.status = InquirySupplierRouteStatus.sent
             existing_route.sent_at = datetime.now(UTC)
             existing_route.retry_count = 0
@@ -596,6 +707,7 @@ async def route_suppliers(
                 "short_code": code,
                 "followup_generation": followup_generation,
             }
+            route_record = existing_route
         else:
             route = InquirySupplierRoute(
                 inquiry_id=id,
@@ -609,16 +721,12 @@ async def route_suppliers(
                 }
             )
             session.add(route)
-            
-        tasks_service.schedule_supplier_followup(
-            inquiry_id=id,
-            supplier_id=supplier_id,
-            delay_minutes=30,
-            generation=followup_generation,
-        )
+            await session.flush()
+            route_record = route
+        scheduled_followups.append((supplier_id, followup_generation))
             
         supplier = await session.get(Supplier, supplier_id)
-        if supplier:
+        if supplier and supplier.is_active and (supplier.metadata_json or {}).get("verification_status") == "approved":
             user = await session.get(User, supplier.user_id)
             if user and user.phone:
                 details = orchestrator._supplier_inquiry_text(inquiry)
@@ -633,24 +741,51 @@ async def route_suppliers(
                     {"id": f"opt_custom_{code}", "title": "Custom Text Quote", "description": "Reply with a custom text message"},
                 ]
                 
-                await _enqueue_outbound_message(
-                    "app.workers.tasks.send_interactive_message",
-                    user.phone,
-                    supplier_body,
-                    [],
-                    rows,
-                    "Quote Options"
+                queue_outbox_message(
+                    session,
+                    source_message_id=source_id,
+                    index=outbound_index,
+                    to_phone=user.phone,
+                    kind="interaction",
+                    body=supplier_body,
+                    interaction=interaction_payload(
+                        OutboundInteraction(body=supplier_body, rows=[ListRow(**row) for row in rows], list_button_text="Quote Options")
+                    ),
                 )
+                outbound_index += 1
+                push_messages.append(
+                    MobilePushMessage(
+                        to_phone=user.phone,
+                        title="New sourcing lead",
+                        body=f"{code} is ready for your quote.",
+                        data={"event": "supplier_lead", "persona": "supplier", "inquiry_id": inquiry.id, "route_id": route_record.id},
+                        event_key=f"supplier-lead:{inquiry.id}:{supplier.id}",
+                    )
+                )
+        else:
+            raise HTTPException(status_code=422, detail=f"Supplier {supplier_id} is not active and approved")
                 
     inquiry.status = InquiryStatus.waiting_for_quotes
+    _audit_admin(session, "inquiry_routed_manually", "inquiry", inquiry.id, {"supplier_ids": supplier_ids})
     if not inquiry.expires_at or inquiry.expires_at <= datetime.now(UTC):
         inquiry.expires_at = datetime.now(UTC) + timedelta(minutes=settings.quote_timeout_minutes)
     expiry_delay = max(
         1,
         int((inquiry.expires_at - datetime.now(UTC)).total_seconds() // 60),
     )
-    CloudTasksService().schedule_inquiry_expiry(id, delay_minutes=expiry_delay)
     await session.commit()
+    from app.cloud.cloud_tasks_service import CloudTasksService
+    tasks_service = CloudTasksService()
+    for supplier_id, generation in scheduled_followups:
+        tasks_service.schedule_supplier_followup(
+            inquiry_id=id,
+            supplier_id=supplier_id,
+            delay_minutes=30,
+            generation=generation,
+        )
+    tasks_service.schedule_inquiry_expiry(id, delay_minutes=expiry_delay)
+    await dispatch_mobile_pushes(session, push_messages)
+    await deliver_pending_outbox(session, source_id)
     return {"status": "success", "message": f"Routed to {len(supplier_ids)} suppliers."}
 
 @router.post("/admin/api/inquiries/{id}/send-summary")
@@ -659,9 +794,11 @@ async def send_summary(
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    inquiry = await session.get(Inquiry, id)
+    inquiry = await session.get(Inquiry, id, with_for_update=True)
     if not inquiry:
         raise HTTPException(status_code=404, detail="Inquiry not found")
+    if inquiry.status in TERMINAL_INQUIRY_STATUSES:
+        raise HTTPException(status_code=409, detail="This inquiry is already closed")
         
     from app.services.workflow_orchestrator import WorkflowOrchestrator
     orchestrator = WorkflowOrchestrator()
@@ -670,26 +807,43 @@ async def send_summary(
         raise HTTPException(status_code=400, detail="Buyer phone number not found")
         
     outbound_messages = await orchestrator._buyer_quote_outbound_messages(session, inquiry, buyer_phone)
+    source_id = f"admin:send-summary:{inquiry.id}"
     if not outbound_messages:
          summary_text = await orchestrator._buyer_quote_summary(session, inquiry)
-         await _enqueue_outbound_message("app.workers.tasks.send_buyer_message", buyer_phone, summary_text)
+         queue_outbox_message(
+             session,
+             source_message_id=source_id,
+             index=0,
+             to_phone=buyer_phone,
+             kind="text",
+             body=summary_text,
+         )
     else:
-         for msg in outbound_messages:
+         for index, msg in enumerate(outbound_messages):
              if msg.interaction:
-                 interaction = msg.interaction
-                 await _enqueue_outbound_message(
-                     "app.workers.tasks.send_interactive_message",
-                     msg.to_phone,
-                     interaction.body,
-                     [b.__dict__ for b in interaction.buttons or []],
-                     [r.__dict__ for r in interaction.rows or []],
-                     interaction.list_button_text
+                 queue_outbox_message(
+                     session,
+                     source_message_id=source_id,
+                     index=index,
+                     to_phone=msg.to_phone,
+                     kind="interaction",
+                     body=msg.interaction.body,
+                     interaction=interaction_payload(msg.interaction),
                  )
              else:
-                 await _enqueue_outbound_message("app.workers.tasks.send_buyer_message", msg.to_phone, msg.body)
+                 queue_outbox_message(
+                     session,
+                     source_message_id=source_id,
+                     index=index,
+                     to_phone=msg.to_phone,
+                     kind="text",
+                     body=msg.body,
+                 )
                  
     inquiry.status = InquiryStatus.buyer_reviewing
+    _audit_admin(session, "quote_summary_sent", "inquiry", inquiry.id)
     await session.commit()
+    await deliver_pending_outbox(session, source_id)
     return {"status": "success", "message": "Quote summary sent to buyer."}
 
 @router.post("/admin/api/inquiries/{id}/close")
@@ -698,10 +852,25 @@ async def close_inquiry(
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    inquiry = await session.get(Inquiry, id)
+    inquiry = await session.get(Inquiry, id, with_for_update=True)
     if not inquiry:
         raise HTTPException(status_code=404, detail="Inquiry not found")
     inquiry.status = InquiryStatus.closed
+    open_routes = (
+        await session.execute(
+            select(InquirySupplierRoute).where(
+                InquirySupplierRoute.inquiry_id == id,
+                InquirySupplierRoute.status.in_(
+                    [InquirySupplierRouteStatus.sent, InquirySupplierRouteStatus.no_response]
+                ),
+            )
+        )
+    ).scalars().all()
+    now = datetime.now(UTC)
+    for route in open_routes:
+        route.status = InquirySupplierRouteStatus.expired
+        route.metadata_json = {**(route.metadata_json or {}), "closed_by_admin_at": now.isoformat()}
+    _audit_admin(session, "inquiry_closed", "inquiry", inquiry.id, {"expired_route_count": len(open_routes)})
     await session.commit()
     return {"status": "success"}
 
@@ -711,9 +880,11 @@ async def retry_parsing(
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    inquiry = await session.get(Inquiry, id)
+    inquiry = await session.get(Inquiry, id, with_for_update=True)
     if not inquiry:
         raise HTTPException(status_code=404, detail="Inquiry not found")
+    if inquiry.status in TERMINAL_INQUIRY_STATUSES or inquiry.status not in ROUTABLE_INQUIRY_STATUSES:
+        raise HTTPException(status_code=409, detail="Only unrouted inquiries can be parsed again")
         
     buyer = await session.get(Buyer, inquiry.buyer_id)
     user = await session.get(User, buyer.user_id) if buyer else None
@@ -734,6 +905,7 @@ async def retry_parsing(
         "product_name": intake_plan.extraction.product_name,
         "extraction_confidence": intake_plan.extraction.confidence
     }
+    mark_scope_metadata(inquiry)
     
     if intake_plan.missing_spec_plan:
         inquiry.missing_fields = intake_plan.missing_spec_plan.missing_fields
@@ -743,7 +915,10 @@ async def retry_parsing(
             inquiry.status = InquiryStatus.missing_specs
     else:
         inquiry.status = InquiryStatus.ready_to_route
-        
+    if (inquiry.metadata_json or {}).get("scope_status") != "in_scope":
+        inquiry.status = InquiryStatus.human_review
+    _audit_admin(session, "inquiry_parsing_retried", "inquiry", inquiry.id, {"status": str(inquiry.status)})
+
     await session.commit()
     return {
         "status": "success",
@@ -1180,40 +1355,56 @@ async def get_quotes(
 @router.post("/admin/api/quotes/{id}/update")
 async def update_quote(
     id: str,
-    data: dict,
+    data: UpdateQuotePayload,
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
     quote = await session.get(Quote, id)
     if not quote:
         raise HTTPException(status_code=404, detail="Quote not found")
-        
-    if "price" in data:
-        quote.price = data["price"]
-    if "availability" in data:
-        quote.availability = data["availability"]
-    if "delivery_time" in data:
-        quote.delivery_time = data["delivery_time"]
-    if "notes" in data:
-        quote.notes = data["notes"]
-    if "parse_status" in data:
-        quote.structured_json["response_type"] = data["parse_status"]
+
+    inquiry = await session.get(Inquiry, quote.inquiry_id, with_for_update=True)
+    if not inquiry:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+    if inquiry.status in TERMINAL_INQUIRY_STATUSES:
+        raise HTTPException(status_code=409, detail="A quote cannot be edited after the inquiry is complete")
+
+    changes = data.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status_code=422, detail="Provide at least one quote field to update")
+    if "price" in changes:
+        quote.price = changes["price"]
+    if "availability" in changes:
+        quote.availability = changes["availability"]
+    if "delivery_time" in changes:
+        quote.delivery_time = changes["delivery_time"]
+    if "notes" in changes:
+        quote.notes = changes["notes"]
+    if "parse_status" in changes:
+        quote.structured_json = {**(quote.structured_json or {}), "response_type": changes["parse_status"]}
         from sqlalchemy.orm.attributes import flag_modified
         flag_modified(quote, "structured_json")
-        
+
+    _audit_admin(session, "quote_updated", "quote", quote.id, {"fields": sorted(changes)})
     await session.commit()
     return {"status": "success"}
 
 @router.post("/admin/api/quotes/{id}/ask-clarification")
 async def ask_quote_clarification(
     id: str,
-    data: dict,
+    data: QuoteClarificationPayload,
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
     quote = await session.get(Quote, id)
     if not quote:
         raise HTTPException(status_code=404, detail="Quote not found")
+
+    inquiry = await session.get(Inquiry, quote.inquiry_id, with_for_update=True)
+    if not inquiry:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+    if inquiry.status in TERMINAL_INQUIRY_STATUSES:
+        raise HTTPException(status_code=409, detail="Clarification cannot be requested after the inquiry is complete")
         
     supplier = await session.get(Supplier, quote.supplier_id)
     if not supplier:
@@ -1223,22 +1414,32 @@ async def ask_quote_clarification(
     if not user or not user.phone:
         raise HTTPException(status_code=400, detail="Supplier phone number not found")
         
-    message = data.get("message")
-    if not message:
-        raise HTTPException(status_code=400, detail="Clarification message is required")
-        
-    await _enqueue_outbound_message("app.workers.tasks.send_buyer_message", user.phone, message)
-    
-    quote.structured_json["needs_clarification"] = True
-    quote.structured_json["clarification_message"] = message
+    message = data.message.strip()
+    source_message_id = f"admin-quote-clarification:{quote.id}:{uuid4()}"
+    queue_outbox_message(
+        session,
+        source_message_id=source_message_id,
+        index=0,
+        to_phone=user.phone,
+        kind="text",
+        body=message,
+    )
+
+    quote.structured_json = {
+        **(quote.structured_json or {}),
+        "needs_clarification": True,
+        "clarification_message": message,
+    }
     from sqlalchemy.orm.attributes import flag_modified
     flag_modified(quote, "structured_json")
-    
-    inquiry = await session.get(Inquiry, quote.inquiry_id)
-    if inquiry:
-        inquiry.status = InquiryStatus.quote_incomplete
-        
+
+    inquiry.status = InquiryStatus.quote_incomplete
+    _audit_admin(session, "quote_clarification_requested", "quote", quote.id, {"inquiry_id": inquiry.id})
     await session.commit()
+    try:
+        await deliver_pending_outbox(session, source_message_id)
+    except Exception:
+        logger.exception("admin_quote_clarification_delivery_failed", quote_id=quote.id)
     return {"status": "success", "message": "Clarification request sent to supplier."}
 
 @router.get("/admin/api/messages")
@@ -1289,25 +1490,67 @@ async def get_support_requests(
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth),
 ):
-    stmt = select(MessageLog).where(MessageLog.message_type == "support_request")
+    stmt = select(SupportRequest)
     if processed is not None:
-        stmt = stmt.where(MessageLog.processed == processed)
+        if processed:
+            stmt = stmt.where(SupportRequest.status == SupportRequestStatus.resolved)
+        else:
+            stmt = stmt.where(SupportRequest.status != SupportRequestStatus.resolved)
     requests = (
-        await session.execute(stmt.order_by(MessageLog.created_at.desc()).limit(200))
+        await session.execute(stmt.order_by(SupportRequest.created_at.desc()).limit(200))
     ).scalars().all()
     return [
         {
             "id": item.id,
             "phone": item.phone,
             "role": item.role,
-            "message": item.text,
-            "channel": (item.raw_payload or {}).get("channel"),
-            "processed": item.processed,
+            "message": item.message,
+            "category": item.category,
+            "channel": item.channel,
+            "status": item.status,
+            "processed": item.status == SupportRequestStatus.resolved,
+            "admin_response": item.admin_response,
+            "assigned_to": item.assigned_to,
+            "responded_at": item.responded_at,
+            "resolved_at": item.resolved_at,
             "user_id": item.user_id,
             "created_at": item.created_at,
         }
         for item in requests
     ]
+
+
+@router.post("/admin/api/support-requests/{request_id}/respond")
+async def respond_to_support_request(
+    request_id: str,
+    payload: SupportResponsePayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    support_request = await session.get(SupportRequest, request_id, with_for_update=True)
+    if not support_request:
+        raise HTTPException(status_code=404, detail="Support request not found")
+    now = datetime.now(UTC)
+    support_request.admin_response = payload.response.strip()
+    support_request.assigned_to = payload.assigned_to
+    support_request.responded_at = now
+    support_request.status = SupportRequestStatus.resolved if payload.resolve else SupportRequestStatus.in_progress
+    support_request.resolved_at = now if payload.resolve else None
+    _audit_admin(session, "support_request_responded", "support_request", support_request.id, {"resolved": payload.resolve})
+    await session.commit()
+    await dispatch_mobile_pushes(
+        session,
+        [
+            MobilePushMessage(
+                to_phone=support_request.phone,
+                title="Yaar support replied",
+                body=payload.response.strip()[:180],
+                data={"event": "support_response", "persona": support_request.role, "support_request_id": support_request.id},
+                event_key=f"support-response:{support_request.id}:{int(now.timestamp())}",
+            )
+        ],
+    )
+    return {"status": "success", "id": support_request.id, "request_status": support_request.status}
 
 
 @router.post("/admin/api/support-requests/{request_id}/resolve")
@@ -1316,10 +1559,12 @@ async def resolve_support_request(
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth),
 ):
-    support_request = await session.get(MessageLog, request_id)
-    if not support_request or support_request.message_type != "support_request":
+    support_request = await session.get(SupportRequest, request_id, with_for_update=True)
+    if not support_request:
         raise HTTPException(status_code=404, detail="Support request not found")
-    support_request.processed = True
+    support_request.status = SupportRequestStatus.resolved
+    support_request.resolved_at = datetime.now(UTC)
+    _audit_admin(session, "support_request_resolved", "support_request", support_request.id)
     await session.commit()
     return {"status": "success", "id": support_request.id, "processed": True}
 

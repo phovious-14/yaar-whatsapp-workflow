@@ -287,12 +287,18 @@ async def handle_inquiry_expiry(
                 .join(User, User.id == Supplier.user_id)
                 .where(
                     InquirySupplierRoute.inquiry_id == inquiry_id,
-                    InquirySupplierRoute.status == InquirySupplierRouteStatus.sent,
+                    InquirySupplierRoute.status.in_(
+                        [InquirySupplierRouteStatus.sent, InquirySupplierRouteStatus.no_response]
+                    ),
                 )
             )
         ).all()
         for route, _supplier, _supplier_user in open_route_rows:
-            route.status = InquirySupplierRouteStatus.no_response
+            route.status = InquirySupplierRouteStatus.expired
+            route.metadata_json = {
+                **(route.metadata_json or {}),
+                "expired_at": datetime.now(UTC).isoformat(),
+            }
 
         buyer = (
             await session.execute(select(Buyer).where(Buyer.id == inquiry.buyer_id))

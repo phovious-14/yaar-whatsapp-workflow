@@ -9,6 +9,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r requirements.txt
 
+# CI target: Cloud Build stops here unless the complete backend suite passes.
+FROM builder AS tester
+
+COPY requirements-dev.txt .
+RUN pip install --no-cache-dir -r requirements-dev.txt
+COPY . .
+RUN python -m pytest -q
+
 # Stage 2: Clean runtime environment
 FROM python:3.12-slim-bookworm AS runner
 

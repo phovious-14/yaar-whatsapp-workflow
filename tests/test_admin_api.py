@@ -136,8 +136,12 @@ async def test_get_dashboard_metrics(client) -> None:
         mock_res_waiting,
         mock_res_review,
         # New metrics: pending_supplier_registrations and total_buyers
-        MagicMock(**{"scalar.return_value": 0}),
-        MagicMock(**{"scalar.return_value": 3}),
+            MagicMock(**{"scalar.return_value": 0}),
+            MagicMock(**{"scalar.return_value": 3}),
+            MagicMock(**{"scalar.return_value": 8}),
+            MagicMock(**{"scalar.return_value": 6}),
+            MagicMock(**{"scalar.return_value": 2}),
+            MagicMock(**{"scalar.return_value": 9}),
     ]
 
     from app.core.database import get_session
@@ -398,6 +402,10 @@ async def test_dashboard_includes_new_metrics(client) -> None:
         make_scalar(1),    # human_review_count
         make_scalar(2),    # pending_supplier_registrations
         make_scalar(7),    # total_buyers
+        make_scalar(8),    # routed_inquiries
+        make_scalar(6),    # inquiries_with_quotes
+        make_scalar(2),    # completed_inquiries
+        make_scalar(9),    # total_current_quotes
     ]
 
     from app.core.database import get_session

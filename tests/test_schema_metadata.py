@@ -21,6 +21,7 @@ def test_agentic_schema_tables_are_clean() -> None:
         "supplier_credit_transactions",
         "supplier_payment_transactions",
         "suppliers",
+        "support_requests",
         "system_settings",
         "users",
         "waitlist",
