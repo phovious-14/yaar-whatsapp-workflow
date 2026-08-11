@@ -1,6 +1,6 @@
 from enum import StrEnum
 
-from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -26,8 +26,12 @@ class InquiryStatus(StrEnum):
 
 class Inquiry(UUIDMixin, TimestampMixin, Base):
     __tablename__ = "inquiries"
+    __table_args__ = (
+        UniqueConstraint("buyer_id", "client_request_id", name="uq_buyer_inquiry_client_request"),
+    )
 
     buyer_id: Mapped[str] = mapped_column(ForeignKey("buyers.id"), index=True)
+    client_request_id: Mapped[str | None] = mapped_column(String(128), index=True)
     raw_message: Mapped[str] = mapped_column(Text)
     structured_json: Mapped[dict] = mapped_column(JSONB, default=dict)
     status: Mapped[InquiryStatus] = mapped_column(String(40), default=InquiryStatus.draft_inquiry, index=True)

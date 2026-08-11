@@ -75,17 +75,17 @@ def test_mobile_support_request_is_added_to_admin_message_queue() -> None:
     with patch("app.api.routes.mobile._get_or_create_mobile_user", AsyncMock(return_value=user)):
         response = asyncio.run(
             create_mobile_support_request(
-                SupportRequestPayload(channel="whatsapp", message="I need help from the Yaar team."),
+                SupportRequestPayload(message="I need help from the Yaar team."),
                 actor,
                 session,
             )
         )
 
     support_request = session.add.call_args.args[0]
-    assert support_request.message_type == "support_request"
-    assert support_request.direction == MessageDirection.inbound
-    assert support_request.provider_status == MessageProviderStatus.received
-    assert support_request.raw_payload == {"source": "mobile_app", "channel": "whatsapp"}
+    assert support_request.message == "I need help from the Yaar team."
+    assert support_request.channel == "app"
+    assert support_request.category == "general"
+    assert support_request.status.value == "open"
     assert response["contact_email"] == "krishn@yaar.buzz"
     assert "contact you shortly" in response["message"]
 

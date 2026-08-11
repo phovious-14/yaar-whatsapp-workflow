@@ -11,6 +11,7 @@ from app.models.user import Buyer, Supplier, User, UserRole
 from app.models.credit import SupplierCreditTransaction, CreditTransactionType, SupplierPaymentTransaction, PaymentStatus
 from app.models.system_setting import SystemSetting
 from app.models.outbox import OutboundMessageOutbox, OutboxStatus
+from app.models.support_request import SupportRequest, SupportRequestStatus
 from app.models.email_campaign import (
     EmailCampaign,
     EmailCampaignRecipient,
@@ -46,6 +47,8 @@ __all__ = [
     "SystemSetting",
     "OutboundMessageOutbox",
     "OutboxStatus",
+    "SupportRequest",
+    "SupportRequestStatus",
     "EmailCampaign",
     "EmailCampaignRecipient",
     "EmailDeliveryEvent",

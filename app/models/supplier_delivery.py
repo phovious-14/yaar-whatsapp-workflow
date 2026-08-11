@@ -1,6 +1,6 @@
 from enum import StrEnum
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -14,10 +14,14 @@ class InquirySupplierRouteStatus(StrEnum):
     no_response = "no_response"
     declined = "declined"
     failed = "failed"
+    expired = "expired"
 
 
 class InquirySupplierRoute(UUIDMixin, TimestampMixin, Base):
     __tablename__ = "inquiry_supplier_routes"
+    __table_args__ = (
+        UniqueConstraint("inquiry_id", "supplier_id", name="uq_inquiry_supplier_route"),
+    )
 
     inquiry_id: Mapped[str] = mapped_column(ForeignKey("inquiries.id"), index=True)
     supplier_id: Mapped[str] = mapped_column(ForeignKey("suppliers.id"), index=True)

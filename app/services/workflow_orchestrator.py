@@ -34,11 +34,14 @@ from app.models.credit import SupplierCreditTransaction, CreditTransactionType, 
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.schemas.interaction import ListRow, OutboundInteraction, ReplyButton
 from app.services.inquiry_reorder import REORDERABLE_INQUIRY_STATUSES, create_reorder_draft
+from app.services.inquiry_policy import mark_scope_metadata, routing_block_reason
 from app.services.mobile_push import MobilePushMessage
 from app.services.inquiry_scope import (
+    classify_inquiry_scope,
     extract_out_of_scope_item,
     looks_like_out_of_scope_request,
     out_of_scope_message,
+    validate_spec_value,
 )
 import structlog
 logger = structlog.get_logger(__name__)
@@ -734,21 +737,13 @@ class WorkflowOrchestrator:
             f"Delivery: {'Available' if supplier.delivery_available else 'Not available'}",
         ]
         rows = [
-            ListRow(id="supplier_edit_shop_name", title="Company Name", description="Update shop or company name"),
-            ListRow(id="supplier_edit_address", title="Shop Address", description="Update private verification address"),
-            ListRow(id="supplier_edit_location", title="Shop Location", description="Update WhatsApp GPS for matching"),
-            ListRow(id="supplier_edit_categories", title="Categories", description="Update hardware categories"),
-            ListRow(id="supplier_edit_products", title="Products", description="Update products you supply"),
-            ListRow(id="supplier_edit_materials", title="Materials", description="Update supported materials"),
-            ListRow(id="supplier_edit_moq", title="Minimum Order Qty", description="Update your usual MOQ"),
-            ListRow(id="supplier_edit_cities", title="Service Areas", description="Update cities you serve"),
-            ListRow(id="supplier_edit_delivery", title="Delivery", description="Set delivery availability"),
-            ListRow(id="supplier_status", title="Review Status", description="Check approval and activation"),
+            ListRow(id="supplier_status", title="Account Status", description="View approval and activation"),
+            ListRow(id="main_help", title="Contact Yaar", description="Request an admin-managed profile update"),
         ]
         return OutboundInteraction(
             body="\n".join(summary),
             rows=rows,
-            list_button_text="Edit Profile",
+            list_button_text="Supplier Options",
         )
 
     async def _supplier_profile_status(self, session: AsyncSession, user: User) -> WorkflowResult:
@@ -789,45 +784,14 @@ class WorkflowOrchestrator:
         conversation: Conversation,
         body: str,
     ) -> WorkflowResult:
-        supplier = await self._ensure_supplier(session, user)
-        field = body.removeprefix("supplier_edit_")
-        prompts = {
-            "shop_name": "Type the updated shop or company name.",
-            "address": "Type the updated full shop address. It remains private and is used for verification.",
-            "categories": (
-                "Reply with category numbers separated by commas:\n"
-                "1 Fasteners, 2 Bearings, 3 Tools, 4 Pipes and Fittings, 5 Raw Materials."
+        self._reset_conversation(conversation)
+        return WorkflowResult(
+            handled=True,
+            response_text=(
+                "Supplier profiles and catalogs are managed by the Yaar team. "
+                "Use Contact Yaar to request a verified change."
             ),
-            "products": "List the products you supply, separated by commas.",
-            "materials": "List supported materials or grades, separated by commas.",
-            "moq": "Type your usual minimum order quantity as a whole number.",
-            "cities": "List the cities or service areas you cover, separated by commas.",
-        }
-        if field == "location":
-            conversation.current_state = "supplier_edit_location"
-            conversation.metadata_json = {}
-            return WorkflowResult(
-                handled=True,
-                response_location_request=(
-                    "Share the shop's WhatsApp location. Typed locations cannot be used for verified 50 km matching."
-                ),
-            )
-        if field == "delivery":
-            return WorkflowResult(
-                handled=True,
-                response_interaction=OutboundInteraction(
-                    body="Do you provide delivery to buyers?",
-                    buttons=[
-                        ReplyButton(id="supplier_delivery_yes", title="Yes"),
-                        ReplyButton(id="supplier_delivery_no", title="No"),
-                    ],
-                ),
-            )
-        if field not in prompts:
-            return WorkflowResult(handled=True, response_interaction=self._supplier_profile_menu(supplier))
-        conversation.current_state = f"supplier_edit_{field}"
-        conversation.metadata_json = {}
-        return WorkflowResult(handled=True, response_text=prompts[field])
+        )
 
     async def _handle_supplier_profile_edit(
         self,
@@ -836,70 +800,10 @@ class WorkflowOrchestrator:
         conversation: Conversation,
         message: dict,
     ) -> WorkflowResult:
-        supplier = await self._ensure_supplier(session, user)
-        field = conversation.current_state.removeprefix("supplier_edit_")
-        text = (message.get("body_text") or "").strip()
-        if field == "location":
-            location = message.get("location")
-            if not location:
-                return WorkflowResult(
-                    handled=True,
-                    response_location_request="Please share the shop's WhatsApp location to continue.",
-                )
-            supplier.location = self._location_label(location)
-            supplier.metadata_json = {
-                **(supplier.metadata_json or {}),
-                "gps": location,
-                "match_radius_km": 50,
-            }
-        elif not text:
-            return WorkflowResult(handled=True, response_text="Please type a value, or send hi to leave editing.")
-        elif field == "shop_name":
-            supplier.shop_name = text[:180]
-        elif field == "address":
-            supplier.metadata_json = {**(supplier.metadata_json or {}), "address": text[:500]}
-        elif field == "categories":
-            category_map = {
-                "1": "fasteners",
-                "2": "bearings",
-                "3": "tools",
-                "4": "pipes_and_fittings",
-                "5": "raw_materials",
-            }
-            selected = [category_map[n] for n in re.findall(r"\b[1-5]\b", text)]
-            if not selected:
-                return WorkflowResult(
-                    handled=True,
-                    response_text="Use category numbers 1 to 5 separated by commas, for example: 1, 3.",
-                )
-            supplier.categories = list(dict.fromkeys(selected))
-        elif field in {"products", "materials", "cities"}:
-            values = [value.strip() for value in text.split(",") if value.strip()]
-            if not values:
-                return WorkflowResult(handled=True, response_text="Enter at least one comma-separated value.")
-            if field == "products":
-                supplier.products = values[:50]
-            elif field == "materials":
-                supplier.materials = values[:50]
-            else:
-                supplier.cities_served = values[:50]
-        elif field == "moq":
-            try:
-                moq = int(text)
-            except ValueError:
-                return WorkflowResult(handled=True, response_text="MOQ must be a whole number, for example 100.")
-            if moq < 1:
-                return WorkflowResult(handled=True, response_text="MOQ must be at least 1.")
-            supplier.minimum_order_qty = moq
-        else:
-            self._reset_conversation(conversation)
-            return WorkflowResult(handled=True, response_interaction=self._supplier_profile_menu(supplier))
-
-        await self._sync_supplier_embedding(supplier)
         self._reset_conversation(conversation)
         return WorkflowResult(
             handled=True,
-            response_interaction=self._supplier_profile_menu(supplier, "Supplier profile updated."),
+            response_text="Supplier profile changes require Yaar admin verification. Use Contact Yaar to request an update.",
         )
 
     async def _set_supplier_delivery(
@@ -909,12 +813,10 @@ class WorkflowOrchestrator:
         conversation: Conversation,
         body: str,
     ) -> WorkflowResult:
-        supplier = await self._ensure_supplier(session, user)
-        supplier.delivery_available = body == "supplier_delivery_yes"
         self._reset_conversation(conversation)
         return WorkflowResult(
             handled=True,
-            response_interaction=self._supplier_profile_menu(supplier, "Delivery preference updated."),
+            response_text="Delivery and catalog settings are managed by the Yaar team. Use Contact Yaar to request a change.",
         )
 
     async def _handle_buyer_inquiry(
@@ -939,6 +841,10 @@ class WorkflowOrchestrator:
             spec = self._parse_formatted_spec(text)
             if spec:
                 key, val = spec
+                try:
+                    val = validate_spec_value(key, val)
+                except ValueError as error:
+                    return WorkflowResult(handled=True, response_text=str(error))
                 structured = dict(inquiry.structured_json or {})
                 structured[key] = val
                 inquiry.structured_json = structured
@@ -975,6 +881,21 @@ class WorkflowOrchestrator:
         intake_plan = await self.inquiry_extractor.build_intake_plan(
             InquiryExtractionInput(raw_message=text, language=user.language), session=session
         )
+        scope = classify_inquiry_scope(
+            " ".join(
+                filter(
+                    None,
+                    [
+                        text,
+                        intake_plan.extraction.product_name,
+                        intake_plan.extraction.product_key,
+                        intake_plan.extraction.product_category,
+                    ],
+                )
+            )
+        )
+        if scope.status != "in_scope":
+            return WorkflowResult(handled=True, response_text=out_of_scope_message(scope.item or text))
         short_code = self._make_short_code(user.phone_e164, text)
         structured = dict(intake_plan.extraction.structured_json or {})
         structured["location"] = structured.get("location") or buyer.location
@@ -995,6 +916,8 @@ class WorkflowOrchestrator:
                 "raw_intake_plan": intake_plan.model_dump(mode="json"),
                 "spec_prompt": build_spec_prompt(intake_plan.missing_spec_plan),
                 "gps": (buyer.metadata_json or {}).get("gps"),
+                "scope_status": scope.status,
+                "scope_reason": scope.reason,
             },
         )
         session.add(inquiry)
@@ -1055,17 +978,19 @@ class WorkflowOrchestrator:
             is_skip = answer_lower in {"skip", "no", "none"} or answer_lower == "feedback_skip"
             
             if not is_skip:
-                spec_key, spec_val = None, None
-                if ":" in answer_clean:
-                    parts = answer_clean.split(":", 1)
-                    k = parts[0].strip().lower().replace(" ", "_")
-                    v = parts[1].strip()
-                    if len(k) < 30 and re.match(r"^[a-z0-9_]+$", k):
-                        spec_key, spec_val = k, v
-                
-                if not spec_key:
-                    spec_key = "custom_spec"
-                    spec_val = answer_clean
+                if ":" not in answer_clean:
+                    return WorkflowResult(
+                        handled=True,
+                        response_text="Add an optional technical detail as label: value, for example Finish: zinc plated. Or choose Skip.",
+                    )
+                parts = answer_clean.split(":", 1)
+                spec_key = parts[0].strip().lower().replace(" ", "_")
+                if not re.fullmatch(r"[a-z][a-z0-9_]{1,39}", spec_key):
+                    return WorkflowResult(handled=True, response_text="Use a short technical label before the colon.")
+                try:
+                    spec_val = validate_spec_value(spec_key, parts[1].strip())
+                except ValueError as error:
+                    return WorkflowResult(handled=True, response_text=str(error))
                 
                 # Save to structured_json
                 structured = dict(inquiry.structured_json or {})
@@ -1095,8 +1020,12 @@ class WorkflowOrchestrator:
                 response_text="I need a team review for this inquiry before routing it. Type hi for other options.",
             )
 
+        try:
+            normalized_answer = validate_spec_value(field_key, answer)
+        except ValueError as error:
+            return WorkflowResult(handled=True, response_text=str(error))
         structured = dict(inquiry.structured_json or {})
-        structured[field_key] = answer.strip()
+        structured[field_key] = normalized_answer
         combined_text = f"{inquiry.raw_message} {field_key}: {answer.strip()}"
         intake_plan = await self.inquiry_extractor.build_intake_plan(
             InquiryExtractionInput(raw_message=combined_text, language=user.language), session=session
@@ -1256,6 +1185,10 @@ class WorkflowOrchestrator:
         spec = self._parse_formatted_spec(text)
         if spec:
             key, val = spec
+            try:
+                val = validate_spec_value(key, val)
+            except ValueError as error:
+                return WorkflowResult(handled=True, response_text=str(error))
             structured = dict(inquiry.structured_json or {})
             structured[key] = val
             combined_text = f"{inquiry.raw_message} {key}: {val}"
@@ -1323,7 +1256,11 @@ class WorkflowOrchestrator:
         conversation: Conversation,
         inquiry: Inquiry,
     ) -> WorkflowResult:
-        # Supplier fanout creates a route row per supplier before outbound WhatsApp is queued.
+        # Lock before checking or creating routes so concurrent confirms cannot fan out twice.
+        locked_inquiry = await session.get(Inquiry, inquiry.id, with_for_update=True)
+        if not locked_inquiry:
+            return WorkflowResult(handled=True, response_text="This inquiry is no longer available.")
+        inquiry = locked_inquiry
         if inquiry.expires_at is None:
             inquiry.expires_at = self._expiry_for(inquiry.urgency)
         existing_routes = (
@@ -1347,6 +1284,12 @@ class WorkflowOrchestrator:
                     f"{'s' if len(existing_routes) != 1 else ''}. I will share quotes as they come in."
                 ),
             )
+        mark_scope_metadata(inquiry)
+        block_reason = routing_block_reason(inquiry)
+        if block_reason:
+            inquiry.status = InquiryStatus.human_review
+            conversation.current_state = InquiryStatus.human_review.value
+            return WorkflowResult(handled=True, response_text=block_reason)
         suppliers = await self._load_supplier_candidates(session, inquiry)
         product_key = (inquiry.metadata_json or {}).get("product_key")
         product_category = (inquiry.metadata_json or {}).get("product_category")
@@ -2706,7 +2649,7 @@ class WorkflowOrchestrator:
         longitude = location.get("longitude")
         if latitude is None or longitude is None:
             return "WhatsApp location shared"
-        return f"{latitude},{longitude}"
+        return "Shared map location"
 
     def _supplier_reply_text(self, message: dict) -> str:
         # Button titles are more useful than opaque IDs for quote parsing.

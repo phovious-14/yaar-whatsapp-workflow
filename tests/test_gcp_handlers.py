@@ -266,6 +266,10 @@ def test_tasks_supplier_followup_marks_unresponded(client) -> None:
             new=AsyncMock(return_value=0),
         ),
         patch("app.api.routes.cloud_tasks_handlers.queue_outbox_message") as queue,
+        patch(
+            "app.api.routes.cloud_tasks_handlers.dispatch_mobile_pushes",
+            new=AsyncMock(return_value=2),
+        ),
     ):
         response = client.post(
             "/tasks/supplier-followup",
@@ -317,13 +321,17 @@ def test_tasks_inquiry_expiry_success(client) -> None:
             new=AsyncMock(return_value=0),
         ),
         patch("app.api.routes.cloud_tasks_handlers.queue_outbox_message") as queue,
+        patch(
+            "app.api.routes.cloud_tasks_handlers.dispatch_mobile_pushes",
+            new=AsyncMock(return_value=2),
+        ),
     ):
         response = client.post("/tasks/inquiry-expiry", json={"inquiry_id": "inq-1"})
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     assert inquiry.status == InquiryStatus.expired
-    assert route.status == InquirySupplierRouteStatus.no_response
+    assert route.status == InquirySupplierRouteStatus.expired
     assert queue.call_count == 2
     queue.assert_any_call(
         session,
