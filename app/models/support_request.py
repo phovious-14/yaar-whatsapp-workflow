@@ -12,6 +12,7 @@ from app.models.base import TimestampMixin, UUIDMixin
 class SupportRequestStatus(StrEnum):
     open = "open"
     in_progress = "in_progress"
+    waiting_for_user = "waiting_for_user"
     resolved = "resolved"
 
 

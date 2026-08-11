@@ -10,7 +10,7 @@ from app.api.routes.admin import (
     ask_quote_clarification,
     update_quote,
 )
-from app.api.routes.mobile import _inquiry_dict
+from app.api.routes.mobile import _inquiry_dict, _matches_image_signature
 from app.api.routes.mobile_auth import VerifyOtpPayload, verify_whatsapp_otp
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.quote import Quote
@@ -88,10 +88,19 @@ def test_supplier_inquiry_payload_removes_buyer_private_data() -> None:
 
     assert "buyer_id" not in payload
     assert payload["raw_message"] == "M8 bolt"
-    assert payload["location"] is None
+    assert payload["location"] == "Delivery area available after buyer confirmation"
+    assert "22.95" not in payload["location"]
     assert "phone" not in payload["structured_json"]
     assert "address" not in payload["structured_json"]
     assert "gps" not in payload["metadata_json"]
+
+
+def test_product_photo_signatures_are_validated() -> None:
+    assert _matches_image_signature("image/jpeg", b"\xff\xd8\xffanything")
+    assert _matches_image_signature("image/png", b"\x89PNG\r\n\x1a\nanything")
+    assert _matches_image_signature("image/webp", b"RIFF1234WEBPanything")
+    assert not _matches_image_signature("image/jpeg", b"not-an-image")
+    assert not _matches_image_signature("image/svg+xml", b"<svg></svg>")
 
 
 @pytest.mark.parametrize("operation", ["update", "clarification"])

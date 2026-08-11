@@ -41,6 +41,7 @@ from app.models.quote import Quote
 from app.models.message_log import MessageLog, MessageDirection
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
 from app.models.support_request import SupportRequest, SupportRequestStatus
+from app.models.support_message import SupportMessage, SupportMessageSender
 from app.models.audit import AuditLog
 from app.services.mobile_push import MobilePushMessage, dispatch_mobile_pushes
 from app.services.inquiry_policy import ROUTABLE_INQUIRY_STATUSES, TERMINAL_INQUIRY_STATUSES, mark_scope_metadata, routing_block_reason
@@ -1499,6 +1500,24 @@ async def get_support_requests(
     requests = (
         await session.execute(stmt.order_by(SupportRequest.created_at.desc()).limit(200))
     ).scalars().all()
+    request_ids = [item.id for item in requests]
+    messages = (
+        await session.execute(
+            select(SupportMessage)
+            .where(SupportMessage.support_request_id.in_(request_ids))
+            .order_by(SupportMessage.created_at.asc())
+        )
+    ).scalars().all() if request_ids else []
+    messages_by_request: dict[str, list[dict]] = defaultdict(list)
+    for message in messages:
+        messages_by_request[message.support_request_id].append(
+            {
+                "id": message.id,
+                "sender": str(message.sender),
+                "message": message.message,
+                "created_at": message.created_at,
+            }
+        )
     return [
         {
             "id": item.id,
@@ -1515,6 +1534,7 @@ async def get_support_requests(
             "resolved_at": item.resolved_at,
             "user_id": item.user_id,
             "created_at": item.created_at,
+            "messages": messages_by_request.get(item.id, []),
         }
         for item in requests
     ]
@@ -1534,8 +1554,19 @@ async def respond_to_support_request(
     support_request.admin_response = payload.response.strip()
     support_request.assigned_to = payload.assigned_to
     support_request.responded_at = now
-    support_request.status = SupportRequestStatus.resolved if payload.resolve else SupportRequestStatus.in_progress
+    support_request.status = (
+        SupportRequestStatus.resolved
+        if payload.resolve
+        else SupportRequestStatus.waiting_for_user
+    )
     support_request.resolved_at = now if payload.resolve else None
+    session.add(
+        SupportMessage(
+            support_request_id=support_request.id,
+            sender=SupportMessageSender.admin,
+            message=payload.response.strip(),
+        )
+    )
     _audit_admin(session, "support_request_responded", "support_request", support_request.id, {"resolved": payload.resolve})
     await session.commit()
     await dispatch_mobile_pushes(
