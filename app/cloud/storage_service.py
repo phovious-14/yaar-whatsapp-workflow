@@ -1,4 +1,6 @@
 from pathlib import Path
+import re
+from urllib.parse import urlparse
 
 import structlog
 
@@ -16,8 +18,12 @@ class CloudStorageService:
 
     def upload_bytes(self, object_name: str, data: bytes, content_type: str = "application/octet-stream") -> str | None:
         if settings.app_env == "local" or not self.bucket_name:
-            logger.info("storage_local_fallback", object_name=object_name)
-            return None
+            path = Path("public/uploads") / object_name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            uri = path.resolve().as_uri()
+            logger.info("storage_local_fallback", object_name=object_name, uri=uri)
+            return uri
         try:
             bucket = self._storage_client().bucket(self.bucket_name)
             blob = bucket.blob(object_name)
@@ -32,6 +38,27 @@ class CloudStorageService:
     def upload_file(self, object_name: str, file_path: str | Path, content_type: str = "application/octet-stream") -> str | None:
         path = Path(file_path)
         return self.upload_bytes(object_name, path.read_bytes(), content_type=content_type)
+
+    def download_bytes(self, object_uri: str) -> bytes:
+        parsed = urlparse(object_uri)
+        if parsed.scheme == "file":
+            path = parsed.path[1:] if re.match(r"^/[A-Za-z]:", parsed.path) else parsed.path
+            return Path(path).read_bytes()
+        if parsed.scheme != "gs" or not parsed.netloc:
+            raise ValueError("Unsupported storage URI")
+        object_name = parsed.path.lstrip("/")
+        return self._storage_client().bucket(parsed.netloc).blob(object_name).download_as_bytes()
+
+    def delete(self, object_uri: str) -> None:
+        parsed = urlparse(object_uri)
+        if parsed.scheme == "file":
+            raw_path = parsed.path[1:] if re.match(r"^/[A-Za-z]:", parsed.path) else parsed.path
+            path = Path(raw_path)
+            path.unlink(missing_ok=True)
+            return
+        if parsed.scheme != "gs" or not parsed.netloc:
+            raise ValueError("Unsupported storage URI")
+        self._storage_client().bucket(parsed.netloc).blob(parsed.path.lstrip("/")).delete()
 
     def _storage_client(self):
         if self._client is None:

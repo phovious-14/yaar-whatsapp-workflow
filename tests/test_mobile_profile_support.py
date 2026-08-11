@@ -15,6 +15,8 @@ from app.api.routes.mobile import (
     update_mobile_profile,
 )
 from app.models.message_log import MessageDirection, MessageProviderStatus
+from app.models.support_request import SupportRequest
+from app.models.support_message import SupportMessage, SupportMessageSender
 from app.models.user import Supplier, User, UserRole
 
 
@@ -81,11 +83,15 @@ def test_mobile_support_request_is_added_to_admin_message_queue() -> None:
             )
         )
 
-    support_request = session.add.call_args.args[0]
+    added = [call.args[0] for call in session.add.call_args_list]
+    support_request = next(item for item in added if isinstance(item, SupportRequest))
+    support_message = next(item for item in added if isinstance(item, SupportMessage))
     assert support_request.message == "I need help from the Yaar team."
     assert support_request.channel == "app"
     assert support_request.category == "general"
     assert support_request.status.value == "open"
+    assert support_message.sender == SupportMessageSender.user
+    assert support_message.message == support_request.message
     assert response["contact_email"] == "krishn@yaar.buzz"
     assert "contact you shortly" in response["message"]
 

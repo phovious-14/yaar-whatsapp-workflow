@@ -2,6 +2,7 @@ from app.models.audit import AuditLog
 from app.models.agent_run import AgentRun
 from app.models.conversation import Conversation, ConversationState
 from app.models.inquiry import Inquiry, InquiryStatus
+from app.models.inquiry_attachment import InquiryAttachment
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.models.product_spec import ProductSpecification
 from app.models.quote import Quote
@@ -12,6 +13,7 @@ from app.models.credit import SupplierCreditTransaction, CreditTransactionType, 
 from app.models.system_setting import SystemSetting
 from app.models.outbox import OutboundMessageOutbox, OutboxStatus
 from app.models.support_request import SupportRequest, SupportRequestStatus
+from app.models.support_message import SupportMessage, SupportMessageSender
 from app.models.email_campaign import (
     EmailCampaign,
     EmailCampaignRecipient,
@@ -26,6 +28,7 @@ __all__ = [
     "Conversation",
     "ConversationState",
     "Inquiry",
+    "InquiryAttachment",
     "InquirySupplierRoute",
     "InquirySupplierRouteStatus",
     "InquiryStatus",
@@ -49,6 +52,8 @@ __all__ = [
     "OutboxStatus",
     "SupportRequest",
     "SupportRequestStatus",
+    "SupportMessage",
+    "SupportMessageSender",
     "EmailCampaign",
     "EmailCampaignRecipient",
     "EmailDeliveryEvent",

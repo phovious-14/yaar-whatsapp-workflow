@@ -42,9 +42,13 @@ def test_secret_manager_local_fallback_returns_default(monkeypatch) -> None:
     assert value == "fallback"
 
 
-def test_storage_local_fallback_noops(monkeypatch) -> None:
+def test_storage_local_fallback_persists_for_local_preview(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(settings, "app_env", "local")
+    monkeypatch.chdir(tmp_path)
 
-    uri = CloudStorageService(bucket_name="demo").upload_bytes("media/file.txt", b"hello", "text/plain")
+    storage = CloudStorageService(bucket_name="demo")
+    uri = storage.upload_bytes("media/file.txt", b"hello", "text/plain")
 
-    assert uri is None
+    assert uri is not None
+    assert uri.startswith("file:")
+    assert storage.download_bytes(uri) == b"hello"

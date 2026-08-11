@@ -1,10 +1,12 @@
 from datetime import UTC, datetime
 from hashlib import sha1
 import json
+import re
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,11 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agentic.inquiry_extractor import InquiryExtractionInput
 from app.agentic.spec_templates import build_spec_prompt
 from app.models.inquiry import Inquiry, InquiryStatus
+from app.models.inquiry_attachment import InquiryAttachment
+from app.models.audit import AuditLog
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.models.quote import Quote
 from app.models.outbox import OutboundMessageOutbox
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
 from app.models.support_request import SupportRequest, SupportRequestStatus
+from app.models.support_message import SupportMessage, SupportMessageSender
 from app.models.system_setting import SystemSetting
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.core.config import settings
@@ -35,6 +40,7 @@ from app.services.workflow_orchestrator import QUOTEABLE_INQUIRY_STATUSES, Outbo
 from app.services.mobile_push import MobilePushMessage, dispatch_mobile_pushes
 from app.services.mobile_retention import build_buyer_weekly_digest
 from app.services.outbox import deliver_pending_outbox, interaction_payload, queue_outbox_message
+from app.cloud.storage_service import CloudStorageService
 
 
 router = APIRouter()
@@ -118,6 +124,15 @@ class SupportRequestPayload(BaseModel):
     category: Literal["general", "account_deletion"] = "general"
 
 
+class SupportReplyPayload(BaseModel):
+    message: str = Field(min_length=2, max_length=4000)
+
+
+class MobileEventPayload(BaseModel):
+    name: str = Field(min_length=2, max_length=80, pattern=r"^[a-z][a-z0-9_]+$")
+    properties: dict[str, str | int | float | bool | None] = Field(default_factory=dict, max_length=20)
+
+
 def _mobile_phone_key(external_user_id: str) -> str:
     digest = sha1(external_user_id.encode("utf-8")).hexdigest()[:18]
     return f"+app{digest}"
@@ -125,6 +140,53 @@ def _mobile_phone_key(external_user_id: str) -> str:
 
 def _inquiry_code(inquiry: Inquiry) -> str:
     return (inquiry.metadata_json or {}).get("short_code") or f"YQ-{inquiry.id[:6].upper()}"
+
+
+def _safe_attachment_name(value: str | None) -> str:
+    normalized = re.sub(r"[^A-Za-z0-9._-]+", "-", value or "product-photo").strip(".-")
+    return normalized[:120] or "product-photo"
+
+
+def _matches_image_signature(content_type: str, data: bytes) -> bool:
+    if content_type == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if content_type == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if content_type == "image/webp":
+        return len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+    return False
+
+
+def _supplier_delivery_area(value: str | None) -> str | None:
+    if not value:
+        return None
+    if re.search(r"-?\d{1,2}(?:\.\d+)?\s*,\s*-?\d{1,3}(?:\.\d+)?", value):
+        return "Delivery area available after buyer confirmation"
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    return ", ".join(parts[-3:]) if len(parts) > 3 else value.strip()
+
+
+def _attachment_dict(attachment: InquiryAttachment) -> dict:
+    return {
+        "id": attachment.id,
+        "inquiry_id": attachment.inquiry_id,
+        "filename": attachment.filename,
+        "content_type": attachment.content_type,
+        "size_bytes": attachment.size_bytes,
+        "content_path": f"/api/v1/mobile/attachments/{attachment.id}/content",
+        "created_at": attachment.created_at.isoformat() if attachment.created_at else None,
+    }
+
+
+async def _inquiry_attachments(session: AsyncSession, inquiry_id: str) -> list[dict]:
+    attachments = (
+        await session.execute(
+            select(InquiryAttachment)
+            .where(InquiryAttachment.inquiry_id == inquiry_id)
+            .order_by(InquiryAttachment.created_at.asc())
+        )
+    ).scalars().all()
+    return [_attachment_dict(item) for item in attachments]
 
 
 def _verify_mobile_jwt(authorization: str | None) -> dict:
@@ -303,6 +365,7 @@ def _inquiry_dict(
     route_status: str | None = None,
     route_id: str | None = None,
     audience: Literal["buyer", "supplier"] = "buyer",
+    supplier_id: str | None = None,
 ) -> dict:
     structured = dict(inquiry.structured_json or {})
     metadata = dict(inquiry.metadata_json or {})
@@ -328,7 +391,7 @@ def _inquiry_dict(
             or "Industrial hardware request"
         )
         raw_message = str(product_label)
-        location = None
+        location = _supplier_delivery_area(inquiry.location)
     else:
         public_metadata = {
             key: value
@@ -337,6 +400,27 @@ def _inquiry_dict(
         }
         raw_message = inquiry.raw_message
         location = inquiry.location
+    confirmed_supplier_id = metadata.get("confirmed_supplier_id")
+    supplier_outcome = "pending"
+    if audience == "supplier":
+        if confirmed_supplier_id:
+            supplier_outcome = "won" if confirmed_supplier_id == supplier_id else "lost"
+        elif inquiry.status in {
+            InquiryStatus.closed,
+            InquiryStatus.cancelled,
+            InquiryStatus.expired,
+        }:
+            supplier_outcome = "lost"
+    can_quote = (
+        audience == "supplier"
+        and inquiry.status in QUOTEABLE_INQUIRY_STATUSES
+        and str(route_status) not in {
+            str(InquirySupplierRouteStatus.declined),
+            str(InquirySupplierRouteStatus.expired),
+            "declined",
+            "expired",
+        }
+    )
     return {
         "id": inquiry.id,
         "code": _inquiry_code(inquiry),
@@ -347,6 +431,7 @@ def _inquiry_dict(
         "missing_fields": inquiry.missing_fields or [],
         "next_question": metadata.get("spec_prompt") if audience == "buyer" else None,
         "location": location,
+        "delivery_area": location if audience == "supplier" else inquiry.location,
         "urgency": inquiry.urgency,
         "expires_at": inquiry.expires_at.isoformat() if inquiry.expires_at else None,
         "metadata_json": public_metadata,
@@ -354,6 +439,8 @@ def _inquiry_dict(
         "route_id": route_id,
         "route_status": route_status,
         "source_channel": (inquiry.metadata_json or {}).get("source_channel", "app"),
+        "supplier_outcome": supplier_outcome if audience == "supplier" else None,
+        "can_quote": can_quote if audience == "supplier" else None,
         "created_at": inquiry.created_at.isoformat() if inquiry.created_at else None,
         "updated_at": inquiry.updated_at.isoformat() if inquiry.updated_at else None,
     }
@@ -599,6 +686,13 @@ async def create_mobile_support_request(
     )
     session.add(request)
     await session.flush()
+    session.add(
+        SupportMessage(
+            support_request_id=request.id,
+            sender=SupportMessageSender.user,
+            message=message,
+        )
+    )
     await session.commit()
     return {
         "request_id": request.id,
@@ -621,6 +715,24 @@ async def get_mobile_support_requests(
             .limit(50)
         )
     ).scalars().all()
+    request_ids = [item.id for item in requests]
+    messages = (
+        await session.execute(
+            select(SupportMessage)
+            .where(SupportMessage.support_request_id.in_(request_ids))
+            .order_by(SupportMessage.created_at.asc())
+        )
+    ).scalars().all() if request_ids else []
+    messages_by_request: dict[str, list[dict]] = {}
+    for message in messages:
+        messages_by_request.setdefault(message.support_request_id, []).append(
+            {
+                "id": message.id,
+                "sender": str(message.sender),
+                "message": message.message,
+                "created_at": message.created_at.isoformat() if message.created_at else None,
+            }
+        )
     return {
         "requests": [
             {
@@ -632,10 +744,63 @@ async def get_mobile_support_requests(
                 "admin_response": item.admin_response,
                 "responded_at": item.responded_at.isoformat() if item.responded_at else None,
                 "created_at": item.created_at.isoformat() if item.created_at else None,
+                "messages": messages_by_request.get(item.id, []),
             }
             for item in requests
         ]
     }
+
+
+@router.post("/events", status_code=202)
+async def capture_mobile_event(
+    payload: MobileEventPayload,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    session.add(
+        AuditLog(
+            actor_user_id=user.id,
+            entity_type="mobile_session",
+            entity_id=user.id,
+            event_name=f"mobile_{payload.name}",
+            description="Mobile product event",
+            metadata_json={"role": actor.role, **payload.properties},
+        )
+    )
+    await session.commit()
+    return {"accepted": True}
+
+
+@router.post("/support-requests/{request_id}/reply", status_code=201)
+async def reply_to_mobile_support_request(
+    request_id: str,
+    payload: SupportReplyPayload,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    support_request = (
+        await session.execute(
+            select(SupportRequest)
+            .where(SupportRequest.id == request_id, SupportRequest.user_id == user.id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not support_request:
+        raise HTTPException(status_code=404, detail="Support request not found")
+    message = payload.message.strip()
+    session.add(
+        SupportMessage(
+            support_request_id=support_request.id,
+            sender=SupportMessageSender.user,
+            message=message,
+        )
+    )
+    support_request.status = SupportRequestStatus.in_progress
+    support_request.resolved_at = None
+    await session.commit()
+    return {"status": str(support_request.status), "request_id": support_request.id}
 
 
 @router.post("/account/deletion-request", status_code=202)
@@ -652,6 +817,7 @@ async def request_mobile_account_deletion(
                 SupportRequest.status.in_([
                     SupportRequestStatus.open,
                     SupportRequestStatus.in_progress,
+                    SupportRequestStatus.waiting_for_user,
                 ]),
             )
         )
@@ -730,9 +896,124 @@ async def mobile_buyer_request_detail(
     ).all()
     await session.commit()
     return {
-        "request": _inquiry_dict(inquiry, len(quote_rows)),
+        "request": {
+            **_inquiry_dict(inquiry, len(quote_rows)),
+            "attachments": await _inquiry_attachments(session, inquiry.id),
+        },
         "quotes": [_quote_dict(quote, supplier) for quote, supplier in quote_rows],
     }
+
+
+@router.post("/inquiries/{inquiry_id}/attachments", status_code=201)
+async def upload_mobile_inquiry_attachment(
+    inquiry_id: str,
+    file: UploadFile = File(...),
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    _require_mobile_role(actor, "buyer")
+    user, _buyer, inquiry = await _owned_buyer_inquiry(session, actor, inquiry_id)
+    if inquiry.status not in {
+        InquiryStatus.draft_inquiry,
+        InquiryStatus.missing_specs,
+        InquiryStatus.ready_to_route,
+        InquiryStatus.human_review,
+    }:
+        raise HTTPException(status_code=409, detail="Photos cannot be changed after supplier routing")
+    content_type = (file.content_type or "").lower()
+    if content_type not in {"image/jpeg", "image/png", "image/webp"}:
+        raise HTTPException(status_code=415, detail="Use a JPEG, PNG, or WebP product photo")
+    existing_count = await session.scalar(
+        select(func.count(InquiryAttachment.id)).where(InquiryAttachment.inquiry_id == inquiry.id)
+    )
+    if int(existing_count or 0) >= 4:
+        raise HTTPException(status_code=409, detail="A request can include up to four product photos")
+    data = await file.read(8 * 1024 * 1024 + 1)
+    if not data:
+        raise HTTPException(status_code=422, detail="The selected photo is empty")
+    if len(data) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Product photos must be 8 MB or smaller")
+    if not _matches_image_signature(content_type, data):
+        raise HTTPException(status_code=415, detail="The selected file is not a valid product photo")
+    filename = _safe_attachment_name(file.filename)
+    object_name = f"inquiries/{inquiry.id}/{uuid4()}-{filename}"
+    storage = CloudStorageService()
+    object_uri = await run_in_threadpool(
+        storage.upload_bytes,
+        object_name,
+        data,
+        content_type,
+    )
+    if not object_uri:
+        raise HTTPException(status_code=503, detail="Product photo storage is unavailable")
+    attachment = InquiryAttachment(
+        inquiry_id=inquiry.id,
+        uploaded_by_user_id=user.id,
+        filename=filename,
+        object_uri=object_uri,
+        content_type=content_type,
+        size_bytes=len(data),
+        metadata_json={"source": "mobile_app"},
+    )
+    session.add(attachment)
+    metadata = dict(inquiry.metadata_json or {})
+    metadata["attachment_count"] = int(existing_count or 0) + 1
+    inquiry.metadata_json = metadata
+    try:
+        await session.flush()
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        await run_in_threadpool(storage.delete, object_uri)
+        raise
+    return {"attachment": _attachment_dict(attachment)}
+
+
+@router.get("/attachments/{attachment_id}/content")
+async def get_mobile_attachment_content(
+    attachment_id: str,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    user = await _get_or_create_mobile_user(session, actor)
+    attachment = await session.get(InquiryAttachment, attachment_id)
+    if not attachment:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    inquiry = await session.get(Inquiry, attachment.inquiry_id)
+    if not inquiry:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+    allowed = False
+    if actor.role == "buyer":
+        buyer = (
+            await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+        ).scalar_one_or_none()
+        allowed = bool(buyer and inquiry.buyer_id == buyer.id)
+    elif actor.role == "supplier":
+        supplier = (
+            await session.execute(select(Supplier).where(Supplier.user_id == user.id))
+        ).scalar_one_or_none()
+        if supplier:
+            route_exists = await session.scalar(
+                select(func.count(InquirySupplierRoute.id)).where(
+                    InquirySupplierRoute.inquiry_id == inquiry.id,
+                    InquirySupplierRoute.supplier_id == supplier.id,
+                )
+            )
+            allowed = bool(route_exists)
+    if not allowed:
+        raise HTTPException(status_code=403, detail="Attachment is not available to this account")
+    try:
+        data = await run_in_threadpool(CloudStorageService().download_bytes, attachment.object_uri)
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail="Attachment content is unavailable") from error
+    return Response(
+        content=data,
+        media_type=attachment.content_type,
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "Content-Disposition": f'inline; filename="{_safe_attachment_name(attachment.filename)}"',
+        },
+    )
 
 
 @router.get("/buyer/weekly-digest")
@@ -775,7 +1056,14 @@ async def mobile_supplier_leads(
     await session.commit()
     return {
         "leads": [
-            _inquiry_dict(inquiry, int(count or 0), route.status, route.id, audience="supplier")
+            _inquiry_dict(
+                inquiry,
+                int(count or 0),
+                route.status,
+                route.id,
+                audience="supplier",
+                supplier_id=supplier.id,
+            )
             for route, inquiry, count in rows
         ]
     }
@@ -814,7 +1102,17 @@ async def mobile_supplier_lead_detail(
     ).scalar_one_or_none()
     await session.commit()
     return {
-        "lead": _inquiry_dict(inquiry, 1 if quote else 0, route.status, route.id, audience="supplier"),
+        "lead": {
+            **_inquiry_dict(
+                inquiry,
+                1 if quote else 0,
+                route.status,
+                route.id,
+                audience="supplier",
+                supplier_id=supplier.id,
+            ),
+            "attachments": await _inquiry_attachments(session, inquiry.id),
+        },
         "quote": _quote_dict(quote, supplier) if quote else None,
     }
 
@@ -862,7 +1160,14 @@ async def mobile_work(
         "actor": {"role": actor.role, "buyer_id": buyer.id if buyer else None, "supplier_id": supplier.id if supplier else None},
         "buyer_work": [_inquiry_dict(inquiry, int(count or 0)) for inquiry, count in buyer_rows],
         "supplier_work": [
-            _inquiry_dict(inquiry, int(count or 0), route.status, route.id, audience="supplier")
+            _inquiry_dict(
+                inquiry,
+                int(count or 0),
+                route.status,
+                route.id,
+                audience="supplier",
+                supplier_id=supplier.id,
+            )
             for route, inquiry, count in supplier_rows
         ],
     }
