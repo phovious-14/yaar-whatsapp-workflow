@@ -7,7 +7,7 @@ import json
 import secrets
 import time
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -44,6 +44,11 @@ from app.models.support_request import SupportRequest, SupportRequestStatus
 from app.models.support_message import SupportMessage, SupportMessageSender
 from app.models.audit import AuditLog
 from app.services.mobile_push import MobilePushMessage, dispatch_mobile_pushes
+from app.services.fastener_catalog import (
+    BUSINESS_TYPES,
+    product_names_from_ids,
+    public_onboarding_options,
+)
 from app.services.inquiry_policy import ROUTABLE_INQUIRY_STATUSES, TERMINAL_INQUIRY_STATUSES, mark_scope_metadata, routing_block_reason
 from app.services.inquiry_scope import validate_spec_value
 from app.services.outbox import deliver_pending_outbox, interaction_payload, queue_outbox_message
@@ -110,6 +115,42 @@ class UpdateQuotePayload(BaseModel):
 
 class QuoteClarificationPayload(BaseModel):
     message: str = Field(min_length=2, max_length=1000)
+
+
+class CreateSupplierPayload(BaseModel):
+    phone: str = Field(min_length=8, max_length=24)
+    shop_name: str = Field(min_length=1, max_length=180)
+    contact_name: str | None = Field(default=None, max_length=160)
+    location: str | None = Field(default=None, max_length=180)
+    categories: list[str] = Field(default_factory=list, max_length=100)
+    products: list[str] = Field(default_factory=list, max_length=200)
+    product_ids: list[str] = Field(default_factory=list, max_length=100)
+    custom_products: list[str] = Field(default_factory=list, max_length=25)
+    materials: list[str] = Field(default_factory=list, max_length=100)
+    minimum_order_qty: int | None = Field(default=None, ge=1, le=999_999_999)
+    delivery_available: bool = False
+    cities_served: list[str] = Field(default_factory=list, max_length=100)
+    is_active: bool | None = None
+    action: Literal["save_draft", "activate"] = "activate"
+    business_type: str | None = Field(default=None, max_length=40)
+    gstin: str | None = Field(default=None, max_length=15)
+    notes: str | None = Field(default=None, max_length=4000)
+
+
+class UpdateSupplierPayload(BaseModel):
+    shop_name: str | None = Field(default=None, min_length=1, max_length=180)
+    contact_name: str | None = Field(default=None, max_length=160)
+    location: str | None = Field(default=None, max_length=180)
+    categories: list[str] | None = Field(default=None, max_length=100)
+    products: list[str] | None = Field(default=None, max_length=200)
+    materials: list[str] | None = Field(default=None, max_length=100)
+    minimum_order_qty: int | None = Field(default=None, ge=1, le=999_999_999)
+    delivery_available: bool | None = None
+    cities_served: list[str] | None = Field(default=None, max_length=100)
+    is_active: bool | None = None
+    notes: str | None = Field(default=None, max_length=4000)
+    response_score: float | None = Field(default=None, ge=0, le=100)
+    quote_quality_score: float | None = Field(default=None, ge=0, le=100)
 
 # Custom secure signature methods for session cookies without external itsdangerous dependency
 def sign_data(data: str, secret: str) -> str:
@@ -1012,24 +1053,54 @@ async def get_suppliers(
             "quote_quality_score": s.quote_quality_score,
             "is_active": s.is_active,
             "delivery_available": s.delivery_available,
-            "verification_status": (s.metadata_json or {}).get("verification_status") or "pending"
+            "verification_status": (s.metadata_json or {}).get("verification_status") or "pending",
+            "onboarding_status": (s.metadata_json or {}).get("onboarding_status") or (
+                "active" if s.is_active else "pending"
+            ),
+            "business_type": (s.metadata_json or {}).get("business_type"),
         }
         for s, u in results
     ]
 
+
+@router.get("/admin/api/supplier-onboarding/options")
+async def get_supplier_onboarding_options(
+    authenticated: bool = Depends(check_admin_auth),
+):
+    return public_onboarding_options()
+
 @router.post("/admin/api/suppliers/create")
 async def create_supplier(
-    data: dict,
+    data: CreateSupplierPayload,
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    raw_phone = data.get("phone")
-    if not raw_phone:
-        raise HTTPException(status_code=400, detail="Phone number is required")
+    raw_phone = data.phone
     try:
         phone = normalize_phone(raw_phone, settings.default_country_code)
     except PhoneNormalizationError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+    try:
+        selected_products = product_names_from_ids(data.product_ids) if data.product_ids else data.products
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    custom_products = list(
+        dict.fromkeys(product.strip() for product in data.custom_products if product.strip())
+    )
+    selected_products = list(dict.fromkeys([*selected_products, *custom_products]))
+    business_type_ids = {item["id"] for item in BUSINESS_TYPES}
+    if data.business_type and data.business_type not in business_type_ids:
+        raise HTTPException(status_code=422, detail="Choose a valid supplier business type")
+    gstin = data.gstin.strip().upper() if data.gstin else None
+    if gstin and (len(gstin) != 15 or not gstin.isalnum()):
+        raise HTTPException(status_code=422, detail="Enter a valid 15-character GSTIN")
+    should_activate = data.action == "activate" if data.is_active is None else data.is_active
+    if should_activate:
+        if not data.location or not data.location.strip():
+            raise HTTPException(status_code=422, detail="Enter the supplier's primary city before activation")
+        if not selected_products:
+            raise HTTPException(status_code=422, detail="Select at least one fastener product before activation")
 
     user_stmt = select(User).where(
         User.phone.in_(phone_lookup_values(phone, settings.default_country_code))
@@ -1039,9 +1110,9 @@ async def create_supplier(
     if not user:
         user = User(
             phone=phone,
-            name=data.get("contact_name") or data.get("shop_name"),
+            name=data.contact_name or data.shop_name,
             role=UserRole.supplier,
-            is_active=True
+            is_active=should_activate
         )
         session.add(user)
         await session.flush()
@@ -1059,26 +1130,43 @@ async def create_supplier(
             )
         elif user.role == UserRole.unknown:
             user.role = UserRole.supplier
-        user.is_active = True
+        user.is_active = should_activate
             
     supp_stmt = select(Supplier).where(Supplier.user_id == user.id)
     supplier = (await session.execute(supp_stmt)).scalar_one_or_none()
     if supplier:
-        raise HTTPException(status_code=400, detail="Supplier profile already exists for this phone number")
+        raise HTTPException(status_code=409, detail="Supplier profile already exists for this phone number")
+
+    if gstin:
+        gstin_stmt = select(Supplier).where(Supplier.metadata_json["gstin"].astext == gstin)
+        if (await session.execute(gstin_stmt)).scalar_one_or_none():
+            raise HTTPException(status_code=409, detail="A supplier profile already exists for this GSTIN")
+
+    now = datetime.now(UTC).isoformat()
+    metadata_json = {
+        "verification_status": "approved" if should_activate else "pending",
+        "onboarding_status": "active" if should_activate else "draft",
+        "onboarding_source": "admin",
+        "onboarding_version": 2,
+        "business_type": data.business_type,
+        "gstin": gstin,
+        "custom_products": custom_products,
+        "activated_at": now if should_activate else None,
+    }
         
     supplier = Supplier(
         user_id=user.id,
-        shop_name=data.get("shop_name"),
-        location=data.get("location"),
-        categories=data.get("categories") or [],
-        products=data.get("products") or [],
-        materials=data.get("materials") or [],
-        minimum_order_qty=data.get("minimum_order_qty"),
-        delivery_available=data.get("delivery_available") or False,
-        cities_served=data.get("cities_served") or [],
-        is_active=data.get("is_active", True),
-        notes=data.get("notes"),
-        metadata_json={"verification_status": "approved"}
+        shop_name=data.shop_name,
+        location=data.location,
+        categories=["fasteners"] if selected_products else data.categories,
+        products=selected_products,
+        materials=data.materials,
+        minimum_order_qty=data.minimum_order_qty,
+        delivery_available=data.delivery_available,
+        cities_served=data.cities_served,
+        is_active=should_activate,
+        notes=data.notes,
+        metadata_json=metadata_json,
     )
     # Generate and update vector embedding for supplier
     try:
@@ -1093,17 +1181,32 @@ async def create_supplier(
         logger.exception("admin_failed_to_sync_supplier_embedding")
 
     session.add(supplier)
+    _audit_admin(
+        session,
+        "supplier.created",
+        "supplier",
+        supplier.id,
+        {
+            "action": data.action,
+            "products_count": len(selected_products),
+            "business_type": data.business_type,
+        },
+    )
     await session.commit()
-    return {"status": "success", "supplier_id": supplier.id}
+    return {
+        "status": "success",
+        "supplier_id": supplier.id,
+        "onboarding_status": metadata_json["onboarding_status"],
+    }
 
 @router.get("/admin/api/suppliers/{id}")
 async def get_supplier_detail(
-    id: str,
+    id: UUID,
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
     result = (await session.execute(
-        select(Supplier, User).join(User, User.id == Supplier.user_id).where(Supplier.id == id)
+        select(Supplier, User).join(User, User.id == Supplier.user_id).where(Supplier.id == str(id))
     )).one_or_none()
     
     if not result:
@@ -1115,7 +1218,7 @@ async def get_supplier_detail(
     routes_stmt = select(InquirySupplierRoute, Inquiry).join(
         Inquiry, Inquiry.id == InquirySupplierRoute.inquiry_id
     ).where(
-        InquirySupplierRoute.supplier_id == id
+        InquirySupplierRoute.supplier_id == str(id)
     ).order_by(InquirySupplierRoute.created_at.desc())
     routes_result = (await session.execute(routes_stmt)).all()
     inquiry_history = [
@@ -1136,7 +1239,7 @@ async def get_supplier_detail(
     quotes_stmt = (
         select(Quote, Inquiry)
         .join(Inquiry, Inquiry.id == Quote.inquiry_id)
-        .where(Quote.supplier_id == id, Quote.is_current.is_(True))
+        .where(Quote.supplier_id == str(id), Quote.is_current.is_(True))
         .order_by(Quote.created_at.desc())
     )
     quotes_result = (await session.execute(quotes_stmt)).all()
@@ -1181,45 +1284,46 @@ async def get_supplier_detail(
 
 @router.post("/admin/api/suppliers/{id}/update")
 async def update_supplier(
-    id: str,
-    data: dict,
+    id: UUID,
+    data: UpdateSupplierPayload,
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    supplier = await session.get(Supplier, id)
+    supplier = await session.get(Supplier, str(id))
     if not supplier:
         raise HTTPException(status_code=404, detail="Supplier not found")
         
     user = await session.get(User, supplier.user_id)
-    if "contact_name" in data and user:
-        user.name = data["contact_name"]
-    if "is_active" in data:
-        supplier.is_active = data["is_active"]
+    updates = data.model_dump(exclude_unset=True)
+    if "contact_name" in updates and user:
+        user.name = updates["contact_name"]
+    if "is_active" in updates:
+        supplier.is_active = updates["is_active"]
         if user:
-            user.is_active = data["is_active"]
+            user.is_active = updates["is_active"]
             
-    if "shop_name" in data:
-        supplier.shop_name = data["shop_name"]
-    if "location" in data:
-        supplier.location = data["location"]
-    if "categories" in data:
-        supplier.categories = data["categories"]
-    if "products" in data:
-        supplier.products = data["products"]
-    if "materials" in data:
-        supplier.materials = data["materials"]
-    if "minimum_order_qty" in data:
-        supplier.minimum_order_qty = data["minimum_order_qty"]
-    if "delivery_available" in data:
-        supplier.delivery_available = data["delivery_available"]
-    if "cities_served" in data:
-        supplier.cities_served = data["cities_served"]
-    if "notes" in data:
-        supplier.notes = data["notes"]
-    if "response_score" in data:
-        supplier.response_score = float(data["response_score"])
-    if "quote_quality_score" in data:
-        supplier.quote_quality_score = float(data["quote_quality_score"])
+    if updates.get("shop_name") is not None:
+        supplier.shop_name = updates["shop_name"]
+    if "location" in updates:
+        supplier.location = updates["location"]
+    if updates.get("categories") is not None:
+        supplier.categories = updates["categories"]
+    if updates.get("products") is not None:
+        supplier.products = updates["products"]
+    if updates.get("materials") is not None:
+        supplier.materials = updates["materials"]
+    if "minimum_order_qty" in updates:
+        supplier.minimum_order_qty = updates["minimum_order_qty"]
+    if updates.get("delivery_available") is not None:
+        supplier.delivery_available = updates["delivery_available"]
+    if updates.get("cities_served") is not None:
+        supplier.cities_served = updates["cities_served"]
+    if "notes" in updates:
+        supplier.notes = updates["notes"]
+    if updates.get("response_score") is not None:
+        supplier.response_score = updates["response_score"]
+    if updates.get("quote_quality_score") is not None:
+        supplier.quote_quality_score = updates["quote_quality_score"]
         
     from sqlalchemy.orm.attributes import flag_modified
     flag_modified(supplier, "categories")
@@ -1244,14 +1348,20 @@ async def update_supplier(
 
 @router.post("/admin/api/suppliers/{id}/deactivate")
 async def deactivate_supplier(
-    id: str,
+    id: UUID,
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    supplier = await session.get(Supplier, id)
+    supplier = await session.get(Supplier, str(id))
     if not supplier:
         raise HTTPException(status_code=404, detail="Supplier not found")
     supplier.is_active = False
+    supplier.metadata_json = {
+        **(supplier.metadata_json or {}),
+        "onboarding_status": "paused",
+    }
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(supplier, "metadata_json")
     user = await session.get(User, supplier.user_id)
     if user:
         user.is_active = False
@@ -1260,19 +1370,32 @@ async def deactivate_supplier(
             user.phone,
             "Your Yaar supplier account has been deactivated. You will no longer receive new sourcing inquiries on WhatsApp."
         )
+    _audit_admin(session, "supplier.paused", "supplier", supplier.id)
     await session.commit()
     return {"status": "success"}
 
 @router.post("/admin/api/suppliers/{id}/activate")
 async def activate_supplier(
-    id: str,
+    id: UUID,
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    supplier = await session.get(Supplier, id)
+    supplier = await session.get(Supplier, str(id))
     if not supplier:
         raise HTTPException(status_code=404, detail="Supplier not found")
+    if not supplier.location or not supplier.location.strip():
+        raise HTTPException(status_code=422, detail="Enter the supplier's primary city before activation")
+    if not supplier.products:
+        raise HTTPException(status_code=422, detail="Select at least one fastener product before activation")
     supplier.is_active = True
+    supplier.metadata_json = {
+        **(supplier.metadata_json or {}),
+        "verification_status": "approved",
+        "onboarding_status": "active",
+        "activated_at": datetime.now(UTC).isoformat(),
+    }
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(supplier, "metadata_json")
     user = await session.get(User, supplier.user_id)
     if user:
         user.is_active = True
@@ -1281,23 +1404,26 @@ async def activate_supplier(
             user.phone,
             "Your Yaar supplier account has been activated! You will begin receiving new sourcing inquiries on WhatsApp."
         )
+    _audit_admin(session, "supplier.activated", "supplier", supplier.id)
     await session.commit()
     return {"status": "success"}
 
 @router.post("/admin/api/suppliers/{id}/approve")
 async def approve_supplier(
-    id: str,
+    id: UUID,
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    supplier = await session.get(Supplier, id)
+    supplier = await session.get(Supplier, str(id))
     if not supplier:
         raise HTTPException(status_code=404, detail="Supplier not found")
         
     supplier.is_active = True
     supplier.metadata_json = {
         **(supplier.metadata_json or {}),
-        "verification_status": "approved"
+        "verification_status": "approved",
+        "onboarding_status": "active",
+        "activated_at": datetime.now(UTC).isoformat(),
     }
     from sqlalchemy.orm.attributes import flag_modified
     flag_modified(supplier, "metadata_json")
@@ -1316,7 +1442,7 @@ async def approve_supplier(
                 "Type inbox to view open sourcing requests, or type status to review your supplier status."
             )
         )
-            
+    _audit_admin(session, "supplier.approved", "supplier", supplier.id)
     await session.commit()
     return {"status": "success"}
 

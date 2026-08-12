@@ -89,6 +89,26 @@ def test_admin_logout(client) -> None:
     res = client.get("/admin/api/check-auth")
     assert res.json() == {"authenticated": False}
 
+
+def test_supplier_onboarding_options(client) -> None:
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password},
+    )
+
+    res = client.get("/admin/api/supplier-onboarding/options")
+
+    assert res.status_code == 200
+    data = res.json()
+    assert {item["id"] for item in data["business_types"]} >= {"manufacturer", "stockist"}
+    products = [
+        product
+        for group in data["product_groups"]
+        for product in group["products"]
+    ]
+    socket_head = next(product for product in products if product["id"] == "socket-head-screws")
+    assert "allen bolts" in socket_head["aliases"]
+
 @pytest.mark.asyncio
 async def test_get_dashboard_metrics(client) -> None:
     # Log in client session
@@ -209,6 +229,7 @@ async def test_create_supplier(client) -> None:
     mock_session = AsyncMock()
     
     # Mock search for user and supplier profile
+    mock_session.add = MagicMock()
     mock_user_res = MagicMock()
     mock_user_res.scalar_one_or_none.return_value = None # user not found
     
@@ -225,17 +246,135 @@ async def test_create_supplier(client) -> None:
         "contact_name": "Sanjay",
         "phone": "919900990099",
         "location": "Vatva",
-        "categories": ["fasteners"],
-        "products": ["washers"],
+        "business_type": "stockist",
+        "product_ids": ["plain-washers", "socket-head-screws"],
+        "custom_products": ["Security screws"],
         "materials": ["brass"],
-        "minimum_order_qty": 500,
-        "delivery_available": True
+        "minimum_order_qty": "500",
+        "delivery_available": True,
+        "action": "activate",
     }
 
     res = client.post("/admin/api/suppliers/create", json=supplier_payload)
     assert res.status_code == 200
     assert res.json()["status"] == "success"
+    added_supplier = next(
+        call.args[0]
+        for call in mock_session.add.call_args_list
+        if isinstance(call.args[0], Supplier)
+    )
+    assert added_supplier.minimum_order_qty == 500
+    assert isinstance(added_supplier.minimum_order_qty, int)
+    assert added_supplier.products == ["Plain washers", "Socket head screws", "Security screws"]
+    assert added_supplier.categories == ["fasteners"]
+    assert added_supplier.metadata_json["business_type"] == "stockist"
+    assert added_supplier.metadata_json["onboarding_status"] == "active"
+    assert added_supplier.is_active is True
 
+    invalid_payload = {**supplier_payload, "minimum_order_qty": "500 pcs"}
+    invalid_res = client.post("/admin/api/suppliers/create", json=invalid_payload)
+    assert invalid_res.status_code == 422
+
+    invalid_path_res = client.get("/admin/api/suppliers/create")
+    assert invalid_path_res.status_code == 422
+
+    unknown_product_res = client.post(
+        "/admin/api/suppliers/create",
+        json={**supplier_payload, "product_ids": ["not-a-fastener"]},
+    )
+    assert unknown_product_res.status_code == 422
+
+    client.app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_create_supplier_draft_allows_products_to_be_completed_later(client) -> None:
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password},
+    )
+    mock_session = AsyncMock()
+    mock_session.add = MagicMock()
+    no_user = MagicMock()
+    no_user.scalar_one_or_none.return_value = None
+    no_supplier = MagicMock()
+    no_supplier.scalar_one_or_none.return_value = None
+    mock_session.execute.side_effect = [no_user, no_supplier]
+
+    from app.core.database import get_session
+    client.app.dependency_overrides[get_session] = lambda: mock_session
+
+    res = client.post(
+        "/admin/api/suppliers/create",
+        json={
+            "phone": "+91 99009 90098",
+            "shop_name": "Draft Fasteners",
+            "action": "save_draft",
+        },
+    )
+
+    assert res.status_code == 200
+    assert res.json()["onboarding_status"] == "draft"
+    added_supplier = next(
+        call.args[0]
+        for call in mock_session.add.call_args_list
+        if isinstance(call.args[0], Supplier)
+    )
+    added_user = next(
+        call.args[0]
+        for call in mock_session.add.call_args_list
+        if isinstance(call.args[0], User)
+    )
+    assert added_supplier.is_active is False
+    assert added_supplier.metadata_json["verification_status"] == "pending"
+    assert added_user.phone == "919900990098"
+    assert added_user.is_active is False
+
+    client.app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_create_supplier_rejects_duplicate_phone(client) -> None:
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password},
+    )
+    mock_session = AsyncMock()
+    mock_session.add = MagicMock()
+    existing_user = User(
+        id="44444444-4444-4444-8444-444444444444",
+        phone="919900990097",
+        role=UserRole.supplier,
+        is_active=True,
+    )
+    existing_supplier = Supplier(
+        id="55555555-5555-4555-8555-555555555555",
+        user_id=existing_user.id,
+        shop_name="Existing Fasteners",
+        products=["Hex bolts"],
+    )
+    user_result = MagicMock()
+    user_result.scalar_one_or_none.return_value = existing_user
+    supplier_result = MagicMock()
+    supplier_result.scalar_one_or_none.return_value = existing_supplier
+    mock_session.execute.side_effect = [user_result, supplier_result]
+
+    from app.core.database import get_session
+    client.app.dependency_overrides[get_session] = lambda: mock_session
+
+    res = client.post(
+        "/admin/api/suppliers/create",
+        json={
+            "phone": "+91 99009 90097",
+            "shop_name": "Duplicate Fasteners",
+            "location": "Ahmedabad",
+            "product_ids": ["hex-bolts"],
+            "action": "activate",
+        },
+    )
+
+    assert res.status_code == 409
+    assert res.json()["detail"] == "Supplier profile already exists for this phone number"
     client.app.dependency_overrides.clear()
 
 @pytest.mark.asyncio
@@ -281,10 +420,11 @@ async def test_approve_supplier(client, mock_outbound_queue) -> None:
     )
 
     mock_session = AsyncMock()
+    mock_session.add = MagicMock()
 
     mock_supplier = Supplier(
-        id="sup-1", user_id="user-s1", shop_name="Test Fasteners",
-        categories=[], products=[], materials=[], cities_served=[],
+        id="11111111-1111-4111-8111-111111111111", user_id="user-s1", shop_name="Test Fasteners",
+        location="Ahmedabad", categories=["fasteners"], products=["Hex bolts"], materials=[], cities_served=[],
         is_active=False, metadata_json={"verification_status": "in_review"}
     )
     mock_user = User(id="user-s1", phone="919222222222", role="unknown", is_active=False)
@@ -294,7 +434,7 @@ async def test_approve_supplier(client, mock_outbound_queue) -> None:
     from app.core.database import get_session
     client.app.dependency_overrides[get_session] = lambda: mock_session
 
-    res = client.post("/admin/api/suppliers/sup-1/approve")
+    res = client.post("/admin/api/suppliers/11111111-1111-4111-8111-111111111111/approve")
     assert res.status_code == 200
     assert res.json()["status"] == "success"
     assert mock_supplier.is_active is True
@@ -317,10 +457,11 @@ async def test_activate_supplier(client, mock_outbound_queue) -> None:
     )
 
     mock_session = AsyncMock()
+    mock_session.add = MagicMock()
 
     mock_supplier = Supplier(
-        id="sup-2", user_id="user-s2", shop_name="Inactive Fasteners",
-        categories=[], products=[], materials=[], cities_served=[],
+        id="22222222-2222-4222-8222-222222222222", user_id="user-s2", shop_name="Inactive Fasteners",
+        location="Ahmedabad", categories=["fasteners"], products=["Hex bolts"], materials=[], cities_served=[],
         is_active=False, metadata_json={"verification_status": "approved"}
     )
     mock_user = User(id="user-s2", phone="919333333333", is_active=False)
@@ -330,10 +471,11 @@ async def test_activate_supplier(client, mock_outbound_queue) -> None:
     from app.core.database import get_session
     client.app.dependency_overrides[get_session] = lambda: mock_session
 
-    res = client.post("/admin/api/suppliers/sup-2/activate")
+    res = client.post("/admin/api/suppliers/22222222-2222-4222-8222-222222222222/activate")
     assert res.status_code == 200
     assert res.json()["status"] == "success"
     assert mock_supplier.is_active is True
+    assert mock_supplier.metadata_json["onboarding_status"] == "active"
     assert mock_user.is_active is True
     mock_outbound_queue.enqueue.assert_called_once_with(
         "app.workers.tasks.send_buyer_message",
@@ -351,9 +493,10 @@ async def test_deactivate_supplier(client, mock_outbound_queue) -> None:
     )
 
     mock_session = AsyncMock()
+    mock_session.add = MagicMock()
 
     mock_supplier = Supplier(
-        id="sup-3", user_id="user-s3", shop_name="Active Fasteners",
+        id="33333333-3333-4333-8333-333333333333", user_id="user-s3", shop_name="Active Fasteners",
         categories=[], products=[], materials=[], cities_served=[],
         is_active=True, metadata_json={"verification_status": "approved"}
     )
@@ -364,10 +507,11 @@ async def test_deactivate_supplier(client, mock_outbound_queue) -> None:
     from app.core.database import get_session
     client.app.dependency_overrides[get_session] = lambda: mock_session
 
-    res = client.post("/admin/api/suppliers/sup-3/deactivate")
+    res = client.post("/admin/api/suppliers/33333333-3333-4333-8333-333333333333/deactivate")
     assert res.status_code == 200
     assert res.json()["status"] == "success"
     assert mock_supplier.is_active is False
+    assert mock_supplier.metadata_json["onboarding_status"] == "paused"
     assert mock_user.is_active is False
     mock_outbound_queue.enqueue.assert_called_once_with(
         "app.workers.tasks.send_buyer_message",
