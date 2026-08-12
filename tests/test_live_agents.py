@@ -141,7 +141,11 @@ async def test_orchestrator_custom_feedback_loop() -> None:
         id="inq-123",
         status=InquiryStatus.missing_specs,
         structured_json={"quantity": 100},
-        metadata_json={"product_key": "bolts", "product_name": "Bolts"}
+        metadata_json={
+            "product_key": "bolts",
+            "product_name": "Bolts",
+            "gps": {"latitude": 23.02, "longitude": 72.57},
+        }
     )
     
     orchestrator._ensure_buyer = AsyncMock(return_value=buyer)

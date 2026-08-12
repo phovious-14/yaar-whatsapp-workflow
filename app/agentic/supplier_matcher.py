@@ -1,3 +1,4 @@
+import re
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -18,6 +19,8 @@ class SupplierCandidate(BaseModel):
     materials: list[str] = Field(default_factory=list)
     cities_served: list[str] = Field(default_factory=list)
     minimum_order_qty: int | None = None
+    distance_km: float | None = Field(default=None, ge=0)
+    service_radius_km: float | None = Field(default=None, ge=1, le=500)
     response_score: float = Field(default=0.0, ge=0.0, le=1.0)
     quote_quality_score: float = Field(default=0.0, ge=0.0, le=1.0)
     conversion_score: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -91,7 +94,10 @@ class SupplierMatcher:
         location_score = self._location_score(location, supplier)
         if location_score:
             score += 0.14 * location_score
-            reasons.append("near buyer location" if location_score == 1 else "serves buyer city")
+            if supplier.distance_km is not None:
+                reasons.append(f"{supplier.distance_km:.1f} km from delivery point")
+            else:
+                reasons.append("serves buyer location")
 
         quantity = self._quantity_value(request.structured_json)
         if quantity is not None and supplier.minimum_order_qty is not None:
@@ -131,9 +137,17 @@ class SupplierMatcher:
         requested_norm = self._normalize(requested)
         if requested_norm in normalized_values:
             return 1.0
+        requested_tokens = set(requested_norm.split())
+        for value in normalized_values:
+            value_tokens = set(value.split())
+            if requested_tokens and (requested_tokens <= value_tokens or value_tokens <= requested_tokens):
+                return 0.92
         return 0.0
 
     def _location_score(self, requested: str | None, supplier: SupplierCandidate) -> float:
+        if supplier.distance_km is not None:
+            radius = supplier.service_radius_km or 50.0
+            return max(0.15, 1.0 - (supplier.distance_km / radius))
         if not requested:
             return 0.0
         requested_norm = self._normalize(requested)
@@ -159,4 +173,13 @@ class SupplierMatcher:
             return None
 
     def _normalize(self, value: str | None) -> str:
-        return " ".join(str(value or "").lower().replace("_", " ").split())
+        normalized = re.sub(r"[^a-z0-9]+", " ", str(value or "").lower())
+        tokens = [self._singularize(token) for token in normalized.split()]
+        return " ".join(tokens)
+
+    def _singularize(self, token: str) -> str:
+        if len(token) > 4 and token.endswith("ies"):
+            return f"{token[:-3]}y"
+        if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+            return token[:-1]
+        return token

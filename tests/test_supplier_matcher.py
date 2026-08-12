@@ -1,4 +1,50 @@
+import asyncio
+from unittest.mock import AsyncMock
+
 from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatcher, SupplierMatchInput
+from app.models.inquiry import Inquiry
+from app.models.user import Supplier
+from app.services.workflow_orchestrator import WorkflowOrchestrator
+
+
+def test_matcher_singularizes_nut_product_family() -> None:
+    matcher = SupplierMatcher()
+    assert matcher._match_list("nuts", ["Hex nuts", "Wing nuts"]) > 0
+
+
+def test_radius_filter_requires_coordinates_on_both_sides() -> None:
+    orchestrator = WorkflowOrchestrator()
+    inquiry = Inquiry(id="inquiry-1", buyer_id="buyer-1", metadata_json={})
+    supplier = Supplier(
+        id="supplier-1",
+        user_id="user-1",
+        metadata_json={"gps": {"latitude": 23.02, "longitude": 72.57}},
+    )
+
+    eligible = asyncio.run(orchestrator._supplier_within_radius(AsyncMock(), inquiry, supplier))
+
+    assert eligible is False
+
+
+def test_radius_filter_uses_supplier_service_radius() -> None:
+    orchestrator = WorkflowOrchestrator()
+    inquiry = Inquiry(
+        id="inquiry-1",
+        buyer_id="buyer-1",
+        metadata_json={"gps": {"latitude": 23.0225, "longitude": 72.5714}},
+    )
+    supplier = Supplier(
+        id="supplier-1",
+        user_id="user-1",
+        metadata_json={
+            "gps": {"latitude": 23.0325, "longitude": 72.5714},
+            "service_radius_km": 2,
+        },
+    )
+
+    eligible = asyncio.run(orchestrator._supplier_within_radius(AsyncMock(), inquiry, supplier))
+
+    assert eligible is True
 
 
 def test_matcher_ranks_near_fastener_supplier_for_bolt_inquiry() -> None:
@@ -12,6 +58,8 @@ def test_matcher_ranks_near_fastener_supplier_for_bolt_inquiry() -> None:
         materials=["SS304"],
         cities_served=["Ahmedabad"],
         minimum_order_qty=100,
+        distance_km=2.5,
+        service_radius_km=25,
         response_score=0.9,
         quote_quality_score=0.9,
         conversion_score=0.8,
@@ -29,7 +77,27 @@ def test_matcher_ranks_near_fastener_supplier_for_bolt_inquiry() -> None:
     assert result.matches
     assert result.matches[0].shop_name == "Verified Fastener Supplier"
     assert "product match" in result.matches[0].reasons
-    assert "near buyer location" in result.matches[0].reasons
+    assert "2.5 km from delivery point" in result.matches[0].reasons
+
+
+def test_matcher_matches_product_family_to_specific_supplier_products() -> None:
+    matcher = SupplierMatcher()
+    supplier = SupplierCandidate(
+        supplier_id="nut-supplier",
+        shop_name="Nut Stockist",
+        categories=["fasteners"],
+        products=["Hex nuts", "Wing nuts", "Lock nuts"],
+        distance_km=4.0,
+        service_radius_km=30,
+    )
+
+    result = matcher.find_matches(
+        SupplierMatchInput(product_category="fasteners", product_key="nuts"),
+        [supplier],
+    )
+
+    assert result.matches
+    assert result.matches[0].supplier_id == "nut-supplier"
 
 
 def test_supplier_all_scope_matches_any_product() -> None:

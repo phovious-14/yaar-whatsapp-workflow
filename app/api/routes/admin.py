@@ -54,6 +54,7 @@ from app.services.inquiry_scope import validate_spec_value
 from app.services.outbox import deliver_pending_outbox, interaction_payload, queue_outbox_message
 from app.schemas.interaction import ListRow, OutboundInteraction
 from app.agentic.inquiry_extractor import InquiryExtractorAgent, InquiryExtractionInput
+from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatchInput
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
@@ -78,6 +79,26 @@ def _audit_admin(
             metadata_json={"actor": "admin", **(metadata or {})},
         )
     )
+
+
+def _clean_gps(value: dict[str, float | int | str] | None) -> dict[str, float] | None:
+    if not value:
+        return None
+    try:
+        latitude = float(value["latitude"])
+        longitude = float(value["longitude"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if abs(latitude) > 90 or abs(longitude) > 180:
+        return None
+    gps: dict[str, float] = {"latitude": latitude, "longitude": longitude}
+    try:
+        accuracy = float(value.get("accuracy"))  # type: ignore[arg-type]
+        if accuracy >= 0:
+            gps["accuracy"] = accuracy
+    except (TypeError, ValueError):
+        pass
+    return gps
 
 
 class AdminLoginRequest(BaseModel):
@@ -122,6 +143,8 @@ class CreateSupplierPayload(BaseModel):
     shop_name: str = Field(min_length=1, max_length=180)
     contact_name: str | None = Field(default=None, max_length=160)
     location: str | None = Field(default=None, max_length=180)
+    gps: dict[str, float | int | str] | None = None
+    service_radius_km: int = Field(default=50, ge=1, le=500)
     categories: list[str] = Field(default_factory=list, max_length=100)
     products: list[str] = Field(default_factory=list, max_length=200)
     product_ids: list[str] = Field(default_factory=list, max_length=100)
@@ -141,6 +164,8 @@ class UpdateSupplierPayload(BaseModel):
     shop_name: str | None = Field(default=None, min_length=1, max_length=180)
     contact_name: str | None = Field(default=None, max_length=160)
     location: str | None = Field(default=None, max_length=180)
+    gps: dict[str, float | int | str] | None = None
+    service_radius_km: int | None = Field(default=None, ge=1, le=500)
     categories: list[str] | None = Field(default=None, max_length=100)
     products: list[str] | None = Field(default=None, max_length=200)
     materials: list[str] | None = Field(default=None, max_length=100)
@@ -731,6 +756,42 @@ async def route_suppliers(
     push_messages: list[MobilePushMessage] = []
     outbound_index = 0
     for supplier_id in supplier_ids:
+        supplier = await session.get(Supplier, supplier_id)
+        if not supplier or not supplier.is_active or (supplier.metadata_json or {}).get("verification_status") != "approved":
+            raise HTTPException(status_code=422, detail=f"Supplier {supplier_id} is not active and approved")
+        if not await orchestrator._supplier_within_radius(session, inquiry, supplier):
+            raise HTTPException(
+                status_code=422,
+                detail=f"{supplier.shop_name} is outside its verified service radius for this inquiry",
+            )
+        match_result = orchestrator.supplier_matcher.find_matches(
+            SupplierMatchInput(
+                product_category=(inquiry.metadata_json or {}).get("product_category"),
+                product_key=(inquiry.metadata_json or {}).get("product_key"),
+                structured_json=inquiry.structured_json or {},
+                location=inquiry.location,
+                limit=1,
+            ),
+            [
+                SupplierCandidate(
+                    supplier_id=supplier.id,
+                    shop_name=supplier.shop_name,
+                    categories=supplier.categories or [],
+                    products=supplier.products or [],
+                    materials=supplier.materials or [],
+                    is_active=supplier.is_active,
+                )
+            ],
+        )
+        if not match_result.matches:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{supplier.shop_name} does not match this inquiry's product catalog",
+            )
+        user = await session.get(User, supplier.user_id)
+        if not user or not user.phone:
+            raise HTTPException(status_code=422, detail=f"{supplier.shop_name} has no reachable supplier account")
+
         route_stmt = select(InquirySupplierRoute).where(
             InquirySupplierRoute.inquiry_id == id,
             InquirySupplierRoute.supplier_id == supplier_id
@@ -767,46 +828,38 @@ async def route_suppliers(
             route_record = route
         scheduled_followups.append((supplier_id, followup_generation))
             
-        supplier = await session.get(Supplier, supplier_id)
-        if supplier and supplier.is_active and (supplier.metadata_json or {}).get("verification_status") == "approved":
-            user = await session.get(User, supplier.user_id)
-            if user and user.phone:
-                details = orchestrator._supplier_inquiry_text(inquiry)
-                supplier_body = f"Here are the details for inquiry {code}:\n\n{details}\n\nSelect a quick response option to send your quote:"
-                
-                rows = [
-                    {"id": f"opt_ready_{code}", "title": "We Have (Ready Stock)", "description": "Confirm you have ready stock"},
-                    {"id": f"opt_eta12_{code}", "title": "We Have (ETA 1-2 Days)", "description": "Can dispatch in 1-2 days"},
-                    {"id": f"opt_eta35_{code}", "title": "We Have (ETA 3-5 Days)", "description": "Can dispatch in 3-5 days"},
-                    {"id": f"opt_nostock_{code}", "title": "No Stock", "description": "You don't have this item in stock"},
-                    {"id": f"opt_reject_{code}", "title": "Reject / Pass", "description": "Decline to quote for this request"},
-                    {"id": f"opt_custom_{code}", "title": "Custom Text Quote", "description": "Reply with a custom text message"},
-                ]
-                
-                queue_outbox_message(
-                    session,
-                    source_message_id=source_id,
-                    index=outbound_index,
-                    to_phone=user.phone,
-                    kind="interaction",
-                    body=supplier_body,
-                    interaction=interaction_payload(
-                        OutboundInteraction(body=supplier_body, rows=[ListRow(**row) for row in rows], list_button_text="Quote Options")
-                    ),
-                )
-                outbound_index += 1
-                push_messages.append(
-                    MobilePushMessage(
-                        to_phone=user.phone,
-                        title="New sourcing lead",
-                        body=f"{code} is ready for your quote.",
-                        data={"event": "supplier_lead", "persona": "supplier", "inquiry_id": inquiry.id, "route_id": route_record.id},
-                        event_key=f"supplier-lead:{inquiry.id}:{supplier.id}",
-                    )
-                )
-        else:
-            raise HTTPException(status_code=422, detail=f"Supplier {supplier_id} is not active and approved")
-                
+        details = orchestrator._supplier_inquiry_text(inquiry)
+        supplier_body = f"Here are the details for inquiry {code}:\n\n{details}\n\nSelect a quick response option to send your quote:"
+        rows = [
+            {"id": f"opt_ready_{code}", "title": "We Have (Ready Stock)", "description": "Confirm you have ready stock"},
+            {"id": f"opt_eta12_{code}", "title": "We Have (ETA 1-2 Days)", "description": "Can dispatch in 1-2 days"},
+            {"id": f"opt_eta35_{code}", "title": "We Have (ETA 3-5 Days)", "description": "Can dispatch in 3-5 days"},
+            {"id": f"opt_nostock_{code}", "title": "No Stock", "description": "You don't have this item in stock"},
+            {"id": f"opt_reject_{code}", "title": "Reject / Pass", "description": "Decline to quote for this request"},
+            {"id": f"opt_custom_{code}", "title": "Custom Text Quote", "description": "Reply with a custom text message"},
+        ]
+        queue_outbox_message(
+            session,
+            source_message_id=source_id,
+            index=outbound_index,
+            to_phone=user.phone,
+            kind="interaction",
+            body=supplier_body,
+            interaction=interaction_payload(
+                OutboundInteraction(body=supplier_body, rows=[ListRow(**row) for row in rows], list_button_text="Quote Options")
+            ),
+        )
+        outbound_index += 1
+        push_messages.append(
+            MobilePushMessage(
+                to_phone=user.phone,
+                title="New sourcing lead",
+                body=f"{code} is ready for your quote.",
+                data={"event": "supplier_lead", "persona": "supplier", "inquiry_id": inquiry.id, "route_id": route_record.id},
+                event_key=f"supplier-lead:{inquiry.id}:{supplier.id}",
+            )
+        )
+
     inquiry.status = InquiryStatus.waiting_for_quotes
     _audit_admin(session, "inquiry_routed_manually", "inquiry", inquiry.id, {"supplier_ids": supplier_ids})
     if not inquiry.expires_at or inquiry.expires_at <= datetime.now(UTC):
@@ -1058,6 +1111,8 @@ async def get_suppliers(
                 "active" if s.is_active else "pending"
             ),
             "business_type": (s.metadata_json or {}).get("business_type"),
+            "gps": (s.metadata_json or {}).get("gps"),
+            "service_radius_km": (s.metadata_json or {}).get("service_radius_km", 50),
         }
         for s, u in results
     ]
@@ -1095,10 +1150,13 @@ async def create_supplier(
     gstin = data.gstin.strip().upper() if data.gstin else None
     if gstin and (len(gstin) != 15 or not gstin.isalnum()):
         raise HTTPException(status_code=422, detail="Enter a valid 15-character GSTIN")
+    gps = _clean_gps(data.gps)
     should_activate = data.action == "activate" if data.is_active is None else data.is_active
     if should_activate:
         if not data.location or not data.location.strip():
             raise HTTPException(status_code=422, detail="Enter the supplier's primary city before activation")
+        if not gps:
+            raise HTTPException(status_code=422, detail="Pin the supplier's shop location on the map before activation")
         if not selected_products:
             raise HTTPException(status_code=422, detail="Select at least one fastener product before activation")
 
@@ -1151,6 +1209,8 @@ async def create_supplier(
         "business_type": data.business_type,
         "gstin": gstin,
         "custom_products": custom_products,
+        "gps": gps,
+        "service_radius_km": data.service_radius_km,
         "activated_at": now if should_activate else None,
     }
         
@@ -1295,6 +1355,8 @@ async def update_supplier(
         
     user = await session.get(User, supplier.user_id)
     updates = data.model_dump(exclude_unset=True)
+    gps_update = updates.pop("gps", None) if "gps" in updates else None
+    radius_update = updates.pop("service_radius_km", None) if "service_radius_km" in updates else None
     if "contact_name" in updates and user:
         user.name = updates["contact_name"]
     if "is_active" in updates:
@@ -1324,12 +1386,28 @@ async def update_supplier(
         supplier.response_score = updates["response_score"]
     if updates.get("quote_quality_score") is not None:
         supplier.quote_quality_score = updates["quote_quality_score"]
+
+    if gps_update is not None:
+        cleaned_gps = _clean_gps(gps_update)
+        if not cleaned_gps:
+            raise HTTPException(status_code=422, detail="Pin a valid supplier shop location on the map")
+        supplier.metadata_json = {**(supplier.metadata_json or {}), "gps": cleaned_gps}
+    if radius_update is not None:
+        supplier.metadata_json = {**(supplier.metadata_json or {}), "service_radius_km": radius_update}
+    if updates.get("is_active") is True:
+        if not supplier.location or not supplier.location.strip():
+            raise HTTPException(status_code=422, detail="Enter the supplier's primary city before activation")
+        if not _clean_gps((supplier.metadata_json or {}).get("gps")):
+            raise HTTPException(status_code=422, detail="Pin the supplier's shop location on the map before activation")
+        if not supplier.products:
+            raise HTTPException(status_code=422, detail="Select at least one fastener product before activation")
         
     from sqlalchemy.orm.attributes import flag_modified
     flag_modified(supplier, "categories")
     flag_modified(supplier, "products")
     flag_modified(supplier, "materials")
     flag_modified(supplier, "cities_served")
+    flag_modified(supplier, "metadata_json")
     
     # Generate and update vector embedding for supplier
     try:
@@ -1385,6 +1463,8 @@ async def activate_supplier(
         raise HTTPException(status_code=404, detail="Supplier not found")
     if not supplier.location or not supplier.location.strip():
         raise HTTPException(status_code=422, detail="Enter the supplier's primary city before activation")
+    if not _clean_gps((supplier.metadata_json or {}).get("gps")):
+        raise HTTPException(status_code=422, detail="Pin the supplier's shop location on the map before activation")
     if not supplier.products:
         raise HTTPException(status_code=422, detail="Select at least one fastener product before activation")
     supplier.is_active = True
@@ -1417,6 +1497,12 @@ async def approve_supplier(
     supplier = await session.get(Supplier, str(id))
     if not supplier:
         raise HTTPException(status_code=404, detail="Supplier not found")
+    if not supplier.location or not supplier.location.strip():
+        raise HTTPException(status_code=422, detail="Enter the supplier's primary city before approval")
+    if not _clean_gps((supplier.metadata_json or {}).get("gps")):
+        raise HTTPException(status_code=422, detail="Pin the supplier's shop location on the map before approval")
+    if not supplier.products:
+        raise HTTPException(status_code=422, detail="Select at least one fastener product before approval")
         
     supplier.is_active = True
     supplier.metadata_json = {

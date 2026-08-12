@@ -881,7 +881,7 @@ def test_location_step_recovers_legacy_inquiry_without_product_key() -> None:
 
     assert inquiry.metadata_json["product_key"] is None
     assert conversation.metadata_json["awaiting_inquiry_location"] is True
-    assert "Please share a WhatsApp location" in result.response_location_request
+    assert "Share the current delivery location" in result.response_location_request
 
 
 def test_buyer_onboarding_location_rejects_text_and_skip() -> None:
