@@ -246,6 +246,8 @@ async def test_create_supplier(client) -> None:
         "contact_name": "Sanjay",
         "phone": "919900990099",
         "location": "Vatva",
+        "gps": {"latitude": 22.958, "longitude": 72.632, "accuracy": 12},
+        "service_radius_km": 35,
         "business_type": "stockist",
         "product_ids": ["plain-washers", "socket-head-screws"],
         "custom_products": ["Security screws"],
@@ -269,6 +271,8 @@ async def test_create_supplier(client) -> None:
     assert added_supplier.categories == ["fasteners"]
     assert added_supplier.metadata_json["business_type"] == "stockist"
     assert added_supplier.metadata_json["onboarding_status"] == "active"
+    assert added_supplier.metadata_json["gps"]["latitude"] == 22.958
+    assert added_supplier.metadata_json["service_radius_km"] == 35
     assert added_supplier.is_active is True
 
     invalid_payload = {**supplier_payload, "minimum_order_qty": "500 pcs"}
@@ -366,9 +370,10 @@ async def test_create_supplier_rejects_duplicate_phone(client) -> None:
         "/admin/api/suppliers/create",
         json={
             "phone": "+91 99009 90097",
-            "shop_name": "Duplicate Fasteners",
-            "location": "Ahmedabad",
-            "product_ids": ["hex-bolts"],
+                "shop_name": "Duplicate Fasteners",
+                "location": "Ahmedabad",
+                "gps": {"latitude": 23.0225, "longitude": 72.5714},
+                "product_ids": ["hex-bolts"],
             "action": "activate",
         },
     )
@@ -425,7 +430,10 @@ async def test_approve_supplier(client, mock_outbound_queue) -> None:
     mock_supplier = Supplier(
         id="11111111-1111-4111-8111-111111111111", user_id="user-s1", shop_name="Test Fasteners",
         location="Ahmedabad", categories=["fasteners"], products=["Hex bolts"], materials=[], cities_served=[],
-        is_active=False, metadata_json={"verification_status": "in_review"}
+        is_active=False, metadata_json={
+            "verification_status": "in_review",
+            "gps": {"latitude": 23.0225, "longitude": 72.5714},
+        }
     )
     mock_user = User(id="user-s1", phone="919222222222", role="unknown", is_active=False)
 
@@ -462,7 +470,10 @@ async def test_activate_supplier(client, mock_outbound_queue) -> None:
     mock_supplier = Supplier(
         id="22222222-2222-4222-8222-222222222222", user_id="user-s2", shop_name="Inactive Fasteners",
         location="Ahmedabad", categories=["fasteners"], products=["Hex bolts"], materials=[], cities_served=[],
-        is_active=False, metadata_json={"verification_status": "approved"}
+        is_active=False, metadata_json={
+            "verification_status": "approved",
+            "gps": {"latitude": 23.0225, "longitude": 72.5714},
+        }
     )
     mock_user = User(id="user-s2", phone="919333333333", is_active=False)
 

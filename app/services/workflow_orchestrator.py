@@ -898,7 +898,10 @@ class WorkflowOrchestrator:
             return WorkflowResult(handled=True, response_text=out_of_scope_message(scope.item or text))
         short_code = self._make_short_code(user.phone_e164, text)
         structured = dict(intake_plan.extraction.structured_json or {})
-        structured["location"] = structured.get("location") or buyer.location
+        current_location = message.get("location")
+        current_gps = current_location if self._gps_from_metadata(current_location) else None
+        if current_gps:
+            structured["location"] = self._location_label(current_gps)
         inquiry = Inquiry(
             buyer_id=buyer.id,
             raw_message=text,
@@ -915,7 +918,7 @@ class WorkflowOrchestrator:
                 "product_name": intake_plan.extraction.product_name,
                 "raw_intake_plan": intake_plan.model_dump(mode="json"),
                 "spec_prompt": build_spec_prompt(intake_plan.missing_spec_plan),
-                "gps": (buyer.metadata_json or {}).get("gps"),
+                "gps": current_gps,
                 "scope_status": scope.status,
                 "scope_reason": scope.reason,
             },
@@ -942,26 +945,15 @@ class WorkflowOrchestrator:
         # in-place pop/update operations can disappear after the transaction.
         metadata = dict(conversation.metadata_json or {})
 
-        # Reuse a previously saved buyer location for legacy inquiries. Location
-        # remains request-specific for new buyers, but returning buyers should not
-        # be asked for the same GPS point again.
-        saved_gps = (buyer.metadata_json or {}).get("gps")
-        if not inquiry.location and (buyer.location or saved_gps):
-            location_value = buyer.location or self._location_label(saved_gps)
-            inquiry.location = location_value
-            inquiry.structured_json = {**(inquiry.structured_json or {}), "location": location_value}
-            if saved_gps:
-                inquiry.metadata_json = {**(inquiry.metadata_json or {}), "gps": saved_gps}
-
         # Intercept if we are awaiting the inquiry location
         if metadata.get("awaiting_inquiry_location"):
             location_gps = message.get("location") if message else None
-            if not location_gps:
+            if not self._gps_from_metadata(location_gps):
                 return WorkflowResult(
                     handled=True,
                     response_location_request=(
-                        "Please share a WhatsApp location for this inquiry. Typed locations and Skip "
-                        "cannot be used for verified 50 km matching."
+                        "Share the current delivery location for this request. Tap attachment, choose "
+                        "Location, then send your current location. A typed area cannot be used for nearby matching."
                     )
                 )
 
@@ -969,6 +961,8 @@ class WorkflowOrchestrator:
             inquiry.location = loc_val
             inquiry.structured_json = {**(inquiry.structured_json or {}), "location": loc_val}
             inquiry.metadata_json = {**(inquiry.metadata_json or {}), "gps": location_gps}
+            buyer.location = loc_val
+            buyer.metadata_json = {**(buyer.metadata_json or {}), "gps": location_gps}
             metadata.pop("awaiting_inquiry_location", None)
             conversation.metadata_json = metadata
             return await self._advance_buyer_inquiry(session, conversation, inquiry)
@@ -1032,7 +1026,7 @@ class WorkflowOrchestrator:
         )
         structured.update({key: value for key, value in intake_plan.extraction.structured_json.items() if value not in (None, "", [], {})})
         inquiry.structured_json = structured
-        inquiry.location = structured.get("location") or buyer.location
+        inquiry.location = structured.get("location") or inquiry.location
         inquiry.urgency = structured.get("urgency") or inquiry.urgency
 
         product_key = (inquiry.metadata_json or {}).get("product_key") or intake_plan.extraction.product_key
@@ -1070,23 +1064,8 @@ class WorkflowOrchestrator:
             }
             return self._missing_spec_response_from_plan(missing_plan.question, missing_plan.next_label, missing_plan.options)
 
-        if not (structured.get("location") or inquiry.location):
-            inquiry.missing_fields = ["location"]
-            inquiry.status = InquiryStatus.missing_specs
-            conversation.current_state = InquiryStatus.missing_specs.value
-            conversation.metadata_json = {
-                "product_key": product_key,
-                "next_field": "location",
-                "next_label": "Delivery area",
-                "question": "Which city or area should suppliers serve for this request?",
-                "options": [],
-                "attempts": 0,
-            }
-            return self._missing_spec_response_from_plan(
-                "Which city or area should suppliers serve for this request?",
-                "Delivery area",
-                [],
-            )
+        if not self._gps_from_metadata((inquiry.metadata_json or {}).get("gps")):
+            return self._request_current_inquiry_location(conversation, inquiry, product_key)
 
         inquiry.status = InquiryStatus.ready_to_route
         conversation.current_state = InquiryStatus.ready_to_route.value
@@ -1143,28 +1122,39 @@ class WorkflowOrchestrator:
                 missing_plan.options,
             )
 
-        if not (structured.get("location") or inquiry.location):
-            inquiry.missing_fields = ["location"]
-            inquiry.status = InquiryStatus.missing_specs
-            conversation.current_state = InquiryStatus.missing_specs.value
-            conversation.metadata_json = {
-                "product_key": template.product_key,
-                "next_field": "location",
-                "next_label": "Delivery area",
-                "question": "Which city or area should suppliers serve for this request?",
-                "options": [],
-                "attempts": 0,
-            }
-            return self._missing_spec_response_from_plan(
-                "Which city or area should suppliers serve for this request?",
-                "Delivery area",
-                [],
-            )
+        if not self._gps_from_metadata((inquiry.metadata_json or {}).get("gps")):
+            return self._request_current_inquiry_location(conversation, inquiry, template.product_key)
 
         inquiry.status = InquiryStatus.ready_to_route
         conversation.current_state = InquiryStatus.ready_to_route.value
         conversation.metadata_json = {}
         return self._confirmation_response(conversation, inquiry)
+
+    def _request_current_inquiry_location(
+        self,
+        conversation: Conversation,
+        inquiry: Inquiry,
+        product_key: str | None,
+    ) -> WorkflowResult:
+        inquiry.missing_fields = ["location"]
+        inquiry.status = InquiryStatus.missing_specs
+        conversation.current_state = InquiryStatus.missing_specs.value
+        conversation.metadata_json = {
+            "product_key": product_key,
+            "next_field": "location",
+            "next_label": "Current delivery location",
+            "question": "Share the current delivery location for this request.",
+            "options": [],
+            "attempts": 0,
+            "awaiting_inquiry_location": True,
+        }
+        return WorkflowResult(
+            handled=True,
+            response_location_request=(
+                "Share the current delivery location for this request. Tap attachment, choose Location, "
+                "then send your current location. Yaar uses it only to find suppliers who can serve this area."
+            ),
+        )
 
     async def _edit_active_inquiry(
         self,
@@ -1261,6 +1251,9 @@ class WorkflowOrchestrator:
         if not locked_inquiry:
             return WorkflowResult(handled=True, response_text="This inquiry is no longer available.")
         inquiry = locked_inquiry
+        if not self._gps_from_metadata((inquiry.metadata_json or {}).get("gps")):
+            product_key = (inquiry.metadata_json or {}).get("product_key")
+            return self._request_current_inquiry_location(conversation, inquiry, product_key)
         if inquiry.expires_at is None:
             inquiry.expires_at = self._expiry_for(inquiry.urgency)
         existing_routes = (
@@ -1558,10 +1551,8 @@ class WorkflowOrchestrator:
             stmt = stmt.where(Supplier.user_id != buyer.user_id)
         
         if inquiry_vector:
-            # Sort by cosine distance.
+            # Semantic order is useful, but it must not exclude a nearby GPS match.
             stmt = stmt.order_by(Supplier.embedding.cosine_distance(inquiry_vector))
-            # Limit the candidate search space semantically to e.g. 15 suppliers
-            stmt = stmt.limit(15)
 
         rows = (await session.execute(stmt)).all()
         candidates: list[SupplierCandidate] = []
@@ -1573,8 +1564,15 @@ class WorkflowOrchestrator:
                 continue
             if await self._active_supplier_route_count(session, supplier.id) >= 3:
                 continue
+            distance_km = None
+            service_radius_km = self._service_radius_km(supplier)
             if inquiry and not await self._supplier_within_radius(session, inquiry, supplier):
                 continue
+            if inquiry:
+                inquiry_gps = self._gps_from_metadata((inquiry.metadata_json or {}).get("gps"))
+                supplier_gps = self._gps_from_metadata(supplier_metadata.get("gps"))
+                if inquiry_gps and supplier_gps:
+                    distance_km = self._distance_km(inquiry_gps, supplier_gps)
             candidates.append(
                 SupplierCandidate(
                     supplier_id=supplier.id,
@@ -1587,6 +1585,8 @@ class WorkflowOrchestrator:
                     materials=supplier.materials or ["all"],
                     cities_served=supplier.cities_served or [],
                     minimum_order_qty=supplier.minimum_order_qty,
+                    distance_km=distance_km,
+                    service_radius_km=service_radius_km,
                     response_score=supplier.response_score or 0.0,
                     quote_quality_score=supplier.quote_quality_score or 0.0,
                     conversion_score=supplier.conversion_score or 0.0,
@@ -1609,24 +1609,20 @@ class WorkflowOrchestrator:
         ).scalar_one()
 
     async def _supplier_within_radius(self, session: AsyncSession, inquiry: Inquiry, supplier: Supplier) -> bool:
-        # Route from the location attached to this inquiry, not an older buyer profile location.
-        buyer = await session.get(Buyer, inquiry.buyer_id)
+        # Both sides must have verified coordinates. Text addresses are display-only.
         inquiry_gps = self._gps_from_metadata((inquiry.metadata_json or {}).get("gps"))
-        buyer_gps = self._gps_from_metadata((buyer.metadata_json or {}).get("gps") if buyer else None)
-        source_gps = inquiry_gps or buyer_gps
         supplier_gps = self._gps_from_metadata((supplier.metadata_json or {}).get("gps"))
-        if not source_gps or not supplier_gps:
-            requested = str(inquiry.location or (inquiry.structured_json or {}).get("location") or "").lower()
-            coverage = " ".join([supplier.location or "", *(supplier.cities_served or [])]).lower()
-            requested_terms = {part for part in re.split(r"[^a-z0-9]+", requested) if len(part) >= 3}
-            coverage_terms = {part for part in re.split(r"[^a-z0-9]+", coverage) if len(part) >= 3}
-            return bool(requested_terms & coverage_terms)
+        if not inquiry_gps or not supplier_gps:
+            return False
+        radius_km = self._service_radius_km(supplier)
+        return self._distance_km(inquiry_gps, supplier_gps) <= radius_km
+
+    def _service_radius_km(self, supplier: Supplier) -> int:
         radius = (supplier.metadata_json or {}).get("service_radius_km", 50)
         try:
-            radius_km = max(1, min(500, int(radius)))
+            return max(1, min(500, int(radius)))
         except (TypeError, ValueError):
-            radius_km = 50
-        return self._distance_km(source_gps, supplier_gps) <= radius_km
+            return 50
 
     async def _find_supplier_route_for_reply(
         self,
@@ -2110,10 +2106,11 @@ class WorkflowOrchestrator:
             source_channel="whatsapp",
             idempotency_key=f"whatsapp:{message_id}",
         )
-        return self._confirmation_response(
+        conversation.active_inquiry_id = draft.id
+        return self._request_current_inquiry_location(
             conversation,
             draft,
-            "Previous details copied." if not idempotent else "This reorder draft is already open.",
+            (draft.metadata_json or {}).get("product_key"),
         )
 
     async def _buyer_inquiry_detail(
@@ -2622,9 +2619,13 @@ class WorkflowOrchestrator:
         if not value:
             return None
         try:
-            return float(value["latitude"]), float(value["longitude"])
+            latitude = float(value["latitude"])
+            longitude = float(value["longitude"])
         except (KeyError, TypeError, ValueError):
             return None
+        if abs(latitude) > 90 or abs(longitude) > 180:
+            return None
+        return latitude, longitude
 
     def _distance_km(self, start: tuple[float, float], end: tuple[float, float]) -> float:
         # Haversine distance is enough for supplier radius filtering.

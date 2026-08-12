@@ -59,6 +59,7 @@ class MobileActor(BaseModel):
 class CreateInquiryPayload(BaseModel):
     message: str = Field(min_length=3, max_length=4000)
     location: str | None = Field(default=None, max_length=180)
+    gps: dict[str, float | int | str] | None = None
     urgency: str | None = Field(default=None, max_length=80)
     auto_route: bool = False
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
@@ -116,6 +117,8 @@ class UpdateMobileProfilePayload(BaseModel):
 
 class ReorderInquiryPayload(BaseModel):
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
+    location: str = Field(min_length=2, max_length=180)
+    gps: dict[str, float | int | str]
 
 
 class SupportRequestPayload(BaseModel):
@@ -557,6 +560,26 @@ def _profile_dict(
         "retention_push_enabled": metadata.get("retention_push_enabled", True) if buyer else False,
         "urgent_leads_during_quiet_hours": metadata.get("urgent_leads_during_quiet_hours", False),
     }
+
+
+def _clean_gps(value: dict[str, float | int | str] | None) -> dict[str, float] | None:
+    if not value:
+        return None
+    try:
+        latitude = float(value["latitude"])
+        longitude = float(value["longitude"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if abs(latitude) > 90 or abs(longitude) > 180:
+        return None
+    gps: dict[str, float] = {"latitude": latitude, "longitude": longitude}
+    try:
+        accuracy = float(value.get("accuracy"))  # type: ignore[arg-type]
+        if accuracy >= 0:
+            gps["accuracy"] = accuracy
+    except (TypeError, ValueError):
+        pass
+    return gps
 
 
 async def _is_credit_system_enabled(session: AsyncSession) -> bool:
@@ -1182,6 +1205,12 @@ async def create_mobile_inquiry(
     _require_mobile_role(actor, "buyer")
     if looks_like_out_of_scope_request(payload.message):
         raise HTTPException(status_code=422, detail=out_of_scope_message(payload.message))
+    gps = _clean_gps(payload.gps)
+    if not gps:
+        raise HTTPException(
+            status_code=422,
+            detail="Share your current location so Yaar can match nearby suppliers for this request.",
+        )
     orchestrator = WorkflowOrchestrator()
     user = await _get_or_create_mobile_user(session, actor)
     buyer = await _ensure_buyer(session, user, actor)
@@ -1212,7 +1241,7 @@ async def create_mobile_inquiry(
     if scope.status != "in_scope":
         raise HTTPException(status_code=422, detail=out_of_scope_message(payload.message))
     structured = dict(intake_plan.extraction.structured_json or {})
-    structured["location"] = payload.location or structured.get("location") or buyer.location
+    structured["location"] = payload.location or structured.get("location") or "Shared map location"
     if payload.urgency:
         structured["urgency"] = payload.urgency
     missing_fields = (
@@ -1262,6 +1291,7 @@ async def create_mobile_inquiry(
             ),
             "source_channel": "app",
             "mobile_user_id": actor.user_id,
+            "gps": gps,
             "scope_status": scope.status,
             "scope_reason": scope.reason,
         },
@@ -1354,6 +1384,9 @@ async def reorder_mobile_inquiry(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     _user, buyer, source = await _owned_buyer_inquiry(session, actor, inquiry_id)
+    gps = _clean_gps(payload.gps)
+    if not gps:
+        raise HTTPException(status_code=422, detail="Share your current location before ordering again")
     reorder_key = payload.idempotency_key or f"app:{actor.user_id}:{source.id}:{uuid4().hex}"
     draft, idempotent = await create_reorder_draft(
         session,
@@ -1361,6 +1394,8 @@ async def reorder_mobile_inquiry(
         source,
         source_channel="app",
         idempotency_key=reorder_key,
+        location=payload.location.strip(),
+        gps=gps,
     )
     await session.commit()
     return {"inquiry": _inquiry_dict(draft), "idempotent": idempotent}
