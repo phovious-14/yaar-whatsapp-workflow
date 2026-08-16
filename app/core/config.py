@@ -98,6 +98,7 @@ class Settings(BaseSettings):
     whatsapp_window_queue: str = "whatsapp-window-queue"
     mobile_push_receipt_queue: str = "mobile-push-receipt-queue"
     mobile_push_queue: str = "mobile-push-queue"
+    expo_access_token: str = ""
     email_campaign_queue: str = "email-campaign-queue"
     cloud_tasks_oidc_service_account: str = ""
     gcp_oidc_allowed_service_accounts: str = ""

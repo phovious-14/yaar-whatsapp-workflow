@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from hashlib import sha1
 import json
+import math
 import re
 from typing import Literal
 from uuid import uuid4
@@ -37,7 +38,7 @@ from app.services.inquiry_scope import (
     validate_spec_value,
 )
 from app.services.workflow_orchestrator import QUOTEABLE_INQUIRY_STATUSES, OutboundMessage, WorkflowOrchestrator, WorkflowResult
-from app.services.mobile_push import MobilePushMessage, dispatch_mobile_pushes
+from app.services.mobile_push import MobilePushMessage, MobilePushService, dispatch_mobile_pushes, is_expo_push_token
 from app.services.mobile_retention import build_buyer_weekly_digest
 from app.services.outbox import deliver_pending_outbox, interaction_payload, queue_outbox_message
 from app.cloud.storage_service import CloudStorageService
@@ -570,6 +571,8 @@ def _clean_gps(value: dict[str, float | int | str] | None) -> dict[str, float] |
         longitude = float(value["longitude"])
     except (KeyError, TypeError, ValueError):
         return None
+    if not math.isfinite(latitude) or not math.isfinite(longitude):
+        return None
     if abs(latitude) > 90 or abs(longitude) > 180:
         return None
     gps: dict[str, float] = {"latitude": latitude, "longitude": longitude}
@@ -580,6 +583,13 @@ def _clean_gps(value: dict[str, float | int | str] | None) -> dict[str, float] |
     except (TypeError, ValueError):
         pass
     return gps
+
+
+def _remove_resolved_location_fields(fields: list[str], gps: dict[str, float] | None) -> list[str]:
+    if not gps:
+        return fields
+    location_fields = {"location", "delivery_location", "delivery_area", "current_location"}
+    return [field for field in fields if field.strip().lower() not in location_fields]
 
 
 async def _is_credit_system_enabled(session: AsyncSession) -> bool:
@@ -617,6 +627,9 @@ async def update_mobile_profile(
     buyer = await _ensure_buyer(session, user, actor) if actor.role in {"buyer", "both"} else None
     supplier = await _ensure_supplier(session, user, actor) if actor.role in {"supplier", "both"} else None
     updates = payload.model_dump(exclude_unset=True)
+    if "expo_push_token" in updates and updates["expo_push_token"] is not None:
+        if not is_expo_push_token(updates["expo_push_token"]):
+            raise HTTPException(status_code=422, detail="This device returned an invalid Expo notification token")
     if supplier:
         admin_managed_fields = {
             "name",
@@ -673,6 +686,8 @@ async def update_mobile_profile(
         }:
             if key in updates:
                 metadata[key] = updates[key]
+        if "expo_push_token" in updates:
+            metadata["expo_push_token_updated_at"] = datetime.now(UTC).isoformat()
         profile.metadata_json = metadata
 
     credit_system_enabled = await _is_credit_system_enabled(session)
@@ -685,6 +700,36 @@ async def update_mobile_profile(
             credit_system_enabled=credit_system_enabled,
         )
     }
+
+
+@router.post("/me/push/test")
+async def test_mobile_push_notification(
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    try:
+        result = await MobilePushService().send_to_phone(
+            session,
+            MobilePushMessage(
+                to_phone=user.phone,
+                title="Yaar notifications are ready",
+                body="You will receive sourcing updates on this device.",
+                data={"event": "push_test", "persona": actor.role},
+                priority="normal",
+                bypass_quiet_hours=True,
+            ),
+        )
+    except Exception as exc:
+        logger.exception("mobile_push_test_failed", user_id=user.id)
+        raise HTTPException(status_code=502, detail="Expo could not send the test notification. Check push credentials and try again.") from exc
+    await session.commit()
+    if not result:
+        raise HTTPException(status_code=409, detail="No valid notification token is registered for this device")
+    if result.get("status") == "error":
+        error_code = (result.get("details") or {}).get("error") or "Expo delivery error"
+        raise HTTPException(status_code=502, detail=f"Notification test failed: {error_code}")
+    return {"status": "sent", "ticket_id": result.get("id")}
 
 
 @router.post("/support-requests", status_code=201)
@@ -1257,6 +1302,9 @@ async def create_mobile_inquiry(
             if not value
         ]
     )
+    # GPS is captured before extraction, so the AI plan must not ask for the
+    # same delivery location again just because it was absent from raw text.
+    missing_fields = _remove_resolved_location_fields(missing_fields, gps)
     if not structured.get("location") and "location" not in missing_fields:
         missing_fields.append("location")
 

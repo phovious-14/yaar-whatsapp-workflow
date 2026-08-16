@@ -33,6 +33,22 @@ class MobilePushMessage:
     bypass_quiet_hours: bool = False
 
 
+def is_expo_push_token(value: object) -> bool:
+    token = str(value or "").strip()
+    return (
+        (token.startswith("ExpoPushToken[") or token.startswith("ExponentPushToken["))
+        and token.endswith("]")
+        and 20 <= len(token) <= 512
+    )
+
+
+def _expo_headers() -> dict[str, str]:
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if settings.expo_access_token:
+        headers["Authorization"] = f"Bearer {settings.expo_access_token}"
+    return headers
+
+
 def _parse_clock(value: str, fallback: time) -> time:
     try:
         hour, minute = value.split(":", 1)
@@ -127,7 +143,7 @@ class MobilePushService:
         profile = await _push_profile(session, user)
         metadata = dict(profile.metadata_json or {}) if profile else {}
         token = metadata.get("expo_push_token")
-        if not token:
+        if not is_expo_push_token(token):
             return None
         if not retention_push_allowed(metadata, message.category):
             return None
@@ -170,12 +186,18 @@ class MobilePushService:
             "data": message.data,
         }
         async with httpx.AsyncClient(timeout=15) as client:
-            response = await client.post(EXPO_PUSH_URL, json=payload)
+            response = await client.post(EXPO_PUSH_URL, json=payload, headers=_expo_headers())
             response.raise_for_status()
             result = response.json()
         ticket = result.get("data") or {}
         if ticket.get("status") == "error":
             await self._handle_terminal_error(profile, ticket)
+            latest_metadata = dict(profile.metadata_json or {}) if profile else metadata
+            latest_metadata["mobile_push_last_status"] = "ticket_error"
+            latest_metadata["mobile_push_last_error"] = (ticket.get("details") or {}).get("error") or ticket.get("message")
+            latest_metadata["mobile_push_last_checked_at"] = datetime.now(UTC).isoformat()
+            if profile:
+                profile.metadata_json = latest_metadata
             logger.warning("mobile_push_ticket_error", user_id=user.id, ticket=ticket)
             return ticket
         receipt_id = ticket.get("id")
@@ -193,6 +215,9 @@ class MobilePushService:
             metadata["mobile_retention_sent_at"] = history
             if message.category == "digest":
                 metadata["last_weekly_digest_at"] = datetime.now(UTC).isoformat()
+        metadata["mobile_push_last_status"] = "ticket_created"
+        metadata["mobile_push_last_error"] = None
+        metadata["mobile_push_last_checked_at"] = datetime.now(UTC).isoformat()
         if profile:
             profile.metadata_json = metadata
         logger.info("mobile_push_ticket_created", user_id=user.id, receipt_id=receipt_id)
@@ -205,7 +230,11 @@ class MobilePushService:
         user_id: str,
     ) -> dict | None:
         async with httpx.AsyncClient(timeout=15) as client:
-            response = await client.post(EXPO_RECEIPTS_URL, json={"ids": [receipt_id]})
+            response = await client.post(
+                EXPO_RECEIPTS_URL,
+                json={"ids": [receipt_id]},
+                headers=_expo_headers(),
+            )
             response.raise_for_status()
             result = response.json()
         receipt = (result.get("data") or {}).get(receipt_id)
@@ -216,6 +245,14 @@ class MobilePushService:
             profile = await _push_profile(session, user) if user else None
             await self._handle_terminal_error(profile, receipt)
             logger.warning("mobile_push_receipt_error", user_id=user_id, receipt=receipt)
+        user = await session.get(User, user_id)
+        profile = await _push_profile(session, user) if user else None
+        if profile:
+            metadata = dict(profile.metadata_json or {})
+            metadata["mobile_push_last_status"] = f"receipt_{receipt.get('status') or 'unknown'}"
+            metadata["mobile_push_last_error"] = (receipt.get("details") or {}).get("error") if receipt.get("status") == "error" else None
+            metadata["mobile_push_last_checked_at"] = datetime.now(UTC).isoformat()
+            profile.metadata_json = metadata
         return receipt
 
     async def _handle_terminal_error(self, profile: Buyer | Supplier | None, result: dict) -> None:
