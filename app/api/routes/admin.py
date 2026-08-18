@@ -43,6 +43,7 @@ from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRo
 from app.models.support_request import SupportRequest, SupportRequestStatus
 from app.models.support_message import SupportMessage, SupportMessageSender
 from app.models.audit import AuditLog
+from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.services.mobile_push import MobilePushMessage, dispatch_mobile_pushes
 from app.services.fastener_catalog import (
     BUSINESS_TYPES,
@@ -52,6 +53,7 @@ from app.services.fastener_catalog import (
 from app.services.inquiry_policy import ROUTABLE_INQUIRY_STATUSES, TERMINAL_INQUIRY_STATUSES, mark_scope_metadata, routing_block_reason
 from app.services.inquiry_scope import validate_spec_value
 from app.services.outbox import deliver_pending_outbox, interaction_payload, queue_outbox_message
+from app.services.whatsapp_routing_registry import whatsapp_routing_registry
 from app.schemas.interaction import ListRow, OutboundInteraction
 from app.agentic.inquiry_extractor import InquiryExtractorAgent, InquiryExtractionInput
 from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatchInput
@@ -176,6 +178,87 @@ class UpdateSupplierPayload(BaseModel):
     notes: str | None = Field(default=None, max_length=4000)
     response_score: float | None = Field(default=None, ge=0, le=100)
     quote_quality_score: float | None = Field(default=None, ge=0, le=100)
+
+
+class CreateWhatsAppRoutingRulePayload(BaseModel):
+    country_code: str = Field(default="91", min_length=1, max_length=5)
+    national_number: str = Field(min_length=6, max_length=20)
+    label: str | None = Field(default=None, max_length=120)
+    notes: str | None = Field(default=None, max_length=1000)
+    expires_at: datetime | None = None
+
+
+class BulkWhatsAppRoutingRulesPayload(BaseModel):
+    country_code: str = Field(default="91", min_length=1, max_length=5)
+    numbers: list[str] = Field(min_length=1, max_length=100)
+    label: str | None = Field(default=None, max_length=120)
+    expires_at: datetime | None = None
+
+
+class UpdateWhatsAppRoutingRulePayload(BaseModel):
+    label: str | None = Field(default=None, max_length=120)
+    notes: str | None = Field(default=None, max_length=1000)
+    enabled: bool | None = None
+    expires_at: datetime | None = None
+    clear_expiry: bool = False
+
+
+class CheckWhatsAppRoutingPayload(BaseModel):
+    country_code: str = Field(default="91", min_length=1, max_length=5)
+    national_number: str = Field(min_length=6, max_length=20)
+
+
+def _require_production_routing_environment() -> None:
+    if settings.app_env != "production":
+        raise HTTPException(
+            status_code=409,
+            detail="WhatsApp test routing is controlled by the production ingress",
+        )
+
+
+def _routing_phone_parts(country_code: str, national_number: str) -> tuple[str, str, str]:
+    country_digits = "".join(character for character in country_code if character.isdigit())
+    national_digits = "".join(character for character in national_number if character.isdigit())
+    if national_digits.startswith("0"):
+        national_digits = national_digits[1:]
+    if not 1 <= len(country_digits) <= 4 or not 6 <= len(national_digits) <= 14:
+        raise HTTPException(status_code=422, detail="Enter a valid country code and WhatsApp number")
+    try:
+        phone_e164 = normalize_phone(f"{country_digits}{national_digits}", country_digits)
+    except PhoneNormalizationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return country_digits, national_digits, phone_e164
+
+
+def _validated_expiry(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        raise HTTPException(status_code=422, detail="Expiry must include a timezone")
+    normalized = value.astimezone(UTC)
+    if normalized <= datetime.now(UTC):
+        raise HTTPException(status_code=422, detail="Expiry must be in the future")
+    return normalized
+
+
+def _routing_rule_dict(rule: WhatsAppRoutingRule) -> dict:
+    now = datetime.now(UTC)
+    expired = bool(rule.expires_at and rule.expires_at <= now)
+    return {
+        "id": rule.id,
+        "country_code": rule.country_code,
+        "national_number": rule.national_number,
+        "phone_e164": rule.phone_e164,
+        "target_environment": rule.target_environment,
+        "label": rule.label,
+        "notes": rule.notes,
+        "enabled": rule.enabled,
+        "expired": expired,
+        "effective": rule.enabled and not expired and rule.deleted_at is None,
+        "expires_at": rule.expires_at.isoformat() if rule.expires_at else None,
+        "created_at": rule.created_at.isoformat() if rule.created_at else None,
+        "updated_at": rule.updated_at.isoformat() if rule.updated_at else None,
+    }
 
 # Custom secure signature methods for session cookies without external itsdangerous dependency
 def sign_data(data: str, secret: str) -> str:
@@ -1875,6 +1958,207 @@ async def activate_buyer(
         )
     await session.commit()
     return {"status": "success"}
+
+
+async def _upsert_whatsapp_routing_rule(
+    session: AsyncSession,
+    *,
+    country_code: str,
+    national_number: str,
+    label: str | None,
+    notes: str | None,
+    expires_at: datetime | None,
+) -> tuple[WhatsAppRoutingRule, bool]:
+    country_code, national_number, phone_e164 = _routing_phone_parts(country_code, national_number)
+    expiry = _validated_expiry(expires_at)
+    rule = (
+        await session.execute(
+            select(WhatsAppRoutingRule).where(WhatsAppRoutingRule.phone_e164 == phone_e164)
+        )
+    ).scalar_one_or_none()
+    created = rule is None
+    if rule is None:
+        rule = WhatsAppRoutingRule(
+            country_code=country_code,
+            national_number=national_number,
+            phone_e164=phone_e164,
+            target_environment="staging",
+            label=label.strip() if label else None,
+            notes=notes.strip() if notes else None,
+            enabled=True,
+            expires_at=expiry,
+            created_by=settings.admin_username,
+            updated_by=settings.admin_username,
+        )
+        session.add(rule)
+    else:
+        rule.country_code = country_code
+        rule.national_number = national_number
+        rule.target_environment = "staging"
+        rule.label = label.strip() if label else rule.label
+        rule.notes = notes.strip() if notes else rule.notes
+        rule.enabled = True
+        rule.expires_at = expiry
+        rule.deleted_at = None
+        rule.updated_by = settings.admin_username
+    await session.flush()
+    _audit_admin(
+        session,
+        "whatsapp_routing_rule_created" if created else "whatsapp_routing_rule_reactivated",
+        "whatsapp_routing_rule",
+        rule.id,
+        {"phone_e164": phone_e164, "target_environment": "staging"},
+    )
+    return rule, created
+
+
+@router.get("/admin/api/settings/whatsapp-routing")
+async def get_whatsapp_routing_rules(
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    _require_production_routing_environment()
+    rules = (
+        await session.execute(
+            select(WhatsAppRoutingRule)
+            .where(WhatsAppRoutingRule.deleted_at.is_(None))
+            .order_by(WhatsAppRoutingRule.enabled.desc(), WhatsAppRoutingRule.updated_at.desc())
+        )
+    ).scalars().all()
+    items = [_routing_rule_dict(rule) for rule in rules]
+    return {
+        "source_environment": "production",
+        "target_environment": "staging",
+        "staging_webhook_configured": bool(settings.staging_webhook_url),
+        "cache_ttl_seconds": whatsapp_routing_registry.ttl_seconds,
+        "active_count": sum(1 for item in items if item["effective"]),
+        "items": items,
+    }
+
+
+@router.post("/admin/api/settings/whatsapp-routing/numbers", status_code=201)
+async def create_whatsapp_routing_rule(
+    data: CreateWhatsAppRoutingRulePayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    _require_production_routing_environment()
+    rule, created = await _upsert_whatsapp_routing_rule(
+        session,
+        country_code=data.country_code,
+        national_number=data.national_number,
+        label=data.label,
+        notes=data.notes,
+        expires_at=data.expires_at,
+    )
+    await session.commit()
+    whatsapp_routing_registry.invalidate()
+    return {"status": "created" if created else "reactivated", "rule": _routing_rule_dict(rule)}
+
+
+@router.post("/admin/api/settings/whatsapp-routing/bulk", status_code=201)
+async def bulk_create_whatsapp_routing_rules(
+    data: BulkWhatsAppRoutingRulesPayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    _require_production_routing_environment()
+    results: list[dict] = []
+    seen: set[str] = set()
+    for raw_number in data.numbers:
+        country_code, national_number, phone_e164 = _routing_phone_parts(data.country_code, raw_number)
+        if phone_e164 in seen:
+            continue
+        seen.add(phone_e164)
+        rule, created = await _upsert_whatsapp_routing_rule(
+            session,
+            country_code=country_code,
+            national_number=national_number,
+            label=data.label,
+            notes=None,
+            expires_at=data.expires_at,
+        )
+        results.append({"status": "created" if created else "reactivated", "rule": _routing_rule_dict(rule)})
+    await session.commit()
+    whatsapp_routing_registry.invalidate()
+    return {"count": len(results), "items": results}
+
+
+@router.patch("/admin/api/settings/whatsapp-routing/numbers/{rule_id}")
+async def update_whatsapp_routing_rule(
+    rule_id: str,
+    data: UpdateWhatsAppRoutingRulePayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    _require_production_routing_environment()
+    rule = await session.get(WhatsAppRoutingRule, rule_id)
+    if not rule or rule.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Routing number not found")
+    before = _routing_rule_dict(rule)
+    fields = data.model_fields_set
+    if "label" in fields:
+        rule.label = data.label.strip() if data.label else None
+    if "notes" in fields:
+        rule.notes = data.notes.strip() if data.notes else None
+    if data.enabled is not None:
+        rule.enabled = data.enabled
+    if data.clear_expiry:
+        rule.expires_at = None
+    elif "expires_at" in fields:
+        rule.expires_at = _validated_expiry(data.expires_at)
+    rule.updated_by = settings.admin_username
+    _audit_admin(
+        session,
+        "whatsapp_routing_rule_updated",
+        "whatsapp_routing_rule",
+        rule.id,
+        {"before": before, "after": _routing_rule_dict(rule)},
+    )
+    await session.commit()
+    whatsapp_routing_registry.invalidate()
+    return {"status": "success", "rule": _routing_rule_dict(rule)}
+
+
+@router.delete("/admin/api/settings/whatsapp-routing/numbers/{rule_id}")
+async def delete_whatsapp_routing_rule(
+    rule_id: str,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    _require_production_routing_environment()
+    rule = await session.get(WhatsAppRoutingRule, rule_id)
+    if not rule or rule.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Routing number not found")
+    rule.enabled = False
+    rule.deleted_at = datetime.now(UTC)
+    rule.updated_by = settings.admin_username
+    _audit_admin(
+        session,
+        "whatsapp_routing_rule_removed",
+        "whatsapp_routing_rule",
+        rule.id,
+        {"phone_e164": rule.phone_e164},
+    )
+    await session.commit()
+    whatsapp_routing_registry.invalidate()
+    return {"status": "removed", "id": rule.id}
+
+
+@router.post("/admin/api/settings/whatsapp-routing/check")
+async def check_whatsapp_routing_rule(
+    data: CheckWhatsAppRoutingPayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    _require_production_routing_environment()
+    _country_code, _national_number, phone_e164 = _routing_phone_parts(
+        data.country_code,
+        data.national_number,
+    )
+    active_numbers = await whatsapp_routing_registry.active_numbers(session)
+    target = "staging" if phone_e164 in active_numbers else "production"
+    return {"phone_e164": phone_e164, "target_environment": target}
 
 
 @router.get("/admin/api/settings/credit-system")

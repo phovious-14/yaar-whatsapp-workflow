@@ -23,6 +23,7 @@ from app.services.outbox import deliver_pending_outbox, queue_workflow_responses
 from app.services.mobile_push import dispatch_mobile_pushes
 from app.services.workflow_orchestrator import WorkflowOrchestrator
 from app.cloud.cloud_tasks_service import CloudTasksService
+from app.services.whatsapp_routing_registry import whatsapp_routing_registry
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
@@ -42,17 +43,6 @@ def _decode_pubsub_envelope(envelope: dict) -> dict:
     if not isinstance(decoded, dict):
         raise HTTPException(status_code=400, detail="Pub/Sub message must be an object")
     return decoded
-
-
-def _is_staging_phone(phone: str | None) -> bool:
-    if not phone:
-        return False
-    staging_numbers = {
-        value.strip().lstrip("+")
-        for value in settings.staging_test_numbers.split(",")
-        if value.strip()
-    }
-    return phone.strip().lstrip("+") in staging_numbers
 
 
 async def _message_already_processed(session: AsyncSession, message: dict) -> bool:
@@ -111,7 +101,10 @@ async def handle_inbound_push(
 
     # Defense in depth: stale subscriptions, retries, or manual publishes must
     # never let a staging test phone mutate the production database.
-    if settings.app_env == "production" and _is_staging_phone(message.get("from_phone")):
+    if (
+        settings.app_env == "production"
+        and await whatsapp_routing_registry.is_staging_phone(session, message.get("from_phone"))
+    ):
         logger.warning(
             "pubsub_skip_staging_message",
             provider_message_id=message.get("provider_message_id"),

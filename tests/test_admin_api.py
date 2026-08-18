@@ -742,3 +742,48 @@ async def test_admin_update_credit_system_setting(client) -> None:
     mock_session.commit.assert_called_once()
     
     client.app.dependency_overrides.clear()
+
+
+def test_whatsapp_routing_settings_are_production_only(client) -> None:
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password},
+    )
+
+    with patch("app.api.routes.admin.settings.app_env", "staging"):
+        res = client.get("/admin/api/settings/whatsapp-routing")
+
+    assert res.status_code == 409
+    assert "production ingress" in res.json()["detail"]
+
+
+def test_admin_lists_whatsapp_routing_rules(client) -> None:
+    from app.core.database import get_session
+    from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
+
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password},
+    )
+    rule = WhatsAppRoutingRule(
+        id="4e59c0c9-e65c-4ad4-8465-2634b0c42f39",
+        country_code="91",
+        national_number="9876543210",
+        phone_e164="919876543210",
+        target_environment="staging",
+        label="Android QA",
+        enabled=True,
+    )
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = [rule]
+    session = AsyncMock()
+    session.execute.return_value = result
+    client.app.dependency_overrides[get_session] = lambda: session
+
+    with patch("app.api.routes.admin.settings.app_env", "production"):
+        res = client.get("/admin/api/settings/whatsapp-routing")
+
+    assert res.status_code == 200
+    assert res.json()["active_count"] == 1
+    assert res.json()["items"][0]["phone_e164"] == "919876543210"
+    client.app.dependency_overrides.clear()

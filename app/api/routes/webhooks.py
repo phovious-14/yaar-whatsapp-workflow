@@ -1,4 +1,5 @@
 import copy
+import copy
 import hashlib
 import hmac
 import json
@@ -8,7 +9,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
-import json
 
 from app.core.config import settings
 from app.core.database import get_session
@@ -16,26 +16,16 @@ from app.core.queue import inbound_queue
 from app.core.security import verify_meta_signature
 from app.models.message_log import MessageLog
 from app.services.webhook_parser import parse_status_updates, parse_whatsapp_messages
+from app.services.whatsapp_routing_registry import (
+    RoutingRegistryUnavailable,
+    whatsapp_routing_registry,
+)
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
 
 
-def _staging_test_numbers() -> set[str]:
-    return {
-        value.strip().lstrip("+")
-        for value in settings.staging_test_numbers.split(",")
-        if value.strip()
-    }
-
-
-def _is_staging_phone(phone: str | None) -> bool:
-    if not phone:
-        return False
-    return phone.strip().lstrip("+") in _staging_test_numbers()
-
-
-def _filter_payload_for_staging(payload: dict, staging: bool) -> dict:
+def _filter_payload_for_staging(payload: dict, staging: bool, staging_numbers: set[str]) -> dict:
     """Keep only message/status events for one environment."""
     filtered = copy.deepcopy(payload)
     entries = []
@@ -47,11 +37,11 @@ def _filter_payload_for_staging(payload: dict, staging: bool) -> dict:
             statuses = value.get("statuses", [])
             selected_messages = [
                 message for message in messages
-                if _is_staging_phone(message.get("from")) == staging
+                if (str(message.get("from") or "").strip().lstrip("+") in staging_numbers) == staging
             ]
             selected_statuses = [
                 status for status in statuses
-                if _is_staging_phone(status.get("recipient_id")) == staging
+                if (str(status.get("recipient_id") or "").strip().lstrip("+") in staging_numbers) == staging
             ]
             if not selected_messages and not selected_statuses:
                 continue
@@ -134,10 +124,14 @@ async def receive_whatsapp_webhook(
     # Production is the single Meta callback. Route the allowlisted test phones
     # to staging before publishing any production workflow events.
     if settings.app_env == "production" and settings.staging_webhook_url:
-        staging_payload = _filter_payload_for_staging(payload, staging=True)
+        try:
+            staging_numbers = await whatsapp_routing_registry.active_numbers(session)
+        except RoutingRegistryUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        staging_payload = _filter_payload_for_staging(payload, staging=True, staging_numbers=staging_numbers)
         if _payload_has_events(staging_payload):
             await _forward_to_staging(staging_payload)
-            payload = _filter_payload_for_staging(payload, staging=False)
+            payload = _filter_payload_for_staging(payload, staging=False, staging_numbers=staging_numbers)
 
     messages = parse_whatsapp_messages(payload)
     statuses = parse_status_updates(payload)

@@ -161,7 +161,6 @@ def test_pubsub_duplicate_message_drains_outbox(client) -> None:
 
 
 @patch("app.api.routes.pubsub_handlers.settings.app_env", "production")
-@patch("app.api.routes.pubsub_handlers.settings.staging_test_numbers", "919974628189")
 def test_production_pubsub_skips_staging_phone(client) -> None:
     message = {
         "provider_message_id": "staging-msg-1",
@@ -172,7 +171,13 @@ def test_production_pubsub_skips_staging_phone(client) -> None:
     session = AsyncMock()
     client.app.dependency_overrides[get_session] = lambda: session
 
-    with patch("app.api.routes.pubsub_handlers.WorkflowOrchestrator") as orchestrator:
+    with (
+        patch("app.api.routes.pubsub_handlers.WorkflowOrchestrator") as orchestrator,
+        patch(
+            "app.api.routes.pubsub_handlers.whatsapp_routing_registry.is_staging_phone",
+            AsyncMock(return_value=True),
+        ),
+    ):
         response = client.post("/pubsub/inbound-message", json=_envelope(message))
 
     assert response.status_code == 200

@@ -343,6 +343,21 @@ def _quote_dict(quote: Quote, supplier: Supplier | None = None) -> dict:
     }
 
 
+def _shared_contact_dict(
+    role: Literal["buyer", "supplier"],
+    user: User | None,
+    business_name: str | None = None,
+) -> dict | None:
+    if not user or not user.phone_e164:
+        return None
+    return {
+        "role": role,
+        "name": user.display_name or None,
+        "business_name": business_name,
+        "phone": user.phone_e164,
+    }
+
+
 def _spec_prompt_dict(plan, fallback_fields: list[str] | None = None) -> dict | None:
     prompt = build_spec_prompt(plan)
     if prompt:
@@ -962,11 +977,28 @@ async def mobile_buyer_request_detail(
             .order_by(Quote.price.asc().nulls_last(), Quote.created_at.asc())
         )
     ).all()
+    metadata = dict(inquiry.metadata_json or {})
+    confirmed_supplier_id = metadata.get("confirmed_supplier_id") or metadata.get("selected_supplier_id")
+    confirmed_supplier = next(
+        (supplier for _quote, supplier in quote_rows if supplier.id == confirmed_supplier_id),
+        None,
+    )
+    confirmed_supplier_user = (
+        await session.get(User, confirmed_supplier.user_id)
+        if inquiry.status == InquiryStatus.supplier_selected and confirmed_supplier
+        else None
+    )
+    shared_contact = _shared_contact_dict(
+        "supplier",
+        confirmed_supplier_user,
+        confirmed_supplier.shop_name if confirmed_supplier else None,
+    )
     await session.commit()
     return {
         "request": {
             **_inquiry_dict(inquiry, len(quote_rows)),
             "attachments": await _inquiry_attachments(session, inquiry.id),
+            "shared_contact": shared_contact,
         },
         "quotes": [_quote_dict(quote, supplier) for quote, supplier in quote_rows],
     }
@@ -1168,6 +1200,26 @@ async def mobile_supplier_lead_detail(
             )
         )
     ).scalar_one_or_none()
+    metadata = dict(inquiry.metadata_json or {})
+    is_winning_supplier = (
+        inquiry.status == InquiryStatus.supplier_selected
+        and (metadata.get("confirmed_supplier_id") or metadata.get("selected_supplier_id")) == supplier.id
+    )
+    buyer_row = None
+    if is_winning_supplier:
+        buyer_row = (
+            await session.execute(
+                select(Buyer, User)
+                .join(User, User.id == Buyer.user_id)
+                .where(Buyer.id == inquiry.buyer_id)
+            )
+        ).first()
+    buyer, buyer_user = buyer_row if buyer_row else (None, None)
+    shared_contact = _shared_contact_dict(
+        "buyer",
+        buyer_user,
+        buyer.business_name if buyer else None,
+    )
     await session.commit()
     return {
         "lead": {
@@ -1180,6 +1232,7 @@ async def mobile_supplier_lead_detail(
                 supplier_id=supplier.id,
             ),
             "attachments": await _inquiry_attachments(session, inquiry.id),
+            "shared_contact": shared_contact,
         },
         "quote": _quote_dict(quote, supplier) if quote else None,
     }
@@ -1721,8 +1774,16 @@ async def confirm_mobile_quote(
     selected_quote_id = metadata.get("selected_quote_id") or metadata.get("confirmed_quote_id")
     if inquiry.status == InquiryStatus.supplier_selected:
         if selected_quote_id == quote.id:
+            supplier_user = await session.get(User, supplier.user_id)
             await deliver_pending_outbox(session, source_id)
-            return {"inquiry": _inquiry_dict(inquiry), "quote": _quote_dict(quote, supplier), "idempotent": True}
+            return {
+                "inquiry": {
+                    **_inquiry_dict(inquiry),
+                    "shared_contact": _shared_contact_dict("supplier", supplier_user, supplier.shop_name),
+                },
+                "quote": _quote_dict(quote, supplier),
+                "idempotent": True,
+            }
         raise HTTPException(status_code=409, detail="Another supplier is already confirmed for this inquiry")
     if inquiry.status not in {InquiryStatus.buyer_reviewing, InquiryStatus.quotes_ready}:
         raise HTTPException(status_code=409, detail="This inquiry is no longer in review")
@@ -1731,10 +1792,17 @@ async def confirm_mobile_quote(
     if inquiry.status != InquiryStatus.supplier_selected:
         await session.rollback()
         raise HTTPException(status_code=409, detail=workflow.response_text or "Could not confirm this quote")
+    supplier_user = await session.get(User, supplier.user_id)
     await _queue_workflow_outbound(session, workflow, source_id)
     await session.commit()
     await _deliver_mobile_workflow(session, source_id, workflow.mobile_push_messages)
-    return {"inquiry": _inquiry_dict(inquiry), "quote": _quote_dict(quote, supplier)}
+    return {
+        "inquiry": {
+            **_inquiry_dict(inquiry),
+            "shared_contact": _shared_contact_dict("supplier", supplier_user, supplier.shop_name),
+        },
+        "quote": _quote_dict(quote, supplier),
+    }
 
 
 @router.post("/routes/{route_id}/decline")

@@ -54,8 +54,7 @@ class Settings(BaseSettings):
     whatsapp_activity_template_name: str = "yaar_activity_update"
     whatsapp_activity_template_language: str = "en_US"
     whatsapp_window_reminder_minutes: int = 1380
-    # Comma-separated E.164 numbers reserved for staging traffic at the webhook router.
-    staging_test_numbers: str = ""
+    # Production ingress forwards database-managed test identities to this URL.
     staging_webhook_url: str = ""
 
     # PayU merchant credentials and settings.

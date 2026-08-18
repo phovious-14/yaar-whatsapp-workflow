@@ -1,6 +1,5 @@
 from app.services.webhook_parser import parse_whatsapp_messages, parse_status_updates
 from app.api.routes.webhooks import _filter_payload_for_staging
-from app.core.config import settings
 
 
 def test_parse_whatsapp_messages() -> None:
@@ -51,8 +50,7 @@ def test_parse_whatsapp_messages_removes_leading_plus() -> None:
     assert message["display_name"] == "Buyer"
 
 
-def test_staging_payload_filter_separates_test_numbers(monkeypatch) -> None:
-    monkeypatch.setattr(settings, "staging_test_numbers", "919974628189")
+def test_staging_payload_filter_separates_test_numbers() -> None:
     payload = {
         "entry": [{
             "changes": [{
@@ -70,8 +68,9 @@ def test_staging_payload_filter_separates_test_numbers(monkeypatch) -> None:
         }]
     }
 
-    staging = _filter_payload_for_staging(payload, staging=True)
-    production = _filter_payload_for_staging(payload, staging=False)
+    staging_numbers = {"919974628189"}
+    staging = _filter_payload_for_staging(payload, staging=True, staging_numbers=staging_numbers)
+    production = _filter_payload_for_staging(payload, staging=False, staging_numbers=staging_numbers)
 
     assert staging["entry"][0]["changes"][0]["value"]["messages"] == [
         {"id": "stage", "from": "919974628189"}
