@@ -9,9 +9,11 @@ from app.api.routes.mobile import (
     MobileActor,
     SupportRequestPayload,
     UpdateMobileProfilePayload,
+    _remove_resolved_location_fields,
     _profile_dict,
     create_mobile_support_request,
     create_mobile_inquiry,
+    test_mobile_push_notification as send_mobile_push_test,
     update_mobile_profile,
 )
 from app.models.message_log import MessageDirection, MessageProviderStatus
@@ -112,3 +114,31 @@ def test_mobile_rejects_consumer_goods_before_ai_spec_extraction() -> None:
     assert error.value.status_code == 422
     assert "fasteners and industrial hardware" in error.value.detail
     session.add.assert_not_called()
+
+
+def test_mobile_gps_prevents_duplicate_location_question() -> None:
+    fields = ["size", "delivery_location", "quantity"]
+
+    assert _remove_resolved_location_fields(
+        fields,
+        {"latitude": 23.0225, "longitude": 72.5714},
+    ) == ["size", "quantity"]
+    assert _remove_resolved_location_fields(fields, None) == fields
+
+
+def test_mobile_push_test_uses_registered_actor_phone() -> None:
+    session = AsyncMock()
+    user = User(id="user-1", phone="919999999999", name="Buyer", role=UserRole.buyer)
+    actor = MobileActor(user_id=user.id, role="buyer", phone=user.phone)
+    ticket = {"status": "ok", "id": "expo-ticket-1"}
+
+    with (
+        patch("app.api.routes.mobile._get_or_create_mobile_user", AsyncMock(return_value=user)),
+        patch("app.api.routes.mobile.MobilePushService.send_to_phone", AsyncMock(return_value=ticket)) as send,
+    ):
+        response = asyncio.run(send_mobile_push_test(actor, session))
+
+    assert response == {"status": "sent", "ticket_id": "expo-ticket-1"}
+    assert send.await_args.args[1].to_phone == "919999999999"
+    assert send.await_args.args[1].bypass_quiet_hours is True
+    session.commit.assert_awaited_once()

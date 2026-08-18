@@ -10,10 +10,11 @@ from app.api.routes.admin import (
     ask_quote_clarification,
     update_quote,
 )
-from app.api.routes.mobile import _inquiry_dict, _matches_image_signature
+from app.api.routes.mobile import _inquiry_dict, _matches_image_signature, _shared_contact_dict
 from app.api.routes.mobile_auth import VerifyOtpPayload, verify_whatsapp_otp
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.quote import Quote
+from app.models.user import User
 from app.services.inquiry_scope import classify_inquiry_scope, validate_spec_value
 
 
@@ -93,6 +94,23 @@ def test_supplier_inquiry_payload_removes_buyer_private_data() -> None:
     assert "phone" not in payload["structured_json"]
     assert "address" not in payload["structured_json"]
     assert "gps" not in payload["metadata_json"]
+
+
+def test_shared_contact_uses_normalized_account_phone() -> None:
+    user = User(phone="919876543210", name="Aarav")
+
+    payload = _shared_contact_dict("supplier", user, "Aarav Fasteners")
+
+    assert payload == {
+        "role": "supplier",
+        "name": "Aarav",
+        "business_name": "Aarav Fasteners",
+        "phone": "919876543210",
+    }
+
+
+def test_shared_contact_is_not_returned_without_an_account_phone() -> None:
+    assert _shared_contact_dict("buyer", None) is None
 
 
 def test_product_photo_signatures_are_validated() -> None:

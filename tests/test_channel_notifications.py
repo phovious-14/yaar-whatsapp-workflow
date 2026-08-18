@@ -4,7 +4,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from app.models.user import Buyer
-from app.services.mobile_push import MobilePushService, quiet_hours_delay_minutes, retention_push_allowed
+from app.core.config import settings
+from app.services.mobile_push import (
+    MobilePushService,
+    _expo_headers,
+    is_expo_push_token,
+    quiet_hours_delay_minutes,
+    retention_push_allowed,
+)
 from app.services.whatsapp_window import customer_service_window_open, send_window_safe
 
 
@@ -45,6 +52,15 @@ def test_device_not_registered_removes_stale_expo_token() -> None:
     )
 
     assert profile.metadata_json == {"keep": True}
+
+
+def test_expo_push_token_validation_and_secure_headers(monkeypatch) -> None:
+    assert is_expo_push_token("ExpoPushToken[valid-device-token]")
+    assert is_expo_push_token("ExponentPushToken[legacy-device-token]")
+    assert not is_expo_push_token("not-an-expo-token")
+
+    monkeypatch.setattr(settings, "expo_access_token", "expo-access")
+    assert _expo_headers()["Authorization"] == "Bearer expo-access"
 
 
 def test_mobile_quiet_hours_defer_until_local_morning() -> None:

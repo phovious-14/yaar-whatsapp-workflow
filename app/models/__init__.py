@@ -11,6 +11,7 @@ from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRo
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.models.credit import SupplierCreditTransaction, CreditTransactionType, SupplierPaymentTransaction, PaymentStatus
 from app.models.system_setting import SystemSetting
+from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.models.outbox import OutboundMessageOutbox, OutboxStatus
 from app.models.support_request import SupportRequest, SupportRequestStatus
 from app.models.support_message import SupportMessage, SupportMessageSender
@@ -48,6 +49,7 @@ __all__ = [
     "SupplierPaymentTransaction",
     "PaymentStatus",
     "SystemSetting",
+    "WhatsAppRoutingRule",
     "OutboundMessageOutbox",
     "OutboxStatus",
     "SupportRequest",

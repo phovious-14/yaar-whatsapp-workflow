@@ -27,6 +27,7 @@ def test_agentic_schema_tables_are_clean() -> None:
         "system_settings",
         "users",
         "waitlist",
+        "whatsapp_routing_rules",
     ]
 
 
