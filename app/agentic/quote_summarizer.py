@@ -241,27 +241,30 @@ class BuyerQuoteSummarizerAgent:
         no_stock_count: int,
     ) -> str:
         if not options:
-            return f"Yaar quote update for {product_label or inquiry_id}\n\nNo usable supplier quote yet. I will keep checking."
+            return (
+                f"⏳ *Quote update · {product_label or inquiry_id}*\n\n"
+                "No usable supplier quote yet. I’ll keep checking."
+            )
 
-        lines = [f"Yaar quote update for {product_label or inquiry_id}"]
+        lines = [f"🔔 *Quotes ready · {product_label or inquiry_id}*"]
         if cheapest_option_number:
             cheapest = options[cheapest_option_number - 1]
-            lines.append(f"Cheapest: Option {cheapest.option_number} at {cheapest.price_text}")
+            lines.append(f"*Lowest price:* Quote {cheapest.option_number} at {cheapest.price_text}")
         if fastest_option_number:
             fastest = options[fastest_option_number - 1]
-            lines.append(f"Fastest: Option {fastest.option_number}, ETA {fastest.eta_text}")
+            lines.append(f"*Fastest:* Quote {fastest.option_number}, ETA {fastest.eta_text}")
         if rejected_count or no_stock_count:
-            lines.append(f"Other replies: {rejected_count} rejected, {no_stock_count} no stock")
+            lines.append(f"*Other replies:* {rejected_count} passed, {no_stock_count} no stock")
 
         lines.append("")
-        lines.append("Available supplier options:")
+        lines.append("*Available quotes:*")
         for option in options:
             lines.append(
-                f"Option {option.option_number}: {option.price_text} | {option.stock_text} | "
+                f"Quote {option.option_number}: {option.price_text} | {option.stock_text} | "
                 f"ETA {option.eta_text} | MOQ {option.moq_text}"
             )
         lines.append("")
-        lines.append("Reply with the option number you want to continue with.")
+        lines.append("Review the quote cards below and tap *Accept & Share* on the one you want.")
         return "\n".join(lines)
 
 

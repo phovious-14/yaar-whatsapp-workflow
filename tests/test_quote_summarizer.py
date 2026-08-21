@@ -53,8 +53,10 @@ def test_quote_summarizer_picks_cheapest_and_fastest_separately() -> None:
     assert summary.fastest_option_number == 3
     assert summary.available_options_count == 3
     assert summary.options[0].price_text == "INR 9.5/piece"
-    assert "Cheapest: Option 1 at INR 9.5/piece" in summary.summary_text
-    assert "Fastest: Option 3, ETA 2 hours" in summary.summary_text
+    assert "*Lowest price:* Quote 1 at INR 9.5/piece" in summary.summary_text
+    assert "*Fastest:* Quote 3, ETA 2 hours" in summary.summary_text
+    assert "tap *Accept & Share*" in summary.summary_text
+    assert "Reply with the option number" not in summary.summary_text
 
 
 def test_quote_summarizer_masks_supplier_identity_by_default() -> None:

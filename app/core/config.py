@@ -89,8 +89,6 @@ class Settings(BaseSettings):
     use_cloud_tasks: bool = False
     use_vertex_ai: bool = False
     pubsub_whatsapp_inbound_topic: str = "whatsapp-inbound-events"
-    pubsub_agent_workflow_topic: str = "agent-workflow-events"
-    pubsub_supplier_reply_topic: str = "supplier-reply-events"
     cloud_tasks_location: str = "asia-south1"
     supplier_followup_queue: str = "supplier-followup-queue"
     inquiry_expiry_queue: str = "inquiry-expiry-queue"

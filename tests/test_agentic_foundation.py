@@ -1,28 +1,6 @@
 import asyncio
 
 from app.agentic.actions import AgentAction, InquiryState, allowed_action_names, is_action_allowed
-from app.agentic.runtime import AgenticWorkflowRuntime
-from app.agentic.schemas import AgentContext
-from app.core.config import settings
-
-
-def get_test_screws_template():
-    from app.agentic.spec_templates import ProductTemplate, SpecField
-    return ProductTemplate(
-        category_key="fasteners",
-        product_key="screws",
-        label="Screws",
-        aliases=["screw", "screws", "fastener screw"],
-        required_fields=["subcategory", "diameter", "length", "material", "quantity"],
-        optional_fields=[],
-        fields=[
-            SpecField(key="subcategory", label="Screw Type", question="What type of screw do you need?", options=["Wood Screw", "Machine Screw", "Self Tapping Screw", "Self Drilling Screw", "Drywall Screw", "Chipboard Screw", "Concrete Screw", "Roofing Screw", "Lag Screw", "Security Screw", "Sheet Metal Screw", "Set Screw"]),
-            SpecField(key="diameter", label="Diameter / Size", question="What screw diameter or size do you need?", options=["M1", "M1.2", "M1.6", "M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "6", "8", "10", "12", "14"]),
-            SpecField(key="length", label="Length", question="What screw length do you need?", options=["4mm", "6mm", "8mm", "10mm", "12mm", "16mm", "20mm", "25mm", "30mm", "40mm", "50mm", "60mm", "75mm", "100mm", "150mm", "200mm"]),
-            SpecField(key="material", label="Material", question="Which screw material do you need?", options=["Mild Steel", "Carbon Steel", "SS201", "SS304", "SS316", "Brass", "Copper", "Aluminum", "Titanium", "Nylon"]),
-            SpecField(key="quantity", label="Quantity", question="How many pieces do you need?", options=[])
-        ]
-    )
 
 
 def test_missing_specs_blocks_supplier_routing() -> None:
@@ -40,147 +18,6 @@ def test_allowed_action_names_are_prompt_safe_strings() -> None:
 
     assert "parse_supplier_quote" in names
     assert "route_inquiry_to_suppliers" not in names
-
-
-def test_runtime_is_inactive_when_feature_flag_off(monkeypatch) -> None:
-    monkeypatch.setattr(settings, "agentic_workflow_enabled", False)
-    runtime = AgenticWorkflowRuntime()
-    context = AgentContext(phone_e164="919999999999", current_state=InquiryState.registered)
-
-    result = asyncio.run(runtime.run(context, "Need screws"))
-
-    assert result.handled is False
-    assert result.observations == []
-
-
-def test_runtime_uses_state_machine_when_feature_flag_on(monkeypatch) -> None:
-    monkeypatch.setattr(settings, "agentic_workflow_enabled", True)
-    runtime = AgenticWorkflowRuntime()
-    context = AgentContext(phone_e164="919999999999", current_state=InquiryState.closed)
-
-    result = asyncio.run(runtime.run(context, "Need screws"))
-
-    assert result.handled is True
-    assert result.observations[0].status == "blocked"
-    assert "terminal" in result.observations[0].error
-
-
-def test_runtime_includes_router_observation_when_enabled(monkeypatch) -> None:
-    monkeypatch.setattr(settings, "agentic_workflow_enabled", True)
-    from app.agentic.inquiry_extractor import InquiryExtractorAgent
-    from app.agentic.spec_templates import ProductSpecCatalog
-    extractor = InquiryExtractorAgent(catalog=ProductSpecCatalog.from_templates([get_test_screws_template()]))
-    runtime = AgenticWorkflowRuntime(inquiry_extractor=extractor)
-    context = AgentContext(phone_e164="919999999999", current_state=InquiryState.registered)
-
-    result = asyncio.run(runtime.run(context, "Need Machine Screw M6 SS304 500 pcs"))
-
-    assert result.handled is True
-    assert result.observations[0].output_json["router"]["intent"] == "new_inquiry"
-    assert result.observations[0].output_json["inquiry_intake"]["extraction"]["product_key"] == "screws"
-    assert result.observations[0].output_json["inquiry_intake"]["missing_spec_plan"]["next_field"] == "length"
-    assert "supplier_matches" not in result.observations[0].output_json
-
-
-def test_runtime_marks_supplier_matching_as_db_required_for_ready_inquiry(monkeypatch) -> None:
-    monkeypatch.setattr(settings, "agentic_workflow_enabled", True)
-    from app.agentic.inquiry_extractor import InquiryExtractorAgent
-    from app.agentic.spec_templates import ProductSpecCatalog
-    extractor = InquiryExtractorAgent(catalog=ProductSpecCatalog.from_templates([get_test_screws_template()]))
-    runtime = AgenticWorkflowRuntime(inquiry_extractor=extractor)
-    context = AgentContext(phone_e164="919999999999", current_state=InquiryState.registered)
-
-    result = asyncio.run(runtime.run(context, "Need Machine Screw M6 x 25 SS304 500 pcs near Odhav"))
-
-    assert result.handled is True
-    supplier_matching = result.observations[0].output_json["supplier_matching"]
-    assert supplier_matching["status"] == "db_required"
-    assert "verified supplier rows" in supplier_matching["reason"]
-
-
-def test_runtime_includes_supplier_quote_parse_for_supplier_reply(monkeypatch) -> None:
-    monkeypatch.setattr(settings, "agentic_workflow_enabled", True)
-    runtime = AgenticWorkflowRuntime()
-    context = AgentContext(
-        phone_e164="919824001111",
-        current_state=InquiryState.waiting_for_quotes,
-        active_inquiry_id="inq-1",
-        role="supplier",
-        metadata={"supplier_id": "sup-1"},
-    )
-
-    result = asyncio.run(runtime.run(context, "Rs 10 per pc ready stock ETA today MOQ 100"))
-
-    assert result.handled is True
-    parsed = result.observations[0].output_json["supplier_quote_parse"]
-    assert parsed["response_type"] == "quote"
-    assert parsed["price"] == 10
-    assert parsed["missing_fields"] == []
-
-
-def test_runtime_includes_buyer_quote_summary_when_quote_history_exists(monkeypatch) -> None:
-    monkeypatch.setattr(settings, "agentic_workflow_enabled", True)
-    runtime = AgenticWorkflowRuntime()
-    context = AgentContext(
-        phone_e164="919824001111",
-        current_state=InquiryState.waiting_for_quotes,
-        active_inquiry_id="YQ-1",
-        role="supplier",
-        metadata={
-            "supplier_id": "sup-latest",
-            "product_label": "bolts",
-            "parsed_quotes": [
-                {
-                    "quote_id": "q1",
-                    "supplier_id": "sup-1",
-                    "response_type": "quote",
-                    "price": 11,
-                    "currency": "INR",
-                    "unit": "piece",
-                    "availability": "in_stock",
-                    "eta_text": "2 hours",
-                    "eta_hours": 2,
-                    "minimum_order_qty": 50,
-                    "confidence": 0.9,
-                }
-            ],
-        },
-    )
-
-    result = asyncio.run(runtime.run(context, "Rs 10 per pc ready stock ETA today MOQ 100"))
-
-    summary = result.observations[0].output_json["buyer_quote_summary"]
-    assert summary["product_label"] == "bolts"
-    assert summary["cheapest_option_number"] == 1
-    assert summary["fastest_option_number"] == 1
-    assert "Available supplier options" in summary["summary_text"]
-
-
-def test_runtime_includes_recovery_observation_when_metadata_present(monkeypatch) -> None:
-    monkeypatch.setattr(settings, "agentic_workflow_enabled", True)
-    runtime = AgenticWorkflowRuntime()
-    context = AgentContext(
-        phone_e164="system",
-        current_state=InquiryState.waiting_for_quotes,
-        metadata={
-            "recovery": {
-                "now": "2026-06-09T12:00:00Z",
-                "inquiries": [
-                    {
-                        "inquiry_id": "inq-1",
-                        "state": "waiting_for_quotes",
-                        "expires_at": "2026-06-09T11:59:00Z",
-                    }
-                ],
-            }
-        },
-    )
-
-    result = asyncio.run(runtime.run(context, None))
-
-    recovery = result.observations[0].output_json["recovery"]
-    assert recovery["checked_counts"]["inquiries"] == 1
-    assert recovery["decisions"][0]["decision_type"] == "expire_inquiry"
 
 
 def test_research_agent_get_specification_cached() -> None:
@@ -385,7 +222,7 @@ def test_orchestrator_handles_user_formatted_spec_reply() -> None:
     assert inquiry.structured_json["finish"] == "black oxide"
     assert "finish" in mock_row.required_fields
     assert result.handled is True
-    assert "Finish: black oxide" in result.response_interaction.body
+    assert "*Finish:* black oxide" in result.response_interaction.body
 
 
 def test_orchestrator_buyer_missing_spec_loop_guard() -> None:
@@ -444,7 +281,8 @@ def test_orchestrator_buyer_missing_spec_loop_guard() -> None:
 
     assert inquiry.status == InquiryStatus.human_review
     assert conversation.current_state == InquiryStatus.human_review.value
-    assert "trouble understanding this detail" in result.response_text
+    assert "*Yaar review needed*" in result.response_text
+    assert "before any supplier receives it" in result.response_text
 
 
 def test_orchestrator_supplier_quote_invalid_input_loop_guard() -> None:
@@ -555,4 +393,4 @@ def test_orchestrator_edit_inquiry_formatted_spec() -> None:
 
     assert inquiry.structured_json["finish"] == "zinc plated"
     assert conversation.current_state == InquiryStatus.ready_to_route.value
-    assert "Finish: zinc plated" in result.response_interaction.body
+    assert "*Finish:* zinc plated" in result.response_interaction.body

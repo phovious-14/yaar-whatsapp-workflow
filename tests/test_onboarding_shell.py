@@ -40,8 +40,8 @@ def test_main_menu_role_aware() -> None:
     # Buyer role
     buyer_user = User(phone="919999999999", role=UserRole.buyer)
     buyer_menu = service._main_menu(buyer_user)
-    assert "Welcome back to Yaar!" in buyer_menu.body
-    assert "Send your sourcing requirement" in buyer_menu.body
+    assert "*Welcome back*" in buyer_menu.body
+    assert "Send what you need in one message" in buyer_menu.body
     assert [row.id for row in buyer_menu.rows] == [
         "buyer_start",
         "buyer_reorder",
@@ -60,10 +60,10 @@ def test_main_menu_role_aware() -> None:
     # Supplier role
     supplier_user = User(phone="919999999999", role=UserRole.supplier)
     supplier_menu = service._main_menu(supplier_user)
-    assert "Welcome back to Yaar!" in supplier_menu.body
-    assert "Type \"inbox\" to view active pending inquiries" in supplier_menu.body
+    assert "*Supplier inbox*" in supplier_menu.body
+    assert "Review matched requests" in supplier_menu.body
     assert [row.id for row in supplier_menu.rows] == ["supplier_pending", "supplier_start", "supplier_status", "main_help", "main_feedback"]
-    assert [row.title for row in supplier_menu.rows] == ["Inbox (Pending)", "Supplier Profile", "Account Status", "Help", "Feedback"]
+    assert [row.title for row in supplier_menu.rows] == ["Inbox (Pending)", "Profile Details", "Account Status", "Help", "Feedback"]
 
 
 def test_registered_buyer_start_does_not_restart_profile_onboarding() -> None:
@@ -98,7 +98,7 @@ def test_registered_buyer_start_does_not_restart_profile_onboarding() -> None:
     assert conversation.metadata_json == {}
     assert user.display_name == "Krishn"
     assert buyer.location == "Ahmedabad"
-    assert "Ready for a new sourcing inquiry" in result.response_text
+    assert "*Start a sourcing request*" in result.response_text
     assert "set up your buyer profile" not in result.response_text
     session.add.assert_not_called()
 
@@ -138,7 +138,7 @@ def test_greeting_recovers_buyer_from_stale_onboarding_state() -> None:
     assert conversation.metadata_json == {}
     assert user.display_name == "Krishn"
     assert result.response_interaction is not None
-    assert "Welcome back to Yaar!" in result.response_interaction.body
+    assert "*Welcome back*" in result.response_interaction.body
 
 
 def test_buyer_start_does_not_require_profile_location() -> None:
@@ -159,7 +159,7 @@ def test_buyer_start_does_not_require_profile_location() -> None:
 
     assert conversation.current_state == "registered"
     assert result.response_location_request is None
-    assert "Ready for a new sourcing inquiry" in result.response_text
+    assert "*Start a sourcing request*" in result.response_text
 
 
 def test_legacy_both_role_is_locked_to_supplier_workspace() -> None:
@@ -186,14 +186,6 @@ def test_help_menu_has_about_feedback_and_back() -> None:
 
     assert "Yaar help" in menu.body
     assert [row.title for row in menu.rows] == ["About Yaar", "Feedback", "Main Menu"]
-
-
-def test_language_menu_exposes_only_supported_language() -> None:
-    service = WorkflowOrchestrator()
-
-    menu = service._language_menu()
-
-    assert [button.id for button in menu.buttons] == ["lang_en"]
 
 
 def test_about_text_is_role_aware_without_setup_mode() -> None:
@@ -387,14 +379,14 @@ def test_supplier_inquiry_text_includes_code_and_quote_instruction() -> None:
 
     text = service._supplier_inquiry_text(inquiry)
 
-    assert "Yaar Request YQ-ABC123" in text
-    assert "Can you quote YQ-ABC123?" in text
-    assert "Reply with price, stock, ETA, and MOQ." in text
-    assert "Grade: 10.9" in text
-    assert "Finish: Zinc" in text
-    assert "Standard: ISO" in text
-    assert "Head Type: Countersunk" in text
-    assert "Thread Type: Full Thread" in text
+    assert "*New matched request · YQ-ABC123*" in text
+    assert "Can you supply this?" in text
+    assert "Reply with price" not in text
+    assert "*Grade:* 10.9" in text
+    assert "*Finish:* Zinc" in text
+    assert "*Standard:* ISO" in text
+    assert "*Head Type:* Countersunk" in text
+    assert "*Thread Type:* Full Thread" in text
     assert "Location:" not in text
     assert "Odhav" not in text
     assert "Vatva GIDC" not in text
@@ -456,9 +448,10 @@ def test_confirmation_response_has_confirm_edit_cancel_buttons() -> None:
     result = service._confirmation_response(conversation, inquiry)
 
     assert result.response_interaction is not None
-    assert "Please confirm before I send this to suppliers." in result.response_interaction.body
+    assert "*Review request · YQ-ABC123*" in result.response_interaction.body
+    assert "Is everything correct?" in result.response_interaction.body
     assert [row.title for row in result.response_interaction.rows] == [
-        "Confirm & Send",
+        "Send to Suppliers",
         "Edit Requirement",
         "Add Another Detail",
         "Cancel",
@@ -482,17 +475,6 @@ def test_location_distance_uses_50km_radius_inputs() -> None:
 
     assert near < 50
     assert far > 50
-
-
-def test_out_of_scope_item_extraction() -> None:
-    service = WorkflowOrchestrator()
-    assert service._extract_out_of_scope_item("i want milk") == "milk"
-    assert service._extract_out_of_scope_item("need tea") == "tea"
-    assert service._extract_out_of_scope_item("i need towl") == "towl"
-    assert service._extract_out_of_scope_item("looking for MCB") is None
-    assert service._looks_like_out_of_scope_request("milk") is True
-    assert service._looks_like_out_of_scope_request("i want milk") is True
-    assert service._looks_like_out_of_scope_request("need food") is True
 
 
 def test_mobile_urgent_value_uses_urgent_inquiry_timeout() -> None:
@@ -530,7 +512,7 @@ def test_confirm_quote_selection_closed_check() -> None:
     result = asyncio.run(service._confirm_quote_selection(session, user, "confirm_quote_quote-123"))
     
     assert result.handled is True
-    assert "no longer in review status" in result.response_text
+    assert "*Quote can’t be accepted" in result.response_text
 
 
 def test_confirm_quote_selection_returns_mobile_number() -> None:
@@ -554,9 +536,9 @@ def test_confirm_quote_selection_returns_mobile_number() -> None:
     result = asyncio.run(service._confirm_quote_selection(session, user, "confirm_quote_quote-123"))
     
     assert result.handled is True
-    assert "Mobile Number: 919876543210" in result.response_text
+    assert "*Mobile:* 919876543210" in result.response_text
     assert "Test Shop" in result.response_text
-    assert "An acceptance notification has been sent to the supplier" in result.response_text
+    assert "The supplier has been notified" in result.response_text
     assert mock_inquiry.status == InquiryStatus.supplier_selected
     assert mock_inquiry.metadata_json["selected_quote_id"] == "quote-123"
     assert mock_inquiry.metadata_json["selected_supplier_id"] == "sup-1"
@@ -569,7 +551,8 @@ def test_confirm_quote_selection_returns_mobile_number() -> None:
     assert len(result.extra_outbound_messages) == 1
     supplier_msg = result.extra_outbound_messages[0]
     assert supplier_msg.to_phone == "919876543210"
-    assert "accepted by the buyer" in supplier_msg.body
+    assert "*Your quote was accepted · YQ-ABC123*" in supplier_msg.body
+    assert "*Buyer mobile:* 919999999999" in supplier_msg.body
     assert "Rs 500 per pc" in supplier_msg.body
 
 
@@ -676,14 +659,15 @@ def test_send_supplier_quote_options_returns_interaction() -> None:
     
     assert result.handled is True
     assert result.response_interaction is not None
-    assert "Choose availability" in result.response_interaction.body
+    assert "Step 1 of 4" in result.response_interaction.body
+    assert "Choose current availability" in result.response_interaction.body
     assert [row.title for row in result.response_interaction.rows] == [
-        "We Have (Ready Stock)",
-        "We Have (ETA 1-2 Days)",
-        "We Have (ETA 3-5 Days)",
+        "Ready Stock",
+        "Available in 1-2 Days",
+        "Available in 3-5 Days",
         "No Stock",
-        "Reject / Pass",
-        "Custom Text Quote"
+        "Pass",
+        "Write Full Quote"
     ]
 
 
@@ -882,42 +866,6 @@ def test_location_step_recovers_legacy_inquiry_without_product_key() -> None:
     assert inquiry.metadata_json["product_key"] is None
     assert conversation.metadata_json["awaiting_inquiry_location"] is True
     assert "Share the current delivery location" in result.response_location_request
-
-
-def test_buyer_onboarding_location_rejects_text_and_skip() -> None:
-    from unittest.mock import AsyncMock
-    import asyncio
-    from app.services.workflow_orchestrator import WorkflowOrchestrator
-    from app.models.user import User, Buyer, UserRole
-    from app.models.conversation import Conversation
-
-    service = WorkflowOrchestrator()
-    session = AsyncMock()
-
-    user = User(phone="919999999999", role=UserRole.buyer)
-    buyer = Buyer(id="buyer-1", user_id="user-1")
-    service._ensure_buyer = AsyncMock(return_value=buyer)
-
-    # 1. Simulate text location name input
-    conversation = Conversation(user_id="user-1", current_state="buyer_onboarding_location")
-    message = {"body_text": "Sanand"}
-    
-    result = asyncio.run(service._handle_buyer_onboarding(session, user, conversation, message))
-
-    assert conversation.current_state == "buyer_onboarding_location"
-    assert buyer.location is None
-    assert "typed city or Skip cannot be used" in result.response_location_request
-
-    # 2. Simulate "skip" input
-    buyer.location = None
-    conversation = Conversation(user_id="user-1", current_state="buyer_onboarding_location")
-    message = {"body_text": "skip"}
-    
-    result = asyncio.run(service._handle_buyer_onboarding(session, user, conversation, message))
-
-    assert conversation.current_state == "buyer_onboarding_location"
-    assert buyer.location is None
-    assert "typed city or Skip cannot be used" in result.response_location_request
 
 
 def test_unknown_user_sends_new_inquiry_auto_registers() -> None:

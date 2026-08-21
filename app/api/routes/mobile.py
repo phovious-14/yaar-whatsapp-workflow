@@ -38,6 +38,7 @@ from app.services.inquiry_scope import (
     validate_spec_value,
 )
 from app.services.workflow_orchestrator import QUOTEABLE_INQUIRY_STATUSES, OutboundMessage, WorkflowOrchestrator, WorkflowResult
+from app.services.workflow_states import project_inquiry_state
 from app.services.mobile_push import MobilePushMessage, MobilePushService, dispatch_mobile_pushes, is_expo_push_token
 from app.services.mobile_retention import build_buyer_weekly_digest
 from app.services.outbox import deliver_pending_outbox, interaction_payload, queue_outbox_message
@@ -135,11 +136,6 @@ class SupportReplyPayload(BaseModel):
 class MobileEventPayload(BaseModel):
     name: str = Field(min_length=2, max_length=80, pattern=r"^[a-z][a-z0-9_]+$")
     properties: dict[str, str | int | float | bool | None] = Field(default_factory=dict, max_length=20)
-
-
-def _mobile_phone_key(external_user_id: str) -> str:
-    digest = sha1(external_user_id.encode("utf-8")).hexdigest()[:18]
-    return f"+app{digest}"
 
 
 def _inquiry_code(inquiry: Inquiry) -> str:
@@ -440,6 +436,13 @@ def _inquiry_dict(
             "expired",
         }
     )
+    projection = project_inquiry_state(
+        inquiry.status,
+        audience=audience,
+        route_status=route_status,
+        supplier_id=supplier_id,
+        confirmed_supplier_id=confirmed_supplier_id or metadata.get("selected_supplier_id"),
+    )
     return {
         "id": inquiry.id,
         "code": _inquiry_code(inquiry),
@@ -447,6 +450,11 @@ def _inquiry_dict(
         "raw_message": raw_message,
         "structured_json": structured,
         "status": str(inquiry.status),
+        "workflow_state": projection.state,
+        "workflow_label": projection.label,
+        "next_action": projection.next_action,
+        "workflow_tone": projection.tone.value,
+        "is_terminal": projection.terminal,
         "missing_fields": inquiry.missing_fields or [],
         "next_question": metadata.get("spec_prompt") if audience == "buyer" else None,
         "location": location,

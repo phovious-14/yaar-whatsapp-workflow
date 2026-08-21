@@ -55,14 +55,22 @@ async def handle_whatsapp_window_reminder(
             .limit(1)
         )
     ).scalar_one_or_none()
-    if not latest or latest.provider_message_id != provider_message_id:
+    if not latest:
+        return {"status": "skipped_no_activity"}
+    if latest.provider_message_id != provider_message_id:
+        if latest.provider_message_id:
+            CloudTasksService().schedule_whatsapp_window_reminder(
+                phone,
+                latest.provider_message_id,
+            )
+            return {"status": "rescheduled_latest"}
         return {"status": "skipped_stale"}
 
     received_at = latest.created_at
     if received_at.tzinfo is None:
         received_at = received_at.replace(tzinfo=UTC)
     age = datetime.now(UTC) - received_at
-    if age < timedelta(hours=22, minutes=45) or age >= timedelta(hours=24):
+    if age < timedelta(hours=22, minutes=45):
         return {"status": "skipped_outside_reminder_window"}
 
     supplier_row = (
@@ -86,20 +94,26 @@ async def handle_whatsapp_window_reminder(
     source_id = f"task:whatsapp-window:{provider_message_id}"
     if await deliver_pending_outbox(session, source_id):
         return {"status": "delivered_pending"}
+    reminder_body = (
+        "⏳ *WhatsApp replies are paused*\n\n"
+        "Reply *HI* to reopen WhatsApp replies. Mobile app notifications continue normally."
+        if age >= timedelta(hours=24)
+        else (
+            "⏳ *WhatsApp replies pause in 1 hour*\n\n"
+            "Reply *HI* to keep receiving supplier inquiries here. Mobile app notifications continue normally."
+        )
+    )
     queue_outbox_message(
         session,
         source_message_id=source_id,
         index=0,
         to_phone=phone,
         kind="text",
-        body=(
-            "Your Yaar WhatsApp session will close in about 1 hour. "
-            "Reply HI to stay active and continue receiving supplier inquiries here."
-        ),
+        body=reminder_body,
     )
     await session.commit()
     await deliver_pending_outbox(session, source_id)
-    return {"status": "ok"}
+    return {"status": "reactivation_sent" if age >= timedelta(hours=24) else "ok"}
 
 
 @router.post("/mobile-push-receipt", dependencies=[Depends(verify_gcp_oidc_token)])
@@ -227,9 +241,8 @@ async def handle_supplier_followup(
             to_phone=supplier_user.phone,
             kind="text",
             body=(
-                f"Reminder: You have a pending inquiry for *{product}*.\n\n"
-                "Please reply with your quote (price, delivery time) or type "
-                "*decline* to skip."
+                f"🔔 *Quote still needed · {product}*\n\n"
+                "Open the request to send your price and delivery time, or reply *decline* to pass."
             ),
         )
         route.retry_count += 1
@@ -322,14 +335,15 @@ async def handle_inquiry_expiry(
                 or (inquiry.structured_json or {}).get("item")
                 or "your hardware request"
             )
+            request_code = (inquiry.metadata_json or {}).get("short_code", inquiry.id)
             buyer_body = (
-                f"Quote collection closed for {product} ({(inquiry.metadata_json or {}).get('short_code', inquiry.id)}). "
-                f"You received {quote_count} quote{'s' if quote_count != 1 else ''}. "
-                "Type inquiries to compare them."
+                f"✅ *Quotes ready · {request_code}*\n\n"
+                f"You received {quote_count} quote{'s' if quote_count != 1 else ''} for {product}. "
+                "Open *My Inquiries* to compare them."
                 if quote_count
                 else (
-                    f"Your inquiry for {product} expired without a usable supplier quote. "
-                    "You can submit a new inquiry anytime."
+                    f"⏳ *Request closed · {request_code}*\n\n"
+                    f"No usable supplier quote arrived for {product}. You can submit the request again anytime."
                 )
             )
             queue_outbox_message(
@@ -349,8 +363,8 @@ async def handle_inquiry_expiry(
                 to_phone=supplier_user.phone,
                 kind="text",
                 body=(
-                    f"The quote window for {(inquiry.metadata_json or {}).get('short_code', inquiry.id)} "
-                    "has closed. No further quote is required."
+                    f"⏳ *Quote window closed · {(inquiry.metadata_json or {}).get('short_code', inquiry.id)}*\n\n"
+                    "No further quote is needed."
                 ),
             )
 

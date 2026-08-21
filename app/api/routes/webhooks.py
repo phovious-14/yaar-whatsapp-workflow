@@ -1,5 +1,4 @@
 import copy
-import copy
 import hashlib
 import hmac
 import json
@@ -7,6 +6,7 @@ import json
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
 from fastapi.responses import PlainTextResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
 
@@ -14,7 +14,7 @@ from app.core.config import settings
 from app.core.database import get_session
 from app.core.queue import inbound_queue
 from app.core.security import verify_meta_signature
-from app.models.message_log import MessageLog
+from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.services.webhook_parser import parse_status_updates, parse_whatsapp_messages
 from app.services.whatsapp_routing_registry import (
     RoutingRegistryUnavailable,
@@ -25,8 +25,15 @@ router = APIRouter()
 logger = structlog.get_logger(__name__)
 
 
-def _filter_payload_for_staging(payload: dict, staging: bool, staging_numbers: set[str]) -> dict:
-    """Keep only message/status events for one environment."""
+def _filter_payload_events(
+    payload: dict,
+    *,
+    message_numbers: set[str],
+    invert_messages: bool = False,
+    status_numbers: set[str] | None = None,
+    include_all_statuses: bool = False,
+) -> dict:
+    """Select message and status events without changing the original Meta payload."""
     filtered = copy.deepcopy(payload)
     entries = []
     for entry in filtered.get("entry", []):
@@ -37,11 +44,15 @@ def _filter_payload_for_staging(payload: dict, staging: bool, staging_numbers: s
             statuses = value.get("statuses", [])
             selected_messages = [
                 message for message in messages
-                if (str(message.get("from") or "").strip().lstrip("+") in staging_numbers) == staging
+                if (
+                    str(message.get("from") or "").strip().lstrip("+") in message_numbers
+                ) != invert_messages
             ]
-            selected_statuses = [
-                status for status in statuses
-                if (str(status.get("recipient_id") or "").strip().lstrip("+") in staging_numbers) == staging
+            selected_statuses = statuses if include_all_statuses else [
+                status
+                for status in statuses
+                if str(status.get("recipient_id") or "").strip().lstrip("+")
+                in (status_numbers or set())
             ]
             if not selected_messages and not selected_statuses:
                 continue
@@ -91,6 +102,41 @@ async def _forward_to_staging(payload: dict) -> None:
     logger.info("staging_webhook_forwarded")
 
 
+async def _log_quarantined_messages(session: AsyncSession, payload: dict) -> int:
+    messages = parse_whatsapp_messages(payload)
+    logged = 0
+    for message in messages:
+        provider_message_id = message.get("provider_message_id")
+        if provider_message_id:
+            existing = (
+                await session.execute(
+                    select(MessageLog.id).where(
+                        MessageLog.provider_message_id == provider_message_id
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing:
+                continue
+        session.add(
+            MessageLog(
+                direction=MessageDirection.inbound,
+                provider_message_id=provider_message_id,
+                provider_status=MessageProviderStatus.received,
+                from_phone=message.get("from_phone"),
+                source_environment="production",
+                message_type=message.get("message_type") or "unknown",
+                body_text=message.get("body_text"),
+                payload_json=message.get("raw") or {},
+                processed=False,
+                error_message="whatsapp_test_route_quarantined",
+            )
+        )
+        logged += 1
+    if logged:
+        logger.warning("whatsapp_quarantined_messages", message_count=logged)
+    return logged
+
+
 @router.get("/whatsapp")
 async def verify_whatsapp_webhook(
     hub_mode: str | None = Query(None, alias="hub.mode"),
@@ -125,16 +171,33 @@ async def receive_whatsapp_webhook(
     # to staging before publishing any production workflow events.
     if settings.app_env == "production" and settings.staging_webhook_url:
         try:
-            staging_numbers = await whatsapp_routing_registry.active_numbers(session)
+            routing = await whatsapp_routing_registry.snapshot(session)
         except RoutingRegistryUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        staging_payload = _filter_payload_for_staging(payload, staging=True, staging_numbers=staging_numbers)
+        staging_payload = _filter_payload_events(
+            payload,
+            message_numbers=set(routing.staging_numbers),
+            status_numbers=set(routing.status_staging_numbers),
+        )
         if _payload_has_events(staging_payload):
             await _forward_to_staging(staging_payload)
-            payload = _filter_payload_for_staging(payload, staging=False, staging_numbers=staging_numbers)
+        quarantined_payload = _filter_payload_events(
+            payload,
+            message_numbers=set(routing.quarantined_numbers),
+            status_numbers=set(),
+        )
+        await _log_quarantined_messages(session, quarantined_payload)
+        payload = _filter_payload_events(
+            payload,
+            message_numbers=set(routing.staging_numbers | routing.quarantined_numbers),
+            invert_messages=True,
+            include_all_statuses=True,
+        )
 
     messages = parse_whatsapp_messages(payload)
     statuses = parse_status_updates(payload)
+    for message in messages:
+        message["routing_environment"] = settings.app_env
 
     logger.info("whatsapp_webhook_received", message_count=len(messages), status_count=len(statuses))
 

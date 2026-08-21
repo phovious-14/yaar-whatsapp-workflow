@@ -52,8 +52,6 @@ The fresh Step 4 schema contains:
 - `quotes`
 - `message_logs`
 - `conversation_state`
-- `agent_runs`
-- `scheduled_jobs`
 - `audit_logs`
 
 `audit_logs` is kept for feedback and internal review events.

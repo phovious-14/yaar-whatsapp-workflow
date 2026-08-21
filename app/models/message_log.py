@@ -27,6 +27,7 @@ class MessageLog(UUIDMixin, TimestampMixin, Base):
 
     whatsapp_message_id: Mapped[str | None] = mapped_column(String(160), unique=True, index=True)
     phone: Mapped[str | None] = mapped_column(String(24), index=True)
+    source_environment: Mapped[str | None] = mapped_column(String(20), index=True)
     direction: Mapped[MessageDirection] = mapped_column(String(20), index=True)
     role: Mapped[str | None] = mapped_column(String(24), index=True)
     message_type: Mapped[str] = mapped_column(String(40), default="text")
