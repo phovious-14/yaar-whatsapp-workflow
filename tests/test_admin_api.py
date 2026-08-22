@@ -232,7 +232,7 @@ async def test_get_inquiries_list(client) -> None:
     client.app.dependency_overrides.clear()
 
 @pytest.mark.asyncio
-async def test_create_supplier(client) -> None:
+async def test_create_supplier(client, monkeypatch) -> None:
     client.post(
         "/admin/api/login",
         json={"username": settings.admin_username, "password": settings.admin_password}
@@ -251,6 +251,8 @@ async def test_create_supplier(client) -> None:
     mock_session.execute.side_effect = [mock_user_res, mock_supp_res]
 
     from app.core.database import get_session
+    monkeypatch.setattr("app.api.routes.admin._assert_product_schemas_ready", AsyncMock())
+    monkeypatch.setattr("app.api.routes.admin.sync_supplier_offerings", AsyncMock())
     client.app.dependency_overrides[get_session] = lambda: mock_session
 
     supplier_payload = {

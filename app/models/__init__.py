@@ -8,6 +8,7 @@ from app.models.product_spec import (
     ProductSpecificationField,
     ProductSpecificationResource,
     ProductSpecificationVersion,
+    SupplierProductOffering,
 )
 from app.models.quote import Quote
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus, SupplierDelivery, SupplierDeliveryStatus
@@ -42,6 +43,7 @@ __all__ = [
     "ProductSpecificationField",
     "ProductSpecificationResource",
     "ProductSpecificationVersion",
+    "SupplierProductOffering",
     "Quote",
     "Supplier",
     "SupplierDelivery",

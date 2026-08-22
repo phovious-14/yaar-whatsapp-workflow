@@ -156,6 +156,6 @@ def test_load_supplier_candidates_semantic_lookup() -> None:
     assert candidates[0].shop_name == "Fasteners Shop"
     
     # Verify query included ordered distance filter
-    called_stmt = session.execute.call_args[0][0]
+    called_stmt = session.execute.call_args_list[0].args[0]
     assert "suppliers" in str(called_stmt)
     assert "<=>" in str(called_stmt)

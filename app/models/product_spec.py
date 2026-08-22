@@ -86,3 +86,24 @@ class ProductSpecificationResource(UUIDMixin, TimestampMixin, Base):
     parse_status: Mapped[str] = mapped_column(String(24), default="ready", index=True)
     parse_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     uploaded_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+
+
+class SupplierProductOffering(UUIDMixin, TimestampMixin, Base):
+    __tablename__ = "supplier_product_offerings"
+    __table_args__ = (
+        UniqueConstraint("supplier_id", "catalog_product_id", name="uq_supplier_catalog_product"),
+    )
+
+    supplier_id: Mapped[str] = mapped_column(
+        ForeignKey("suppliers.id", ondelete="CASCADE"), index=True
+    )
+    catalog_product_id: Mapped[str] = mapped_column(String(120), index=True)
+    product_specification_id: Mapped[str | None] = mapped_column(
+        ForeignKey("product_specifications.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    product_key: Mapped[str] = mapped_column(String(120), index=True)
+    product_name: Mapped[str] = mapped_column(String(180))
+    schema_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    capabilities_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)

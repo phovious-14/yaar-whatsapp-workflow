@@ -168,3 +168,50 @@ def test_matcher_rejects_wrong_product_even_if_location_matches() -> None:
 
     assert result.matches == []
     assert result.unmatched_reason == "No active supplier matched category/product constraints."
+
+
+def test_matcher_rejects_known_supplier_capability_mismatch() -> None:
+    matcher = SupplierMatcher()
+    supplier = SupplierCandidate(
+        supplier_id="m8-only",
+        shop_name="M8 Bolt Stockist",
+        categories=["fasteners"],
+        product_keys=["bolts"],
+        capabilities_by_product={
+            "bolts": {"diameter": ["M8"], "material": ["SS304"]},
+        },
+    )
+
+    result = matcher.find_matches(
+        SupplierMatchInput(
+            product_category="fasteners",
+            product_key="bolts",
+            structured_json={"diameter": "M10", "material": "SS304", "quantity": 100},
+        ),
+        [supplier],
+    )
+
+    assert result.matches == []
+
+
+def test_matcher_accepts_supplier_numeric_capability_range() -> None:
+    matcher = SupplierMatcher()
+    supplier = SupplierCandidate(
+        supplier_id="range-stockist",
+        shop_name="Metric Bolt Stockist",
+        categories=["fasteners"],
+        product_keys=["bolts"],
+        capabilities_by_product={"bolts": {"diameter": ["M6-M20"]}},
+    )
+
+    result = matcher.find_matches(
+        SupplierMatchInput(
+            product_category="fasteners",
+            product_key="bolts",
+            structured_json={"diameter": "M12", "quantity": 100},
+        ),
+        [supplier],
+    )
+
+    assert result.matches
+    assert "requested specifications supported" in result.matches[0].reasons

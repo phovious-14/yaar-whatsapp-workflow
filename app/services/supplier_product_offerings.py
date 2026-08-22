@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
+
+from app.models.product_spec import ProductSpecification, SupplierProductOffering
+from app.models.user import Supplier
+from app.services.fastener_catalog import FASTENER_PRODUCTS_BY_ID, product_names_from_ids
+from app.services.product_specifications import get_template
+
+
+MAX_CAPABILITY_VALUES = 100
+MAX_CAPABILITY_VALUE_LENGTH = 120
+
+
+def normalize_capabilities(
+    raw: dict[str, Any] | None,
+    allowed_fields: set[str],
+) -> dict[str, list[str]]:
+    if not raw:
+        return {}
+    normalized: dict[str, list[str]] = {}
+    for field_key, raw_values in raw.items():
+        if field_key == "quantity":
+            continue
+        if field_key not in allowed_fields:
+            raise ValueError(f"Unknown supplier capability field: {field_key}")
+        values = raw_values if isinstance(raw_values, list) else [raw_values]
+        cleaned = list(
+            dict.fromkeys(
+                str(value).strip()[:MAX_CAPABILITY_VALUE_LENGTH]
+                for value in values
+                if str(value).strip()
+            )
+        )
+        if len(cleaned) > MAX_CAPABILITY_VALUES:
+            raise ValueError(f"{field_key} supports at most {MAX_CAPABILITY_VALUES} values")
+        if cleaned:
+            normalized[field_key] = cleaned
+    return normalized
+
+
+async def _specifications_by_key(
+    session: AsyncSession,
+    product_keys: set[str],
+) -> dict[str, ProductSpecification]:
+    if not product_keys:
+        return {}
+    rows = list(
+        (
+            await session.execute(
+                select(ProductSpecification).where(ProductSpecification.product_key.in_(product_keys))
+            )
+        ).scalars()
+    )
+    return {row.product_key: row for row in rows}
+
+
+async def sync_supplier_offerings(
+    session: AsyncSession,
+    supplier: Supplier,
+    product_ids: list[str],
+) -> list[SupplierProductOffering]:
+    product_ids = list(dict.fromkeys(product_ids))
+    product_names_from_ids(product_ids)
+    definitions = {product_id: FASTENER_PRODUCTS_BY_ID[product_id] for product_id in product_ids}
+    specs = await _specifications_by_key(
+        session,
+        {definition["specification_key"] for definition in definitions.values()},
+    )
+    existing_rows = list(
+        (
+            await session.execute(
+                select(SupplierProductOffering).where(SupplierProductOffering.supplier_id == supplier.id)
+            )
+        ).scalars()
+    )
+    existing = {row.catalog_product_id: row for row in existing_rows}
+    selected = set(product_ids)
+    for row in existing_rows:
+        if row.catalog_product_id not in selected:
+            row.is_active = False
+
+    active: list[SupplierProductOffering] = []
+    for product_id, definition in definitions.items():
+        product_key = definition["specification_key"]
+        spec = specs.get(product_key)
+        row = existing.get(product_id)
+        if not row:
+            row = SupplierProductOffering(
+                supplier_id=supplier.id,
+                catalog_product_id=product_id,
+                product_key=product_key,
+                product_name=definition["name"],
+                capabilities_json={},
+            )
+            session.add(row)
+        row.product_name = definition["name"]
+        row.product_key = product_key
+        row.product_specification_id = spec.id if spec else None
+        row.schema_version = spec.published_version if spec and spec.published_version else None
+        row.is_active = True
+        active.append(row)
+    await session.flush()
+    return active
+
+
+async def replace_supplier_offerings(
+    session: AsyncSession,
+    supplier: Supplier,
+    items: list[dict[str, Any]],
+) -> list[SupplierProductOffering]:
+    product_ids = [str(item.get("catalog_product_id") or "") for item in items]
+    if any(not product_id for product_id in product_ids):
+        raise ValueError("Every supplier offering needs a catalog product")
+    if len(product_ids) != len(set(product_ids)):
+        raise ValueError("A supplier product can appear only once")
+    rows = await sync_supplier_offerings(session, supplier, product_ids)
+    rows_by_product = {row.catalog_product_id: row for row in rows}
+    templates: dict[str, Any] = {}
+    for row in rows:
+        if row.product_key not in templates:
+            templates[row.product_key] = await get_template(session, row.product_key)
+
+    for item in items:
+        row = rows_by_product[item["catalog_product_id"]]
+        template = templates.get(row.product_key)
+        if template:
+            allowed_fields = {
+                field.key
+                for field in template.fields
+                if field.is_active and field.key != "quantity"
+            }
+            row.capabilities_json = normalize_capabilities(item.get("capabilities"), allowed_fields)
+        row.notes = str(item.get("notes") or "").strip()[:2000] or None
+        row.is_active = bool(item.get("is_active", True))
+        flag_modified(row, "capabilities_json")
+
+    custom_products = (supplier.metadata_json or {}).get("custom_products") or []
+    supplier.products = [*product_names_from_ids(product_ids), *custom_products]
+    supplier.metadata_json = {
+        **(supplier.metadata_json or {}),
+        "product_ids": product_ids,
+        "product_keys": list(dict.fromkeys(row.product_key for row in rows if row.is_active)),
+    }
+    flag_modified(supplier, "products")
+    flag_modified(supplier, "metadata_json")
+    await session.flush()
+    return rows
+
+
+async def supplier_offering_details(
+    session: AsyncSession,
+    supplier: Supplier,
+) -> list[dict[str, Any]]:
+    rows = list(
+        (
+            await session.execute(
+                select(SupplierProductOffering)
+                .where(SupplierProductOffering.supplier_id == supplier.id)
+                .order_by(SupplierProductOffering.product_name)
+            )
+        ).scalars()
+    )
+    if not rows:
+        product_ids = (supplier.metadata_json or {}).get("product_ids") or []
+        for product_id in product_ids:
+            definition = FASTENER_PRODUCTS_BY_ID.get(product_id)
+            if definition:
+                rows.append(
+                    SupplierProductOffering(
+                        supplier_id=supplier.id,
+                        catalog_product_id=product_id,
+                        product_key=definition["specification_key"],
+                        product_name=definition["name"],
+                        capabilities_json={},
+                        is_active=True,
+                    )
+                )
+
+    specifications = await _specifications_by_key(session, {row.product_key for row in rows})
+    templates: dict[str, Any] = {}
+    output: list[dict[str, Any]] = []
+    for row in rows:
+        if row.product_key not in templates:
+            templates[row.product_key] = await get_template(session, row.product_key)
+        template = templates[row.product_key]
+        specification = specifications.get(row.product_key)
+        output.append(
+            {
+                "id": row.id,
+                "catalog_product_id": row.catalog_product_id,
+                "product_name": row.product_name,
+                "product_key": row.product_key,
+                "product_specification_id": row.product_specification_id,
+                "schema_version": row.schema_version or (template.schema_version if template else None),
+                "schema_status": specification.status if specification else "missing",
+                "capabilities": row.capabilities_json or {},
+                "is_active": row.is_active,
+                "notes": row.notes,
+                "fields": [
+                    {
+                        "key": field.key,
+                        "label": field.label,
+                        "input_type": field.input_type,
+                        "unit_type": field.unit_type,
+                        "options": field.options,
+                    }
+                    for field in (template.fields if template else [])
+                    if field.is_active and field.key != "quantity"
+                ],
+            }
+        )
+    return output
+
+
+async def capability_map_for_suppliers(
+    session: AsyncSession,
+    supplier_ids: list[str],
+) -> dict[str, dict[str, dict[str, list[str]]]]:
+    if not supplier_ids:
+        return {}
+    rows = list(
+        (
+            await session.execute(
+                select(SupplierProductOffering).where(
+                    SupplierProductOffering.supplier_id.in_(supplier_ids),
+                    SupplierProductOffering.is_active.is_(True),
+                )
+            )
+        ).scalars()
+    )
+    grouped: dict[str, dict[str, list[dict[str, list[str]]]]] = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        grouped[row.supplier_id][row.product_key].append(row.capabilities_json or {})
+
+    output: dict[str, dict[str, dict[str, list[str]]]] = {}
+    for supplier_id, products in grouped.items():
+        output[supplier_id] = {}
+        for product_key, capability_sets in products.items():
+            common_keys = set.intersection(*(set(item) for item in capability_sets)) if capability_sets else set()
+            output[supplier_id][product_key] = {
+                key: list(
+                    dict.fromkeys(
+                        value
+                        for capability_set in capability_sets
+                        for value in capability_set.get(key, [])
+                    )
+                )
+                for key in common_keys
+            }
+    return output

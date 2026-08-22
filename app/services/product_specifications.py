@@ -16,7 +16,9 @@ from app.models.product_spec import (
     ProductSpecificationField,
     ProductSpecificationResource,
     ProductSpecificationVersion,
+    SupplierProductOffering,
 )
+from app.models.inquiry import Inquiry
 from app.services.fastener_spec_catalog import FASTENER_SPECIFICATIONS
 
 
@@ -255,6 +257,8 @@ async def save_draft(
         )
         session.add(spec)
         await session.flush()
+    elif spec.status == "archived":
+        raise ValueError("Restore the archived product specification before editing it")
 
     version: ProductSpecificationVersion | None = None
     if spec.draft_version:
@@ -329,6 +333,8 @@ async def publish_draft(
     spec = await session.get(ProductSpecification, spec_id, with_for_update=True)
     if not spec or not spec.draft_version:
         raise ValueError("No draft specification is available to publish")
+    if spec.status == "archived":
+        raise ValueError("Restore the archived product specification before publishing it")
     version = (
         await session.execute(
             select(ProductSpecificationVersion).where(
@@ -370,7 +376,27 @@ async def publish_draft(
 
 
 async def list_specifications(session: AsyncSession) -> list[dict[str, Any]]:
-    specs = list((await session.execute(select(ProductSpecification).order_by(ProductSpecification.product_name))).scalars())
+    supplier_count = (
+        select(func.count(SupplierProductOffering.id))
+        .where(SupplierProductOffering.product_specification_id == ProductSpecification.id)
+        .correlate(ProductSpecification)
+        .scalar_subquery()
+    )
+    inquiry_count = (
+        select(func.count(Inquiry.id))
+        .where(Inquiry.metadata_json["product_key"].astext == ProductSpecification.product_key)
+        .correlate(ProductSpecification)
+        .scalar_subquery()
+    )
+    rows = (
+        await session.execute(
+            select(
+                ProductSpecification,
+                supplier_count.label("supplier_offering_count"),
+                inquiry_count.label("inquiry_reference_count"),
+            ).order_by(ProductSpecification.product_name)
+        )
+    ).all()
     return [
         {
             "id": spec.id,
@@ -384,9 +410,81 @@ async def list_specifications(session: AsyncSession) -> list[dict[str, Any]]:
             "published_at": spec.published_at,
             "required_field_count": len(spec.required_fields or []),
             "updated_at": spec.updated_at,
+            "supplier_offering_count": supplier_offering_count,
+            "inquiry_reference_count": inquiry_reference_count,
+            "can_delete": supplier_offering_count == 0 and inquiry_reference_count == 0,
         }
-        for spec in specs
+        for spec, supplier_offering_count, inquiry_reference_count in rows
     ]
+
+
+async def specification_usage(
+    session: AsyncSession,
+    spec: ProductSpecification,
+) -> dict[str, int | bool]:
+    supplier_offering_count = (
+        await session.execute(
+            select(func.count(SupplierProductOffering.id)).where(
+                SupplierProductOffering.product_specification_id == spec.id
+            )
+        )
+    ).scalar_one()
+    inquiry_reference_count = (
+        await session.execute(
+            select(func.count(Inquiry.id)).where(
+                Inquiry.metadata_json["product_key"].astext == spec.product_key
+            )
+        )
+    ).scalar_one()
+    return {
+        "supplier_offering_count": supplier_offering_count,
+        "inquiry_reference_count": inquiry_reference_count,
+        "can_delete": supplier_offering_count == 0 and inquiry_reference_count == 0,
+    }
+
+
+async def archive_specification(
+    session: AsyncSession,
+    spec_id: str,
+) -> ProductSpecification:
+    spec = await session.get(ProductSpecification, spec_id, with_for_update=True)
+    if not spec:
+        raise ValueError("Product specification not found")
+    spec.status = "archived"
+    await session.flush()
+    return spec
+
+
+async def restore_specification(
+    session: AsyncSession,
+    spec_id: str,
+) -> ProductSpecification:
+    spec = await session.get(ProductSpecification, spec_id, with_for_update=True)
+    if not spec:
+        raise ValueError("Product specification not found")
+    if spec.status != "archived":
+        raise ValueError("Only an archived product specification can be restored")
+    spec.status = "published" if spec.published_version else "draft"
+    await session.flush()
+    return spec
+
+
+async def delete_unused_specification(
+    session: AsyncSession,
+    spec_id: str,
+) -> None:
+    spec = await session.get(ProductSpecification, spec_id, with_for_update=True)
+    if not spec:
+        raise ValueError("Product specification not found")
+    if spec.status != "archived":
+        raise ValueError("Archive the product specification before permanently deleting it")
+    usage = await specification_usage(session, spec)
+    if not usage["can_delete"]:
+        raise ValueError(
+            "This product is referenced by supplier offerings or inquiry history and can only remain archived"
+        )
+    await session.delete(spec)
+    await session.flush()
 
 
 async def specification_detail(session: AsyncSession, spec_id: str) -> dict[str, Any] | None:
@@ -427,8 +525,10 @@ async def specification_detail(session: AsyncSession, spec_id: str) -> dict[str,
             )
         ).scalars()
     )
+    usage = await specification_usage(session, spec)
     return {
         **(await _single_spec_summary(spec)),
+        **usage,
         "versions": version_items,
         "resources": [
             {

@@ -37,6 +37,7 @@ from app.schemas.interaction import ListRow, OutboundInteraction, ReplyButton
 from app.services.inquiry_reorder import REORDERABLE_INQUIRY_STATUSES, create_reorder_draft
 from app.services.inquiry_policy import mark_scope_metadata, routing_block_reason
 from app.services.mobile_push import MobilePushMessage
+from app.services.supplier_product_offerings import capability_map_for_suppliers
 from app.services.workflow_states import project_inquiry_state
 from app.services.whatsapp_routing_registry import (
     RoutingRegistryUnavailable,
@@ -1353,6 +1354,10 @@ class WorkflowOrchestrator:
             stmt = stmt.order_by(Supplier.embedding.cosine_distance(inquiry_vector))
 
         rows = (await session.execute(stmt)).all()
+        capabilities_by_supplier = await capability_map_for_suppliers(
+            session,
+            [supplier.id for supplier, _user in rows],
+        )
         routing_snapshot = None
         if settings.app_env == "production":
             try:
@@ -1395,9 +1400,9 @@ class WorkflowOrchestrator:
                         supplier_metadata.get("product_keys")
                         or catalog_selection_from_values(supplier.products or [])["product_keys"]
                     ),
+                    capabilities_by_product=capabilities_by_supplier.get(supplier.id, {}),
                     materials=supplier.materials or ["all"],
                     cities_served=supplier.cities_served or [],
-                    minimum_order_qty=supplier.minimum_order_qty,
                     distance_km=distance_km,
                     service_radius_km=service_radius_km,
                     response_score=supplier.response_score or 0.0,

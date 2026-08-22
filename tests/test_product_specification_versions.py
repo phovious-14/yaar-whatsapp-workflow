@@ -1,9 +1,11 @@
 import json
 
 import pytest
+from unittest.mock import AsyncMock
 
 from app.agentic.spec_templates import ProductSpecCatalog, ProductTemplate, SpecField, build_spec_prompt
-from app.models.product_spec import ProductSpecificationResource
+from app.models.product_spec import ProductSpecification, ProductSpecificationResource
+from app.services import product_specifications
 from app.services.fastener_spec_catalog import FASTENER_SPECIFICATIONS
 from app.services.product_specifications import structured_schemas_from_resource, validate_schema
 
@@ -181,3 +183,50 @@ def test_empty_structured_resource_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="does not contain"):
         structured_schemas_from_resource(resource)
+
+
+@pytest.mark.asyncio
+async def test_archive_and_restore_product_specification() -> None:
+    spec = ProductSpecification(
+        id="11111111-1111-4111-8111-111111111111",
+        category_key="fasteners",
+        product_key="bolts",
+        product_name="Bolts",
+        status="published",
+        published_version=2,
+    )
+    session = AsyncMock()
+    session.get.return_value = spec
+
+    await product_specifications.archive_specification(session, spec.id)
+    assert spec.status == "archived"
+
+    await product_specifications.restore_specification(session, spec.id)
+    assert spec.status == "published"
+
+
+@pytest.mark.asyncio
+async def test_referenced_product_cannot_be_permanently_deleted(monkeypatch) -> None:
+    spec = ProductSpecification(
+        id="22222222-2222-4222-8222-222222222222",
+        category_key="fasteners",
+        product_key="nuts",
+        product_name="Nuts",
+        status="archived",
+        published_version=1,
+    )
+    session = AsyncMock()
+    session.get.return_value = spec
+    monkeypatch.setattr(
+        product_specifications,
+        "specification_usage",
+        AsyncMock(return_value={
+            "supplier_offering_count": 1,
+            "inquiry_reference_count": 3,
+            "can_delete": False,
+        }),
+    )
+
+    with pytest.raises(ValueError, match="can only remain archived"):
+        await product_specifications.delete_unused_specification(session, spec.id)
+    session.delete.assert_not_awaited()
