@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import re
+
 
 FASTENER_PRODUCT_GROUPS: tuple[dict, ...] = (
     {
         "id": "bolts",
         "label": "Bolts",
+        "specification_key": "bolts",
         "products": (
             {"id": "hex-bolts", "name": "Hex bolts", "aliases": ("hex bolt",)},
             {"id": "carriage-bolts", "name": "Carriage bolts", "aliases": ("coach bolts",)},
@@ -22,6 +25,7 @@ FASTENER_PRODUCT_GROUPS: tuple[dict, ...] = (
     {
         "id": "screws",
         "label": "Screws",
+        "specification_key": "screws",
         "products": (
             {"id": "machine-screws", "name": "Machine screws", "aliases": ()},
             {"id": "self-tapping-screws", "name": "Self-tapping screws", "aliases": ("self tapping screw",)},
@@ -38,6 +42,7 @@ FASTENER_PRODUCT_GROUPS: tuple[dict, ...] = (
     {
         "id": "nuts",
         "label": "Nuts",
+        "specification_key": "nuts",
         "products": (
             {"id": "hex-nuts", "name": "Hex nuts", "aliases": ()},
             {"id": "lock-nuts", "name": "Lock nuts", "aliases": ("nyloc nuts", "nylon lock nuts")},
@@ -53,6 +58,7 @@ FASTENER_PRODUCT_GROUPS: tuple[dict, ...] = (
     {
         "id": "washers",
         "label": "Washers",
+        "specification_key": "washers",
         "products": (
             {"id": "plain-washers", "name": "Plain washers", "aliases": ("flat washers",)},
             {"id": "spring-washers", "name": "Spring washers", "aliases": ()},
@@ -65,8 +71,9 @@ FASTENER_PRODUCT_GROUPS: tuple[dict, ...] = (
     {
         "id": "rods-and-studs",
         "label": "Threaded rods and studs",
+        "specification_key": "studs",
         "products": (
-            {"id": "threaded-rods", "name": "Threaded rods", "aliases": ("threaded bars", "all thread rods")},
+            {"id": "threaded-rods", "name": "Threaded rods", "aliases": ("threaded bars", "all thread rods"), "specification_key": "threaded_rods"},
             {"id": "stud-bolts", "name": "Stud bolts", "aliases": ("studs",)},
             {"id": "double-end-studs", "name": "Double-end studs", "aliases": ()},
             {"id": "hanger-bolts", "name": "Hanger bolts", "aliases": ()},
@@ -75,6 +82,7 @@ FASTENER_PRODUCT_GROUPS: tuple[dict, ...] = (
     {
         "id": "rivets",
         "label": "Rivets",
+        "specification_key": "rivets",
         "products": (
             {"id": "blind-rivets", "name": "Blind rivets", "aliases": ("pop rivets",)},
             {"id": "solid-rivets", "name": "Solid rivets", "aliases": ()},
@@ -85,6 +93,7 @@ FASTENER_PRODUCT_GROUPS: tuple[dict, ...] = (
     {
         "id": "anchors",
         "label": "Anchors",
+        "specification_key": "anchors",
         "products": (
             {"id": "wall-plugs", "name": "Wall plugs", "aliases": ("rawl plugs",)},
             {"id": "wedge-anchors", "name": "Wedge anchors", "aliases": ()},
@@ -97,30 +106,32 @@ FASTENER_PRODUCT_GROUPS: tuple[dict, ...] = (
     {
         "id": "pins-and-retainers",
         "label": "Pins and retainers",
+        "specification_key": "pins",
         "products": (
             {"id": "cotter-pins", "name": "Cotter pins", "aliases": ("split pins",)},
             {"id": "dowel-pins", "name": "Dowel pins", "aliases": ()},
             {"id": "spring-pins", "name": "Spring pins", "aliases": ("roll pins",)},
             {"id": "clevis-pins", "name": "Clevis pins", "aliases": ()},
-            {"id": "circlips", "name": "Circlips", "aliases": ("snap rings",)},
-            {"id": "retaining-rings", "name": "Retaining rings", "aliases": ()},
+            {"id": "circlips", "name": "Circlips", "aliases": ("snap rings",), "specification_key": "circlips"},
+            {"id": "retaining-rings", "name": "Retaining rings", "aliases": (), "specification_key": "circlips"},
         ),
     },
     {
         "id": "clamps-and-ties",
         "label": "Clamps and ties",
+        "specification_key": "clamps",
         "products": (
             {"id": "hose-clamps", "name": "Hose clamps", "aliases": ("jubilee clips",)},
             {"id": "pipe-clamps", "name": "Pipe clamps", "aliases": ()},
             {"id": "p-clips", "name": "P-clips", "aliases": ("p clips",)},
-            {"id": "cable-ties", "name": "Cable ties", "aliases": ("zip ties",)},
+            {"id": "cable-ties", "name": "Cable ties", "aliases": ("zip ties",), "specification_key": "cable_ties"},
         ),
     },
 )
 
 
 FASTENER_PRODUCTS_BY_ID = {
-    product["id"]: product
+    product["id"]: {**product, "specification_key": product.get("specification_key", group["specification_key"])}
     for group in FASTENER_PRODUCT_GROUPS
     for product in group["products"]
 }
@@ -143,7 +154,54 @@ def product_names_from_ids(product_ids: list[str]) -> list[str]:
     return list(dict.fromkeys(FASTENER_PRODUCTS_BY_ID[product_id]["name"] for product_id in product_ids))
 
 
-def public_onboarding_options() -> dict:
+def product_keys_from_ids(product_ids: list[str]) -> list[str]:
+    """Resolve detailed catalog selections to stable specification families."""
+    product_names_from_ids(product_ids)
+    return list(
+        dict.fromkeys(
+            FASTENER_PRODUCTS_BY_ID[product_id]["specification_key"]
+            for product_id in product_ids
+        )
+    )
+
+
+def _normalize_catalog_value(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
+
+
+FASTENER_PRODUCT_ID_BY_VALUE = {
+    _normalize_catalog_value(value): product_id
+    for product_id, product in FASTENER_PRODUCTS_BY_ID.items()
+    for value in (product_id, product["name"], *product["aliases"])
+}
+
+
+def catalog_selection_from_values(values: list[str]) -> dict[str, list[str]]:
+    """Split legacy display values into canonical catalog capabilities and custom entries."""
+    product_ids: list[str] = []
+    custom_products: list[str] = []
+    for value in values:
+        cleaned = str(value).strip()
+        if not cleaned:
+            continue
+        product_id = FASTENER_PRODUCT_ID_BY_VALUE.get(_normalize_catalog_value(cleaned))
+        if product_id:
+            product_ids.append(product_id)
+        else:
+            custom_products.append(cleaned)
+    product_ids = list(dict.fromkeys(product_ids))
+    return {
+        "product_ids": product_ids,
+        "product_names": product_names_from_ids(product_ids),
+        "product_keys": product_keys_from_ids(product_ids),
+        "custom_products": list(dict.fromkeys(custom_products)),
+    }
+
+
+def public_onboarding_options(
+    specifications_by_key: dict[str, dict] | None = None,
+) -> dict:
+    specifications_by_key = specifications_by_key or {}
     return {
         "business_types": list(BUSINESS_TYPES),
         "product_groups": [
@@ -155,6 +213,16 @@ def public_onboarding_options() -> dict:
                         "id": product["id"],
                         "name": product["name"],
                         "aliases": list(product["aliases"]),
+                        "product_key": product.get("specification_key", group["specification_key"]),
+                        "product_specification_id": specifications_by_key.get(
+                            product.get("specification_key", group["specification_key"]), {}
+                        ).get("id"),
+                        "schema_status": specifications_by_key.get(
+                            product.get("specification_key", group["specification_key"]), {}
+                        ).get("status", "missing"),
+                        "schema_ready": specifications_by_key.get(
+                            product.get("specification_key", group["specification_key"]), {}
+                        ).get("status") == "published",
                     }
                     for product in group["products"]
                 ],

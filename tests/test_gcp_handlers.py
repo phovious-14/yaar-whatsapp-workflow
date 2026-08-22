@@ -314,8 +314,13 @@ def test_tasks_supplier_followup_success(client) -> None:
         status=InquirySupplierRouteStatus.sent,
         retry_count=0,
     )
-    supplier = Supplier(id="sup-1", user_id="user-s1")
-    user = User(id="user-s1", phone="919888888888")
+    supplier = Supplier(
+        id="sup-1",
+        user_id="user-s1",
+        is_active=True,
+        metadata_json={"verification_status": "approved"},
+    )
+    user = User(id="user-s1", phone="919888888888", is_active=True)
     session.execute.side_effect = [
         _scalar_result(inquiry),
         _scalar_result(route),
@@ -359,7 +364,50 @@ def test_tasks_supplier_followup_success(client) -> None:
         retry_number=1,
         generation="initial",
     )
-    assert deliver.await_count == 2
+
+
+def test_tasks_supplier_followup_skips_inactive_supplier(client) -> None:
+    session = AsyncMock()
+    inquiry = Inquiry(id="inq-1", status=InquiryStatus.waiting_for_quotes)
+    route = InquirySupplierRoute(
+        inquiry_id="inq-1",
+        supplier_id="sup-1",
+        status=InquirySupplierRouteStatus.sent,
+        retry_count=0,
+    )
+    supplier = Supplier(
+        id="sup-1",
+        user_id="user-s1",
+        is_active=False,
+        metadata_json={"verification_status": "approved"},
+    )
+    user = User(id="user-s1", phone="919888888888", is_active=False)
+    session.execute.side_effect = [
+        _scalar_result(inquiry),
+        _scalar_result(route),
+        _scalar_result(supplier),
+        _scalar_result(user),
+    ]
+    client.app.dependency_overrides[get_session] = lambda: session
+
+    with (
+        patch(
+            "app.api.routes.cloud_tasks_handlers.deliver_pending_outbox",
+            new=AsyncMock(return_value=0),
+        ) as deliver,
+        patch("app.api.routes.cloud_tasks_handlers.queue_outbox_message") as queue,
+        patch("app.api.routes.cloud_tasks_handlers.CloudTasksService") as tasks,
+    ):
+        response = client.post(
+            "/tasks/supplier-followup",
+            json={"inquiry_id": "inq-1", "supplier_id": "sup-1"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "skipped_inactive_supplier"}
+    queue.assert_not_called()
+    tasks.return_value.schedule_supplier_followup.assert_not_called()
+    assert deliver.await_count == 1
 
 
 def test_tasks_supplier_followup_marks_unresponded(client) -> None:

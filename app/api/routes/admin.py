@@ -8,10 +8,10 @@ import secrets
 import time
 from typing import Any, Literal
 from uuid import UUID, uuid4
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, and_, or_, func
+from sqlalchemy import select, and_, or_, func, delete, update, text
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
 
@@ -44,9 +44,14 @@ from app.models.support_request import SupportRequest, SupportRequestStatus
 from app.models.support_message import SupportMessage, SupportMessageSender
 from app.models.audit import AuditLog
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
+from app.models.credit import SupplierCreditTransaction, SupplierPaymentTransaction
+from app.models.conversation import ConversationState
+from app.models.outbox import OutboundMessageOutbox, OutboxStatus
 from app.services.mobile_push import MobilePushMessage, dispatch_mobile_pushes
 from app.services.fastener_catalog import (
     BUSINESS_TYPES,
+    catalog_selection_from_values,
+    product_keys_from_ids,
     product_names_from_ids,
     public_onboarding_options,
 )
@@ -125,6 +130,25 @@ class ApproveFeedbackSpecPayload(BaseModel):
     spec_key: str = Field(pattern=r"^[a-z][a-z0-9_]{1,39}$")
 
 
+class ProductSpecificationDraftPayload(BaseModel):
+    category_key: Literal["fasteners"] = "fasteners"
+    product_key: str = Field(pattern=r"^[a-z][a-z0-9_]{1,79}$")
+    product_name: str = Field(min_length=2, max_length=180)
+    aliases: list[str] = Field(default_factory=list, max_length=100)
+    fields: list[dict[str, Any]] = Field(min_length=1, max_length=100)
+    source_summary: str | None = Field(default=None, max_length=2000)
+
+
+class GenerateSpecificationFromResourcePayload(BaseModel):
+    product_key: str = Field(pattern=r"^[a-z][a-z0-9_]{1,79}$")
+    product_name: str = Field(min_length=2, max_length=180)
+    aliases: list[str] = Field(default_factory=list, max_length=100)
+
+
+class PreviewSpecificationPayload(BaseModel):
+    answers: dict[str, Any] = Field(default_factory=dict)
+
+
 class RouteSuppliersPayload(BaseModel):
     supplier_ids: list[str] = Field(min_length=1, max_length=50)
 
@@ -171,6 +195,8 @@ class UpdateSupplierPayload(BaseModel):
     service_radius_km: int | None = Field(default=None, ge=1, le=500)
     categories: list[str] | None = Field(default=None, max_length=100)
     products: list[str] | None = Field(default=None, max_length=200)
+    product_ids: list[str] | None = Field(default=None, max_length=100)
+    custom_products: list[str] | None = Field(default=None, max_length=25)
     materials: list[str] | None = Field(default=None, max_length=100)
     minimum_order_qty: int | None = Field(default=None, ge=1, le=999_999_999)
     delivery_available: bool | None = None
@@ -630,7 +656,9 @@ async def get_inquiry_detail(
             "sent_at": r.sent_at,
             "replied_at": r.replied_at,
             "retry_count": r.retry_count,
-            "last_error": r.last_error
+            "last_error": r.last_error,
+            "delivery_status": (r.metadata_json or {}).get("delivery_status"),
+            "delivery_attempts": (r.metadata_json or {}).get("delivery_attempts", 0),
         }
         for r, s, u in routes_result
     ]
@@ -800,26 +828,37 @@ async def approve_feedback_spec(
     if not row:
         raise HTTPException(status_code=404, detail="Product specification template not found")
         
-    required = list(row.required_fields or [])
-    optional = list(row.optional_fields or [])
-    fields = list(row.fields or [])
-    
-    if spec_key not in required:
-        required.append(spec_key)
+    from app.services.product_specifications import save_draft, specification_detail
+
+    detail = await specification_detail(session, row.id)
+    versions = detail.get("versions", []) if detail else []
+    base_version = next((version for version in versions if version["status"] == "draft"), None)
+    if not base_version:
+        base_version = next((version for version in versions if version["status"] == "published"), None)
+    fields = list(base_version.get("fields", [])) if base_version else list(row.fields or [])
+    if spec_key not in {field.get("key") for field in fields}:
         label = spec_key.replace("_", " ").title()
         fields.append({
             "key": spec_key,
             "label": label,
             "question": f"What {label.lower()} do you need?",
-            "options": []
+            "requirement_level": "required",
+            "input_type": "text",
+            "options": [],
+            "allow_custom": True,
+            "allow_unknown": False,
+            "asked_from": "buyer",
+            "is_active": True,
         })
-        row.required_fields = required
-        row.optional_fields = []
-        row.fields = fields
-        from sqlalchemy.orm.attributes import flag_modified
-        flag_modified(row, "required_fields")
-        flag_modified(row, "optional_fields")
-        flag_modified(row, "fields")
+        await save_draft(
+            session,
+            category_key=row.category_key,
+            product_key=row.product_key,
+            product_name=(base_version or {}).get("product_name") or row.product_name,
+            aliases=(base_version or {}).get("aliases") or row.aliases or [],
+            fields=fields,
+            source_summary=f"Admin feedback proposal from inquiry {inquiry.id}. Review before publishing.",
+        )
         
     inquiry_meta = dict(inquiry.metadata_json or {})
     feedback_specs = inquiry_meta.get("feedback_specs", {})
@@ -832,7 +871,7 @@ async def approve_feedback_spec(
     _audit_admin(session, "feedback_spec_approved", "inquiry", inquiry.id, {"spec_key": spec_key, "product_key": product_key})
         
     await session.commit()
-    return {"status": "success", "message": f"Feedback specification '{spec_key}' approved and added to catalog for product '{product_key}'."}
+    return {"status": "success", "message": f"Feedback specification '{spec_key}' was added to the draft for '{product_key}'. Publish it from Product Specifications after review."}
 
 
 @router.post("/admin/api/inquiries/{id}/route-suppliers")
@@ -884,6 +923,7 @@ async def route_suppliers(
                     shop_name=supplier.shop_name,
                     categories=supplier.categories or [],
                     products=supplier.products or [],
+                    product_keys=_supplier_product_keys(supplier),
                     materials=supplier.materials or [],
                     is_active=supplier.is_active,
                 )
@@ -908,11 +948,16 @@ async def route_suppliers(
         if existing_route:
             if existing_route.status in {InquirySupplierRouteStatus.replied, InquirySupplierRouteStatus.declined}:
                 continue
-            existing_route.status = InquirySupplierRouteStatus.sent
-            existing_route.sent_at = datetime.now(UTC)
+            route_metadata = dict(existing_route.metadata_json or {})
+            route_metadata.pop("provider_message_id", None)
+            route_metadata.pop("delivery_status", None)
+            route_metadata.pop("latest_delivery_status", None)
+            existing_route.status = InquirySupplierRouteStatus.queued
+            existing_route.sent_at = None
+            existing_route.last_error = None
             existing_route.retry_count = 0
             existing_route.metadata_json = {
-                **(existing_route.metadata_json or {}),
+                **route_metadata,
                 "short_code": code,
                 "followup_generation": followup_generation,
             }
@@ -921,8 +966,8 @@ async def route_suppliers(
             route = InquirySupplierRoute(
                 inquiry_id=id,
                 supplier_id=supplier_id,
-                status=InquirySupplierRouteStatus.sent,
-                sent_at=datetime.now(UTC),
+                status=InquirySupplierRouteStatus.queued,
+                sent_at=None,
                 retry_count=0,
                 metadata_json={
                     "short_code": code,
@@ -949,11 +994,14 @@ async def route_suppliers(
             source_message_id=source_id,
             index=outbound_index,
             to_phone=user.phone,
-            kind="interaction",
+            kind="interactive_list",
             body=supplier_body,
-            interaction=interaction_payload(
-                OutboundInteraction(body=supplier_body, rows=[ListRow(**row) for row in rows], list_button_text="Quote Options")
-            ),
+            payload={
+                **interaction_payload(
+                    OutboundInteraction(body=supplier_body, rows=[ListRow(**row) for row in rows], list_button_text="Quote Options")
+                ),
+                "route_id": route_record.id,
+            },
         )
         outbound_index += 1
         push_messages.append(
@@ -1027,9 +1075,9 @@ async def send_summary(
                      source_message_id=source_id,
                      index=index,
                      to_phone=msg.to_phone,
-                     kind="interaction",
+                     kind=("interactive_list" if msg.interaction.rows else "interactive_buttons"),
                      body=msg.interaction.body,
-                     interaction=interaction_payload(msg.interaction),
+                     payload=interaction_payload(msg.interaction),
                  )
              else:
                  queue_outbox_message(
@@ -1062,7 +1110,12 @@ async def close_inquiry(
             select(InquirySupplierRoute).where(
                 InquirySupplierRoute.inquiry_id == id,
                 InquirySupplierRoute.status.in_(
-                    [InquirySupplierRouteStatus.sent, InquirySupplierRouteStatus.no_response]
+                    [
+                        InquirySupplierRouteStatus.queued,
+                        InquirySupplierRouteStatus.sent,
+                        InquirySupplierRouteStatus.failed,
+                        InquirySupplierRouteStatus.no_response,
+                    ]
                 ),
             )
         )
@@ -1104,7 +1157,9 @@ async def retry_parsing(
         "product_category": intake_plan.extraction.product_category,
         "product_key": intake_plan.extraction.product_key,
         "product_name": intake_plan.extraction.product_name,
-        "extraction_confidence": intake_plan.extraction.confidence
+        "extraction_confidence": intake_plan.extraction.confidence,
+        "spec_schema_version": intake_plan.specification.schema_version if intake_plan.specification else None,
+        "spec_schema_snapshot": intake_plan.specification.snapshot() if intake_plan.specification else None,
     }
     mark_scope_metadata(inquiry)
     
@@ -1207,6 +1262,8 @@ async def get_suppliers(
             "location": s.location,
             "categories": s.categories,
             "products": s.products,
+            "product_ids": (s.metadata_json or {}).get("product_ids") or [],
+            "product_keys": _supplier_product_keys(s),
             "materials": s.materials,
             "response_score": s.response_score,
             "quote_quality_score": s.quote_quality_score,
@@ -1219,6 +1276,7 @@ async def get_suppliers(
             "business_type": (s.metadata_json or {}).get("business_type"),
             "gps": (s.metadata_json or {}).get("gps"),
             "service_radius_km": (s.metadata_json or {}).get("service_radius_km", 50),
+            "can_remove": settings.app_env == "staging",
         }
         for s, u in results
     ]
@@ -1226,9 +1284,27 @@ async def get_suppliers(
 
 @router.get("/admin/api/supplier-onboarding/options")
 async def get_supplier_onboarding_options(
+    session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth),
 ):
-    options = public_onboarding_options()
+    specification_rows = (
+        await session.execute(
+            text(
+                "SELECT id, product_key, "
+                "COALESCE(to_jsonb(product_specifications)->>'status', 'published') AS status "
+                "FROM product_specifications"
+            )
+        )
+    ).mappings()
+    options = public_onboarding_options(
+        {
+            specification["product_key"]: {
+                "id": str(specification["id"]),
+                "status": specification["status"],
+            }
+            for specification in specification_rows
+        }
+    )
     directory = await load_production_testers()
     return {
         **options,
@@ -1276,6 +1352,40 @@ async def _assert_staging_tester_identity(phone: str) -> None:
             detail="Choose an active production Test Routing number for a staging supplier.",
         )
 
+
+def _catalog_metadata(
+    product_ids: list[str],
+    custom_products: list[str],
+) -> dict[str, Any]:
+    return {
+        "product_ids": list(dict.fromkeys(product_ids)),
+        "product_keys": product_keys_from_ids(product_ids),
+        "custom_products": list(dict.fromkeys(custom_products)),
+    }
+
+
+def _supplier_product_keys(supplier: Supplier) -> list[str]:
+    stored = (supplier.metadata_json or {}).get("product_keys") or []
+    if stored:
+        return list(dict.fromkeys(str(value) for value in stored if value))
+    return catalog_selection_from_values(supplier.products or [])["product_keys"]
+
+
+def _require_supplier_catalog(supplier: Supplier, action: str) -> None:
+    if not supplier.products:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Select at least one fastener product before {action}",
+        )
+    if not _supplier_product_keys(supplier):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Select at least one catalog fastener linked to a product specification. "
+                "Custom products alone cannot receive automated routing."
+            ),
+        )
+
 @router.post("/admin/api/suppliers/create")
 async def create_supplier(
     data: CreateSupplierPayload,
@@ -1292,11 +1402,24 @@ async def create_supplier(
     routing_state = await _supplier_phone_routing_state(session, phone)
 
     try:
-        selected_products = product_names_from_ids(data.product_ids) if data.product_ids else data.products
+        if data.product_ids:
+            selected_product_ids = list(dict.fromkeys(data.product_ids))
+            selected_products = product_names_from_ids(selected_product_ids)
+            inferred_custom_products: list[str] = []
+        else:
+            legacy_selection = catalog_selection_from_values(data.products)
+            selected_product_ids = legacy_selection["product_ids"]
+            selected_products = legacy_selection["product_names"]
+            inferred_custom_products = legacy_selection["custom_products"]
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     custom_products = list(
-        dict.fromkeys(product.strip() for product in data.custom_products if product.strip())
+        dict.fromkeys(
+            [
+                *inferred_custom_products,
+                *(product.strip() for product in data.custom_products if product.strip()),
+            ]
+        )
     )
     selected_products = list(dict.fromkeys([*selected_products, *custom_products]))
     business_type_ids = {item["id"] for item in BUSINESS_TYPES}
@@ -1314,8 +1437,14 @@ async def create_supplier(
             raise HTTPException(status_code=422, detail="Enter the supplier's primary city before activation")
         if not gps:
             raise HTTPException(status_code=422, detail="Pin the supplier's shop location on the map before activation")
-        if not selected_products:
-            raise HTTPException(status_code=422, detail="Select at least one fastener product before activation")
+        if not selected_product_ids:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Select at least one catalog fastener linked to a product specification. "
+                    "Custom products alone cannot receive automated routing."
+                ),
+            )
 
     user_stmt = select(User).where(
         User.phone.in_(phone_lookup_values(phone, settings.default_country_code))
@@ -1364,10 +1493,10 @@ async def create_supplier(
             "active" if should_activate else "awaiting_release" if routing_state != "production" else "draft"
         ),
         "onboarding_source": "admin",
-        "onboarding_version": 2,
+        "onboarding_version": 3,
         "business_type": data.business_type,
         "gstin": gstin,
-        "custom_products": custom_products,
+        **_catalog_metadata(selected_product_ids, custom_products),
         "gps": gps,
         "service_radius_km": data.service_radius_km,
         "activated_at": now if should_activate else None,
@@ -1487,6 +1616,8 @@ async def get_supplier_detail(
             "location": supplier.location,
             "categories": supplier.categories,
             "products": supplier.products,
+            "product_ids": (supplier.metadata_json or {}).get("product_ids") or [],
+            "product_keys": _supplier_product_keys(supplier),
             "materials": supplier.materials,
             "minimum_order_qty": supplier.minimum_order_qty,
             "delivery_available": supplier.delivery_available,
@@ -1520,6 +1651,42 @@ async def update_supplier(
         await _assert_supplier_phone_can_activate(session, user.phone_e164)
     gps_update = updates.pop("gps", None) if "gps" in updates else None
     radius_update = updates.pop("service_radius_km", None) if "service_radius_km" in updates else None
+    product_ids_update = updates.pop("product_ids", None) if "product_ids" in updates else None
+    custom_products_update = updates.pop("custom_products", None) if "custom_products" in updates else None
+    if product_ids_update is not None:
+        try:
+            canonical_products = product_names_from_ids(product_ids_update)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        custom_products = list(
+            dict.fromkeys(
+                product.strip()
+                for product in (custom_products_update or [])
+                if product.strip()
+            )
+        )
+        supplier.products = [*canonical_products, *custom_products]
+        supplier.metadata_json = {
+            **(supplier.metadata_json or {}),
+            **_catalog_metadata(product_ids_update, custom_products),
+            "onboarding_version": 3,
+        }
+        updates.pop("products", None)
+    elif updates.get("products") is not None:
+        legacy_selection = catalog_selection_from_values(updates["products"])
+        supplier.products = [
+            *legacy_selection["product_names"],
+            *legacy_selection["custom_products"],
+        ]
+        supplier.metadata_json = {
+            **(supplier.metadata_json or {}),
+            **_catalog_metadata(
+                legacy_selection["product_ids"],
+                legacy_selection["custom_products"],
+            ),
+            "onboarding_version": 3,
+        }
+        updates.pop("products", None)
     if "contact_name" in updates and user:
         user.name = updates["contact_name"]
     if "is_active" in updates:
@@ -1533,8 +1700,6 @@ async def update_supplier(
         supplier.location = updates["location"]
     if updates.get("categories") is not None:
         supplier.categories = updates["categories"]
-    if updates.get("products") is not None:
-        supplier.products = updates["products"]
     if updates.get("materials") is not None:
         supplier.materials = updates["materials"]
     if "minimum_order_qty" in updates:
@@ -1562,8 +1727,7 @@ async def update_supplier(
             raise HTTPException(status_code=422, detail="Enter the supplier's primary city before activation")
         if not _clean_gps((supplier.metadata_json or {}).get("gps")):
             raise HTTPException(status_code=422, detail="Pin the supplier's shop location on the map before activation")
-        if not supplier.products:
-            raise HTTPException(status_code=422, detail="Select at least one fastener product before activation")
+        _require_supplier_catalog(supplier, "activation")
         
     from sqlalchemy.orm.attributes import flag_modified
     flag_modified(supplier, "categories")
@@ -1606,14 +1770,103 @@ async def deactivate_supplier(
     user = await session.get(User, supplier.user_id)
     if user:
         user.is_active = False
-        await _enqueue_outbound_message(
-            "app.workers.tasks.send_buyer_message",
-            user.phone,
-            "Your Yaar supplier account has been deactivated. You will no longer receive new sourcing inquiries on WhatsApp."
+        await session.execute(
+            update(OutboundMessageOutbox)
+            .where(
+                OutboundMessageOutbox.to_phone == user.phone,
+                OutboundMessageOutbox.status == OutboxStatus.pending,
+            )
+            .values(
+                status=OutboxStatus.failed,
+                last_error="Cancelled because the supplier was deactivated",
+            )
         )
     _audit_admin(session, "supplier.paused", "supplier", supplier.id)
     await session.commit()
     return {"status": "success"}
+
+
+@router.delete("/admin/api/suppliers/{id}")
+async def remove_test_supplier(
+    id: UUID,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    if settings.app_env != "staging":
+        raise HTTPException(
+            status_code=403,
+            detail="Supplier removal is available only in the staging admin.",
+        )
+
+    supplier = await session.get(Supplier, str(id))
+    if not supplier:
+        raise HTTPException(status_code=404, detail="Supplier not found")
+    user = await session.get(User, supplier.user_id)
+    supplier_name = supplier.shop_name
+    supplier_id = supplier.id
+    phone = user.phone if user else None
+
+    quote_ids = select(Quote.id).where(Quote.supplier_id == supplier_id)
+    await session.execute(
+        update(MessageLog)
+        .where(MessageLog.quote_id.in_(quote_ids))
+        .values(quote_id=None)
+    )
+    await session.execute(
+        delete(SupplierCreditTransaction).where(
+            SupplierCreditTransaction.supplier_id == supplier_id
+        )
+    )
+    await session.execute(
+        delete(SupplierPaymentTransaction).where(
+            SupplierPaymentTransaction.supplier_id == supplier_id
+        )
+    )
+    await session.execute(delete(Quote).where(Quote.supplier_id == supplier_id))
+    await session.execute(
+        delete(InquirySupplierRoute).where(
+            InquirySupplierRoute.supplier_id == supplier_id
+        )
+    )
+    await session.execute(delete(Supplier).where(Supplier.id == supplier_id))
+
+    if user:
+        user.is_active = False
+        conversation = (
+            await session.execute(
+                select(ConversationState).where(ConversationState.user_id == user.id)
+            )
+        ).scalar_one_or_none()
+        if conversation:
+            conversation.active_inquiry_id = None
+            conversation.current_state = "registered"
+            conversation.last_intent = None
+            conversation.metadata_json = {}
+        await session.execute(
+            update(OutboundMessageOutbox)
+            .where(
+                OutboundMessageOutbox.to_phone == user.phone,
+                OutboundMessageOutbox.status == OutboxStatus.pending,
+            )
+            .values(
+                status=OutboxStatus.failed,
+                last_error="Cancelled because the staging supplier was removed",
+            )
+        )
+
+    _audit_admin(
+        session,
+        "supplier.removed",
+        "supplier",
+        supplier_id,
+        {"shop_name": supplier_name, "phone": phone, "environment": settings.app_env},
+    )
+    await session.commit()
+    return {
+        "status": "success",
+        "supplier_id": supplier_id,
+        "requires_onboarding": True,
+    }
 
 @router.post("/admin/api/suppliers/{id}/activate")
 async def activate_supplier(
@@ -1632,8 +1885,7 @@ async def activate_supplier(
         raise HTTPException(status_code=422, detail="Enter the supplier's primary city before activation")
     if not _clean_gps((supplier.metadata_json or {}).get("gps")):
         raise HTTPException(status_code=422, detail="Pin the supplier's shop location on the map before activation")
-    if not supplier.products:
-        raise HTTPException(status_code=422, detail="Select at least one fastener product before activation")
+    _require_supplier_catalog(supplier, "activation")
     supplier.is_active = True
     supplier.metadata_json = {
         **(supplier.metadata_json or {}),
@@ -1670,8 +1922,7 @@ async def approve_supplier(
         raise HTTPException(status_code=422, detail="Enter the supplier's primary city before approval")
     if not _clean_gps((supplier.metadata_json or {}).get("gps")):
         raise HTTPException(status_code=422, detail="Pin the supplier's shop location on the map before approval")
-    if not supplier.products:
-        raise HTTPException(status_code=422, detail="Select at least one fastener product before approval")
+    _require_supplier_catalog(supplier, "approval")
         
     supplier.is_active = True
     supplier.metadata_json = {
@@ -2306,8 +2557,7 @@ async def release_whatsapp_routing_rule(
         raise HTTPException(status_code=422, detail="Enter the supplier's primary city before release")
     if not _clean_gps((supplier.metadata_json or {}).get("gps")):
         raise HTTPException(status_code=422, detail="Pin the supplier's shop location before release")
-    if not supplier.products:
-        raise HTTPException(status_code=422, detail="Select at least one fastener product before release")
+    _require_supplier_catalog(supplier, "release")
 
     now = datetime.now(UTC)
     before = _routing_rule_dict(rule)
@@ -2494,4 +2744,323 @@ async def get_credit_stats(
         "total_spent": int(total_spent),
         "total_outstanding_balance": int(total_balance)
     }
+
+
+@router.get("/admin/api/product-specifications/import-template")
+async def download_product_specification_import_template(
+    authenticated: bool = Depends(check_admin_auth),
+):
+    content = (
+        "category_key,product_key,product_name,product_aliases,field_key,label,question,"
+        "requirement_level,input_type,unit_type,options,allow_custom,allow_unknown\n"
+        "fasteners,bolts,Bolts,bolt|hex bolt,diameter,Thread diameter,"
+        "What thread diameter do you need?,required,single_select,metric_thread,"
+        "M6|M8|M10,true,false\n"
+    )
+    return PlainTextResponse(
+        content,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="yaar-fastener-spec-template.csv"'},
+    )
+
+
+@router.post("/admin/api/product-specifications/seed-fasteners")
+async def seed_fastener_product_specifications(
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.services.product_specifications import seed_fastener_drafts
+
+    try:
+        items = await seed_fastener_drafts(session)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    _audit_admin(session, "fastener_spec_drafts_seeded", "product_specification", "catalog", {"count": len(items)})
+    await session.commit()
+    return {"status": "success", "count": len(items), "items": items}
+
+
+@router.post("/admin/api/product-specifications/resources")
+async def upload_product_specification_resource(
+    file: UploadFile = File(...),
+    product_specification_id: str | None = Form(default=None),
+    source_url: str | None = Form(default=None),
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.models.product_spec import ProductSpecification
+    from app.services.product_specifications import MAX_RESOURCE_BYTES, store_resource
+
+    if product_specification_id and not await session.get(ProductSpecification, product_specification_id):
+        raise HTTPException(status_code=404, detail="Product specification not found")
+    content = await file.read(MAX_RESOURCE_BYTES + 1)
+    if len(content) > MAX_RESOURCE_BYTES:
+        raise HTTPException(status_code=413, detail="Resource must be 5 MB or smaller")
+    try:
+        resource = await store_resource(
+            session,
+            content=content,
+            file_name=file.filename or "reference.txt",
+            mime_type=file.content_type,
+            product_specification_id=product_specification_id,
+            source_url=source_url,
+        )
+    except (ValueError, OSError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    _audit_admin(
+        session,
+        "product_spec_resource_uploaded",
+        "product_specification_resource",
+        resource.id,
+        {"file_name": resource.file_name, "product_specification_id": product_specification_id},
+    )
+    await session.commit()
+    return {
+        "status": "success",
+        "resource": {
+            "id": resource.id,
+            "file_name": resource.file_name,
+            "mime_type": resource.mime_type,
+            "parse_status": resource.parse_status,
+            "product_specification_id": resource.product_specification_id,
+        },
+    }
+
+
+@router.post("/admin/api/product-specifications/resources/{resource_id}/import")
+async def import_structured_product_specification_resource(
+    resource_id: str,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.models.product_spec import ProductSpecificationResource
+    from app.services.product_specifications import save_draft, structured_schemas_from_resource
+
+    resource = await session.get(ProductSpecificationResource, resource_id, with_for_update=True)
+    if not resource:
+        raise HTTPException(status_code=404, detail="Specification resource not found")
+    try:
+        schemas = structured_schemas_from_resource(resource)
+        if not schemas:
+            raise ValueError("The resource does not contain any product specifications")
+        items = []
+        # A multi-product resource is one operation: never keep the early drafts
+        # when a later row is invalid.
+        async with session.begin_nested():
+            for schema in schemas:
+                spec, version = await save_draft(
+                    session,
+                    category_key=schema.get("category_key") or "fasteners",
+                    product_key=schema["product_key"],
+                    product_name=schema.get("product_name") or schema.get("label") or schema["product_key"].replace("_", " ").title(),
+                    aliases=schema.get("aliases") or [],
+                    fields=schema.get("fields") or [],
+                    source_summary=f"Draft imported from {resource.file_name or 'external resource'}.",
+                )
+                if len(schemas) == 1:
+                    resource.product_specification_id = spec.id
+                    resource.version_id = version.id
+                items.append({"id": spec.id, "product_key": spec.product_key, "draft_version": version.version_number})
+        resource.parse_status = "draft_created"
+        resource.parse_error = None
+    except (KeyError, TypeError, ValueError) as error:
+        resource.parse_status = "failed"
+        resource.parse_error = str(error)[:2000]
+        await session.commit()
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    _audit_admin(session, "product_spec_resource_imported", "product_specification_resource", resource.id, {"draft_count": len(items)})
+    await session.commit()
+    return {"status": "success", "count": len(items), "items": items}
+
+
+@router.post("/admin/api/product-specifications/resources/{resource_id}/generate-draft")
+async def generate_product_specification_draft_from_resource(
+    resource_id: str,
+    data: GenerateSpecificationFromResourcePayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.agentic.adk_adapter import is_live_agent_enabled, load_google_adk_agent_class, run_adk_agent
+    from app.agentic.research_agent import ResearchSpecificationOutput
+    from app.models.product_spec import ProductSpecificationResource
+    from app.services.product_specifications import save_draft
+
+    resource = await session.get(ProductSpecificationResource, resource_id, with_for_update=True)
+    if not resource:
+        raise HTTPException(status_code=404, detail="Specification resource not found")
+    if not is_live_agent_enabled():
+        raise HTTPException(status_code=503, detail="AI draft generation is not enabled in this environment")
+    Agent = load_google_adk_agent_class()
+    agent = Agent(
+        name="yaar_admin_fastener_spec_research",
+        model=settings.gemini_model,
+        instruction=(
+            "Extract a complete fastener purchasing specification schema from the supplied reference. "
+            "Do not invent standards or option values absent from the reference. Extract every purchasing field the reference defines. "
+            "Every extracted field needs a precise buyer-facing question and is required by default; an admin may relax it later. "
+            "Quantity must be required. Return only the output schema."
+        ),
+        output_schema=ResearchSpecificationOutput,
+    )
+    try:
+        result = await run_adk_agent(
+            agent,
+            f"Product: {data.product_name} ({data.product_key})\n\nReference:\n{resource.extracted_text[:50_000]}",
+        )
+    except Exception as error:
+        resource.parse_status = "failed"
+        resource.parse_error = f"AI draft generation failed: {error}"[:2000]
+        await session.commit()
+        raise HTTPException(status_code=502, detail="AI draft generation failed; the reference remains available for review") from error
+    if not result:
+        resource.parse_status = "failed"
+        resource.parse_error = "The AI returned no specification schema"
+        await session.commit()
+        raise HTTPException(status_code=422, detail="The AI could not derive a specification schema from this resource")
+    fields = []
+    for index, field in enumerate(result.fields):
+        raw = field.model_dump(mode="json")
+        raw["requirement_level"] = "required"
+        raw["display_order"] = index
+        fields.append(raw)
+    try:
+        spec, version = await save_draft(
+            session,
+            category_key="fasteners",
+            product_key=data.product_key,
+            product_name=data.product_name,
+            aliases=list(dict.fromkeys([*data.aliases, *(result.aliases or [])])),
+            fields=fields,
+            source_summary=f"AI-assisted draft from {resource.file_name or 'external reference'}; admin validation required.",
+        )
+    except ValueError as error:
+        resource.parse_status = "failed"
+        resource.parse_error = str(error)[:2000]
+        await session.commit()
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    resource.product_specification_id = spec.id
+    resource.version_id = version.id
+    resource.parse_status = "draft_created"
+    resource.parse_error = None
+    _audit_admin(session, "product_spec_ai_draft_generated", "product_specification", spec.id, {"resource_id": resource.id})
+    await session.commit()
+    return {"status": "success", "id": spec.id, "draft_version": version.version_number}
+
+
+@router.get("/admin/api/product-specifications")
+async def get_product_specifications(
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.services.product_specifications import list_specifications
+
+    return await list_specifications(session)
+
+
+@router.post("/admin/api/product-specifications")
+async def create_product_specification_draft(
+    data: ProductSpecificationDraftPayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.services.product_specifications import save_draft
+
+    try:
+        spec, version = await save_draft(session, **data.model_dump())
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    _audit_admin(session, "product_spec_draft_saved", "product_specification", spec.id, {"draft_version": version.version_number})
+    await session.commit()
+    return {"status": "success", "id": spec.id, "draft_version": version.version_number}
+
+
+@router.get("/admin/api/product-specifications/{spec_id}")
+async def get_product_specification_detail(
+    spec_id: str,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.services.product_specifications import specification_detail
+
+    detail = await specification_detail(session, spec_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Product specification not found")
+    return detail
+
+
+@router.put("/admin/api/product-specifications/{spec_id}/draft")
+async def update_product_specification_draft(
+    spec_id: str,
+    data: ProductSpecificationDraftPayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.models.product_spec import ProductSpecification
+    from app.services.product_specifications import save_draft
+
+    spec = await session.get(ProductSpecification, spec_id)
+    if not spec:
+        raise HTTPException(status_code=404, detail="Product specification not found")
+    if spec.product_key != data.product_key:
+        raise HTTPException(status_code=409, detail="Product key cannot change after creation")
+    try:
+        spec, version = await save_draft(session, **data.model_dump())
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    _audit_admin(session, "product_spec_draft_updated", "product_specification", spec.id, {"draft_version": version.version_number})
+    await session.commit()
+    return {"status": "success", "id": spec.id, "draft_version": version.version_number}
+
+
+@router.post("/admin/api/product-specifications/{spec_id}/preview")
+async def preview_product_specification(
+    spec_id: str,
+    data: PreviewSpecificationPayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.agentic.spec_templates import ProductSpecCatalog, build_spec_prompt
+    from app.models.product_spec import ProductSpecification, ProductSpecificationVersion
+    from app.services.product_specifications import version_to_template
+
+    spec = await session.get(ProductSpecification, spec_id)
+    if not spec:
+        raise HTTPException(status_code=404, detail="Product specification not found")
+    target_version = spec.draft_version or spec.published_version
+    version = (
+        await session.execute(
+            select(ProductSpecificationVersion).where(
+                ProductSpecificationVersion.product_specification_id == spec.id,
+                ProductSpecificationVersion.version_number == target_version,
+            )
+        )
+    ).scalar_one_or_none()
+    if not version:
+        raise HTTPException(status_code=404, detail="Specification version not found")
+    template = await version_to_template(session, spec, version)
+    plan = ProductSpecCatalog.from_templates([template]).plan_missing_specs(template, data.answers)
+    return {"template": template.model_dump(mode="json"), "plan": plan.model_dump(mode="json"), "prompt": build_spec_prompt(plan)}
+
+
+@router.post("/admin/api/product-specifications/{spec_id}/publish")
+async def publish_product_specification(
+    spec_id: str,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.services.product_specifications import publish_draft
+
+    try:
+        template = await publish_draft(session, spec_id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    _audit_admin(
+        session,
+        "product_spec_published",
+        "product_specification",
+        spec_id,
+        {"schema_version": template.schema_version, "required_fields": template.required_fields},
+    )
+    await session.commit()
+    return {"status": "success", "template": template.model_dump(mode="json")}
 

@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agentic.inquiry_extractor import InquiryExtractionInput
-from app.agentic.spec_templates import build_spec_prompt
+from app.agentic.spec_templates import ProductSpecCatalog, ProductTemplate, build_spec_prompt
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.inquiry_attachment import InquiryAttachment
 from app.models.audit import AuditLog
@@ -79,7 +79,7 @@ class SubmitQuotePayload(BaseModel):
 
 class AnswerSpecPayload(BaseModel):
     field: str = Field(min_length=1, max_length=80)
-    value: str | int | float = Field()
+    value: str | int | float | list[str] = Field()
 
     @field_validator("field")
     @classmethod
@@ -91,7 +91,7 @@ class AnswerSpecPayload(BaseModel):
 
 
 class UpdateSpecsPayload(BaseModel):
-    specs: dict[str, str | int | float | bool | None] = Field(min_length=1, max_length=40)
+    specs: dict[str, str | int | float | bool | list[str] | None] = Field(min_length=1, max_length=40)
 
 
 class UpdateMobileProfilePayload(BaseModel):
@@ -497,7 +497,9 @@ async def _refresh_spec_plan(
     metadata = dict(inquiry.metadata_json or {})
     catalog = await orchestrator.inquiry_extractor._get_catalog(session)
     product_key = metadata.get("product_key")
-    template = catalog.first_template(product_key) if product_key else None
+    template = ProductTemplate.from_snapshot(metadata.get("spec_schema_snapshot"))
+    if template is None:
+        template = catalog.first_template(product_key) if product_key else None
     if template is None:
         template = catalog.identify(
             inquiry.raw_message,
@@ -1385,6 +1387,8 @@ async def create_mobile_inquiry(
             "product_key": intake_plan.extraction.product_key,
             "product_name": intake_plan.extraction.product_name,
             "raw_intake_plan": intake_plan.model_dump(mode="json"),
+            "spec_schema_version": intake_plan.specification.schema_version if intake_plan.specification else None,
+            "spec_schema_snapshot": intake_plan.specification.snapshot() if intake_plan.specification else None,
             "spec_prompt": (
                 {
                     "field": "location",
@@ -1536,6 +1540,13 @@ async def answer_mobile_inquiry_spec(
     if current_field and payload.field != current_field:
         raise HTTPException(status_code=409, detail="This specification question has changed. Refresh and try again.")
 
+    template = ProductTemplate.from_snapshot((inquiry.metadata_json or {}).get("spec_schema_snapshot"))
+    if template and payload.field not in {"location", "product", "urgency"}:
+        try:
+            value = ProductSpecCatalog.from_templates([template]).validate_answer(template, payload.field, value)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
     structured = dict(inquiry.structured_json or {})
     structured[payload.field] = value
     inquiry.structured_json = structured
@@ -1575,6 +1586,8 @@ async def update_mobile_inquiry_specs(
         raise HTTPException(status_code=409, detail="Specifications cannot be changed after routing")
 
     structured = dict(inquiry.structured_json or {})
+    template = ProductTemplate.from_snapshot((inquiry.metadata_json or {}).get("spec_schema_snapshot"))
+    validator = ProductSpecCatalog.from_templates([template]) if template else None
     for raw_key, value in payload.specs.items():
         key = raw_key.strip().lower().replace(" ", "_")
         if not key or not key.replace("_", "").isalnum():
@@ -1583,7 +1596,10 @@ async def update_mobile_inquiry_specs(
             structured.pop(key, None)
         else:
             try:
-                structured[key] = validate_spec_value(key, value)
+                normalized = validate_spec_value(key, value)
+                if template and validator and key not in {"location", "product", "urgency"}:
+                    normalized = validator.validate_answer(template, key, normalized)
+                structured[key] = normalized
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=f"{key}: {error}") from error
     inquiry.structured_json = structured

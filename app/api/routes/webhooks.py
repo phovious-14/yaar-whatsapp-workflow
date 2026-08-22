@@ -2,6 +2,7 @@ import copy
 import hashlib
 import hmac
 import json
+from datetime import UTC, datetime
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
@@ -237,13 +238,61 @@ async def receive_whatsapp_webhook(
 
 async def _update_message_status(session: AsyncSession, status: dict) -> None:
     from sqlalchemy import select
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
 
     # Match Meta status callbacks to the original outbound message log.
+    provider_message_id = status.get("provider_message_id")
+    provider_status = status.get("status")
     message_log = (
         await session.execute(
-            select(MessageLog).where(MessageLog.provider_message_id == status.get("provider_message_id"))
+            select(MessageLog).where(MessageLog.provider_message_id == provider_message_id)
         )
     ).scalar_one_or_none()
     if message_log:
-        message_log.provider_status = status.get("status", message_log.provider_status)
+        message_log.provider_status = provider_status or message_log.provider_status
         message_log.payload_json = {**message_log.payload_json, "latest_status": status.get("raw", {})}
+
+    if not provider_message_id:
+        return
+    route = (
+        await session.execute(
+            select(InquirySupplierRoute).where(
+                InquirySupplierRoute.metadata_json["provider_message_id"].astext == provider_message_id
+            )
+        )
+    ).scalar_one_or_none()
+    if not route:
+        return
+
+    metadata = dict(route.metadata_json or {})
+    metadata["delivery_status"] = provider_status or metadata.get("delivery_status")
+    metadata["latest_delivery_status"] = status.get("raw", {})
+    if provider_status == MessageProviderStatus.failed:
+        errors = (status.get("raw") or {}).get("errors") or []
+        first_error = errors[0] if errors else {}
+        route.last_error = str(
+            first_error.get("title")
+            or first_error.get("message")
+            or "WhatsApp delivery failed"
+        )[:1000]
+        if route.status not in {
+            InquirySupplierRouteStatus.replied,
+            InquirySupplierRouteStatus.declined,
+            InquirySupplierRouteStatus.expired,
+        }:
+            route.status = InquirySupplierRouteStatus.failed
+    elif provider_status in {
+        MessageProviderStatus.sent,
+        MessageProviderStatus.delivered,
+        MessageProviderStatus.read,
+    } and route.status in {
+        InquirySupplierRouteStatus.queued,
+        InquirySupplierRouteStatus.failed,
+    }:
+        route.status = InquirySupplierRouteStatus.sent
+        route.sent_at = route.sent_at or datetime.now(UTC)
+        route.last_error = None
+    route.metadata_json = metadata
+    flag_modified(route, "metadata_json")

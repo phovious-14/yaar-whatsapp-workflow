@@ -524,12 +524,76 @@ async def test_deactivate_supplier(client, mock_outbound_queue) -> None:
     assert mock_supplier.is_active is False
     assert mock_supplier.metadata_json["onboarding_status"] == "paused"
     assert mock_user.is_active is False
-    mock_outbound_queue.enqueue.assert_called_once_with(
-        "app.workers.tasks.send_buyer_message",
-        "919444444444",
-        "Your Yaar supplier account has been deactivated. You will no longer receive new sourcing inquiries on WhatsApp."
+    mock_outbound_queue.enqueue.assert_not_called()
+    mock_session.execute.assert_awaited_once()
+
+    client.app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_remove_supplier_is_staging_only_and_requires_onboarding(client) -> None:
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password}
     )
 
+    mock_session = AsyncMock()
+    mock_session.add = MagicMock()
+    execute_result = MagicMock()
+    execute_result.scalar_one_or_none.return_value = None
+    mock_session.execute.return_value = execute_result
+    supplier = Supplier(
+        id="44444444-4444-4444-8444-444444444444",
+        user_id="user-s4",
+        shop_name="Disposable Test Supplier",
+        is_active=False,
+    )
+    user = User(
+        id="user-s4",
+        phone="919555555555",
+        role=UserRole.supplier,
+        is_active=False,
+    )
+    mock_session.get.side_effect = [supplier, user]
+
+    from app.core.database import get_session
+    client.app.dependency_overrides[get_session] = lambda: mock_session
+
+    with patch("app.api.routes.admin.settings.app_env", "staging"):
+        res = client.delete(
+            "/admin/api/suppliers/44444444-4444-4444-8444-444444444444"
+        )
+
+    assert res.status_code == 200
+    assert res.json() == {
+        "status": "success",
+        "supplier_id": "44444444-4444-4444-8444-444444444444",
+        "requires_onboarding": True,
+    }
+    assert user.is_active is False
+    assert mock_session.execute.await_count == 8
+    mock_session.commit.assert_awaited_once()
+
+    client.app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_remove_supplier_is_blocked_outside_staging(client) -> None:
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password}
+    )
+    mock_session = AsyncMock()
+    from app.core.database import get_session
+    client.app.dependency_overrides[get_session] = lambda: mock_session
+
+    with patch("app.api.routes.admin.settings.app_env", "production"):
+        res = client.delete(
+            "/admin/api/suppliers/44444444-4444-4444-8444-444444444444"
+        )
+
+    assert res.status_code == 403
+    mock_session.get.assert_not_awaited()
     client.app.dependency_overrides.clear()
 
 @pytest.mark.asyncio

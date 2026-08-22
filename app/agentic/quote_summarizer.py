@@ -67,7 +67,7 @@ Rules:
 - Do not invent price, stock, ETA, or supplier identity.
 - If supplier identity is hidden, use Option 1, Option 2, etc.
 - Highlight cheapest and fastest options when known.
-- Include stock, ETA, and MOQ status for each option.
+- Include stock and ETA status for each option.
 - Do not mention delivery by Yaar.
 - Keep the summary practical and decision-oriented.
 """
@@ -82,7 +82,7 @@ class BuyerQuoteSummarizerAgent:
                 # Run the summarizer agent by passing a description of the input quotes.
                 summary_prompt = f"Inquiry ID: {request.inquiry_id}\nProduct: {request.product_label or 'unknown'}\nQuotes:\n"
                 for idx, q in enumerate(request.quotes, start=1):
-                    summary_prompt += f"{idx}. Supplier: {q.supplier_label or 'unknown'}, Price: {q.price} {q.currency}, Availability: {q.availability}, ETA: {q.eta_text}, MOQ: {q.minimum_order_qty}, Notes: {q.notes}\n"
+                    summary_prompt += f"{idx}. Supplier: {q.supplier_label or 'unknown'}, Price: {q.price} {q.currency}, Availability: {q.availability}, ETA: {q.eta_text}, Notes: {q.notes}\n"
                 
                 summarized_output = await run_adk_agent(adk_agent, summary_prompt)
                 if summarized_output:
@@ -226,8 +226,6 @@ class BuyerQuoteSummarizerAgent:
             score += 0.2
         if quote.eta_hours is not None or quote.eta_text:
             score += 0.1
-        if quote.minimum_order_qty is not None:
-            score += 0.05
         return round(min(score, 1.0), 3)
 
     def _build_summary_text(
@@ -261,7 +259,7 @@ class BuyerQuoteSummarizerAgent:
         for option in options:
             lines.append(
                 f"Quote {option.option_number}: {option.price_text} | {option.stock_text} | "
-                f"ETA {option.eta_text} | MOQ {option.moq_text}"
+                f"ETA {option.eta_text}"
             )
         lines.append("")
         lines.append("Review the quote cards below and tap *Accept & Share* on the one you want.")

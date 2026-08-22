@@ -46,6 +46,7 @@ class MissingSpecPrompt(BaseModel):
 
 class InquiryIntakePlan(BaseModel):
     extraction: InquiryExtractionOutput
+    specification: ProductTemplate | None = None
     missing_spec_plan: MissingSpecPlan | None = None
     ready_to_route: bool
     next_prompt: MissingSpecPrompt | None = None
@@ -92,20 +93,10 @@ class InquiryExtractorAgent:
         if not product_key and extraction.product_name:
             product_key = re.sub(r"[^a-z0-9_]", "", extraction.product_name.lower().replace(" ", "_"))
 
-        if not template and product_key and session:
-            # Fallback to research agent to research this new product key dynamically!
-            from app.agentic.research_agent import HardwareResearchAgent
-            research = HardwareResearchAgent()
-            template = await research.get_specification(
-                session,
-                product_key,
-                category_key=extraction.product_category,
-            )
-            catalog = await self._get_catalog(session)
-
         missing_plan = catalog.plan_missing_specs(template, extraction.structured_json) if template else None
         return InquiryIntakePlan(
             extraction=extraction,
+            specification=template,
             missing_spec_plan=missing_plan,
             ready_to_route=bool(missing_plan and missing_plan.ready),
             next_prompt=self._build_missing_spec_prompt(missing_plan),

@@ -16,6 +16,7 @@ class SupplierCandidate(BaseModel):
     location: str | None = None
     categories: list[str] = Field(default_factory=list)
     products: list[str] = Field(default_factory=list)
+    product_keys: list[str] = Field(default_factory=list)
     materials: list[str] = Field(default_factory=list)
     cities_served: list[str] = Field(default_factory=list)
     minimum_order_qty: int | None = None
@@ -71,7 +72,10 @@ class SupplierMatcher:
         reasons: list[str] = []
 
         category_score = self._match_list(request.product_category, supplier.categories)
-        product_score = self._match_list(request.product_key, supplier.products)
+        product_score = self._match_list(
+            request.product_key,
+            supplier.product_keys or supplier.products,
+        )
         if request.product_category and category_score == 0:
             return None
         if request.product_key and product_score == 0:
