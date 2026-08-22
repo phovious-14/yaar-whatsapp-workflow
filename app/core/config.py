@@ -85,6 +85,8 @@ class Settings(BaseSettings):
     gcp_region: str = "asia-south1"
     cloud_run_service_name: str = "yaar-backend"
     cloud_run_base_url: str = ""
+    production_backend_url: str = ""
+    staging_runtime_service_account: str = ""
     use_pubsub: bool = False
     use_cloud_tasks: bool = False
     use_vertex_ai: bool = False
@@ -149,6 +151,10 @@ class Settings(BaseSettings):
         ]
         if missing:
             raise ValueError(f"Missing managed-environment configuration: {', '.join(missing)}")
+        if self.app_env == "staging" and not self.production_backend_url:
+            raise ValueError("PRODUCTION_BACKEND_URL is required in staging")
+        if self.app_env == "production" and not self.staging_runtime_service_account:
+            raise ValueError("STAGING_RUNTIME_SERVICE_ACCOUNT is required in production")
         if len(self.admin_password) < 16:
             raise ValueError("ADMIN_PASSWORD must be at least 16 characters in managed environments")
         if len(self.secret_key) < 32:

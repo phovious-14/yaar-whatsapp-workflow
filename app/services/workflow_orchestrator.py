@@ -37,6 +37,10 @@ from app.services.inquiry_reorder import REORDERABLE_INQUIRY_STATUSES, create_re
 from app.services.inquiry_policy import mark_scope_metadata, routing_block_reason
 from app.services.mobile_push import MobilePushMessage
 from app.services.workflow_states import project_inquiry_state
+from app.services.whatsapp_routing_registry import (
+    RoutingRegistryUnavailable,
+    whatsapp_routing_registry,
+)
 from app.services.inquiry_scope import (
     classify_inquiry_scope,
     looks_like_out_of_scope_request,
@@ -1391,8 +1395,19 @@ class WorkflowOrchestrator:
             stmt = stmt.order_by(Supplier.embedding.cosine_distance(inquiry_vector))
 
         rows = (await session.execute(stmt)).all()
+        routing_snapshot = None
+        if settings.app_env == "production":
+            try:
+                routing_snapshot = await whatsapp_routing_registry.snapshot(session)
+            except RoutingRegistryUnavailable:
+                logger.error("supplier_matching_blocked_routing_registry_unavailable")
+                return []
         candidates: list[SupplierCandidate] = []
         for supplier, user in rows:
+            if routing_snapshot and routing_snapshot.decision(
+                normalize_phone(user.phone_e164, settings.default_country_code)
+            ) != "production":
+                continue
             supplier_metadata = supplier.metadata_json or {}
             if supplier_metadata.get("verification_status") != "approved":
                 continue

@@ -54,6 +54,7 @@ from app.services.inquiry_policy import ROUTABLE_INQUIRY_STATUSES, TERMINAL_INQU
 from app.services.inquiry_scope import validate_spec_value
 from app.services.outbox import deliver_pending_outbox, interaction_payload, queue_outbox_message
 from app.services.whatsapp_routing_registry import whatsapp_routing_registry
+from app.services.production_tester_directory import load_production_testers
 from app.schemas.interaction import ListRow, OutboundInteraction
 from app.agentic.inquiry_extractor import InquiryExtractorAgent, InquiryExtractionInput
 from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatchInput
@@ -1227,7 +1228,53 @@ async def get_suppliers(
 async def get_supplier_onboarding_options(
     authenticated: bool = Depends(check_admin_auth),
 ):
-    return public_onboarding_options()
+    options = public_onboarding_options()
+    directory = await load_production_testers()
+    return {
+        **options,
+        "environment": settings.app_env,
+        "test_numbers": directory.items,
+        "test_numbers_available": directory.available,
+    }
+
+
+async def _supplier_phone_routing_state(session: AsyncSession, phone: str) -> str:
+    if settings.app_env != "production":
+        return "production"
+    return await whatsapp_routing_registry.decision_for_phone(session, phone)
+
+
+async def _assert_supplier_phone_can_activate(session: AsyncSession, phone: str) -> None:
+    routing_state = await _supplier_phone_routing_state(session, phone)
+    if routing_state != "production":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This WhatsApp number is {routing_state} in Test Routing. "
+                "Save the production supplier as a draft and use Release to production "
+                "when staging work is complete."
+            ),
+        )
+
+
+async def _assert_staging_tester_identity(phone: str) -> None:
+    if settings.app_env != "staging":
+        return
+    directory = await load_production_testers()
+    if not directory.available:
+        raise HTTPException(
+            status_code=503,
+            detail="Production test-number directory is unavailable. Try again before saving.",
+        )
+    matching = next(
+        (item for item in directory.items if item.get("phone_e164") == phone),
+        None,
+    )
+    if not matching or not matching.get("selectable"):
+        raise HTTPException(
+            status_code=409,
+            detail="Choose an active production Test Routing number for a staging supplier.",
+        )
 
 @router.post("/admin/api/suppliers/create")
 async def create_supplier(
@@ -1240,6 +1287,9 @@ async def create_supplier(
         phone = normalize_phone(raw_phone, settings.default_country_code)
     except PhoneNormalizationError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+    await _assert_staging_tester_identity(phone)
+    routing_state = await _supplier_phone_routing_state(session, phone)
 
     try:
         selected_products = product_names_from_ids(data.product_ids) if data.product_ids else data.products
@@ -1257,6 +1307,8 @@ async def create_supplier(
         raise HTTPException(status_code=422, detail="Enter a valid 15-character GSTIN")
     gps = _clean_gps(data.gps)
     should_activate = data.action == "activate" if data.is_active is None else data.is_active
+    if should_activate:
+        await _assert_supplier_phone_can_activate(session, phone)
     if should_activate:
         if not data.location or not data.location.strip():
             raise HTTPException(status_code=422, detail="Enter the supplier's primary city before activation")
@@ -1308,7 +1360,9 @@ async def create_supplier(
     now = datetime.now(UTC).isoformat()
     metadata_json = {
         "verification_status": "approved" if should_activate else "pending",
-        "onboarding_status": "active" if should_activate else "draft",
+        "onboarding_status": (
+            "active" if should_activate else "awaiting_release" if routing_state != "production" else "draft"
+        ),
         "onboarding_source": "admin",
         "onboarding_version": 2,
         "business_type": data.business_type,
@@ -1460,6 +1514,10 @@ async def update_supplier(
         
     user = await session.get(User, supplier.user_id)
     updates = data.model_dump(exclude_unset=True)
+    if updates.get("is_active") is True:
+        if not user:
+            raise HTTPException(status_code=409, detail="Supplier user identity is missing")
+        await _assert_supplier_phone_can_activate(session, user.phone_e164)
     gps_update = updates.pop("gps", None) if "gps" in updates else None
     radius_update = updates.pop("service_radius_km", None) if "service_radius_km" in updates else None
     if "contact_name" in updates and user:
@@ -1566,6 +1624,10 @@ async def activate_supplier(
     supplier = await session.get(Supplier, str(id))
     if not supplier:
         raise HTTPException(status_code=404, detail="Supplier not found")
+    user = await session.get(User, supplier.user_id)
+    if not user:
+        raise HTTPException(status_code=409, detail="Supplier user identity is missing")
+    await _assert_supplier_phone_can_activate(session, user.phone_e164)
     if not supplier.location or not supplier.location.strip():
         raise HTTPException(status_code=422, detail="Enter the supplier's primary city before activation")
     if not _clean_gps((supplier.metadata_json or {}).get("gps")):
@@ -1581,14 +1643,12 @@ async def activate_supplier(
     }
     from sqlalchemy.orm.attributes import flag_modified
     flag_modified(supplier, "metadata_json")
-    user = await session.get(User, supplier.user_id)
-    if user:
-        user.is_active = True
-        await _enqueue_outbound_message(
-            "app.workers.tasks.send_buyer_message",
-            user.phone,
-            "Your Yaar supplier account has been activated! You will begin receiving new sourcing inquiries on WhatsApp."
-        )
+    user.is_active = True
+    await _enqueue_outbound_message(
+        "app.workers.tasks.send_buyer_message",
+        user.phone,
+        "Your Yaar supplier account has been activated! You will begin receiving new sourcing inquiries on WhatsApp."
+    )
     _audit_admin(session, "supplier.activated", "supplier", supplier.id)
     await session.commit()
     return {"status": "success"}
@@ -1602,6 +1662,10 @@ async def approve_supplier(
     supplier = await session.get(Supplier, str(id))
     if not supplier:
         raise HTTPException(status_code=404, detail="Supplier not found")
+    user = await session.get(User, supplier.user_id)
+    if not user:
+        raise HTTPException(status_code=409, detail="Supplier user identity is missing")
+    await _assert_supplier_phone_can_activate(session, user.phone_e164)
     if not supplier.location or not supplier.location.strip():
         raise HTTPException(status_code=422, detail="Enter the supplier's primary city before approval")
     if not _clean_gps((supplier.metadata_json or {}).get("gps")):
@@ -1619,20 +1683,18 @@ async def approve_supplier(
     from sqlalchemy.orm.attributes import flag_modified
     flag_modified(supplier, "metadata_json")
     
-    user = await session.get(User, supplier.user_id)
-    if user:
-        user.is_active = True
-        if user.role == UserRole.unknown:
-            user.role = UserRole.supplier
-        await _enqueue_outbound_message(
-            "app.workers.tasks.send_buyer_message",
-            user.phone,
-            (
-                "Your Yaar supplier profile is approved and active.\n\n"
-                f"Starting credit balance: {supplier.credit_balance if supplier.credit_balance is not None else 0}\n\n"
-                "Type inbox to view open sourcing requests, or type status to review your supplier status."
-            )
+    user.is_active = True
+    if user.role == UserRole.unknown:
+        user.role = UserRole.supplier
+    await _enqueue_outbound_message(
+        "app.workers.tasks.send_buyer_message",
+        user.phone,
+        (
+            "Your Yaar supplier profile is approved and active.\n\n"
+            f"Starting credit balance: {supplier.credit_balance if supplier.credit_balance is not None else 0}\n\n"
+            "Type inbox to view open sourcing requests, or type status to review your supplier status."
         )
+    )
     _audit_admin(session, "supplier.approved", "supplier", supplier.id)
     await session.commit()
     return {"status": "success"}
@@ -2227,23 +2289,25 @@ async def release_whatsapp_routing_rule(
             )
         )
     ).scalar_one_or_none()
-    if not user or user.role not in {UserRole.supplier, UserRole.both} or not user.is_active:
+    if not user or user.role not in {UserRole.supplier, UserRole.both}:
         raise HTTPException(
             status_code=409,
-            detail="Onboard and activate this supplier in production before releasing the number",
+            detail="Create this supplier as a production draft before releasing the number",
         )
     supplier = (
         await session.execute(select(Supplier).where(Supplier.user_id == user.id))
     ).scalar_one_or_none()
-    if (
-        not supplier
-        or not supplier.is_active
-        or (supplier.metadata_json or {}).get("verification_status") != "approved"
-    ):
+    if not supplier:
         raise HTTPException(
             status_code=409,
-            detail="The production supplier profile must be active and approved before release",
+            detail="Create this supplier as a production draft before releasing the number",
         )
+    if not supplier.location or not supplier.location.strip():
+        raise HTTPException(status_code=422, detail="Enter the supplier's primary city before release")
+    if not _clean_gps((supplier.metadata_json or {}).get("gps")):
+        raise HTTPException(status_code=422, detail="Pin the supplier's shop location before release")
+    if not supplier.products:
+        raise HTTPException(status_code=422, detail="Select at least one fastener product before release")
 
     now = datetime.now(UTC)
     before = _routing_rule_dict(rule)
@@ -2254,6 +2318,17 @@ async def release_whatsapp_routing_rule(
     rule.release_notes = data.notes.strip()
     rule.status_forward_until = now + timedelta(days=7)
     rule.updated_by = settings.admin_username
+    user.is_active = True
+    supplier.is_active = True
+    supplier.metadata_json = {
+        **(supplier.metadata_json or {}),
+        "verification_status": "approved",
+        "onboarding_status": "active",
+        "activated_at": now.isoformat(),
+        "released_from_staging_at": now.isoformat(),
+    }
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(supplier, "metadata_json")
     _audit_admin(
         session,
         "whatsapp_routing_rule_released_to_production",
