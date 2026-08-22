@@ -91,14 +91,26 @@ def test_admin_logout(client) -> None:
 
 
 def test_supplier_onboarding_options(client) -> None:
+    from app.core.database import get_session
+
     client.post(
         "/admin/api/login",
         json={"username": settings.admin_username, "password": settings.admin_password},
     )
 
-    res = client.get("/admin/api/supplier-onboarding/options")
+    specification_result = MagicMock()
+    specification_result.mappings.return_value = []
+    mock_session = AsyncMock()
+    mock_session.execute.return_value = specification_result
+    client.app.dependency_overrides[get_session] = lambda: mock_session
+
+    try:
+        res = client.get("/admin/api/supplier-onboarding/options")
+    finally:
+        client.app.dependency_overrides.clear()
 
     assert res.status_code == 200
+    mock_session.execute.assert_awaited_once()
     data = res.json()
     assert {item["id"] for item in data["business_types"]} >= {"manufacturer", "stockist"}
     products = [
