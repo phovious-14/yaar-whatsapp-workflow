@@ -110,7 +110,7 @@ def test_supplier_onboarding_options(client) -> None:
         client.app.dependency_overrides.clear()
 
     assert res.status_code == 200
-    mock_session.execute.assert_awaited_once()
+    assert mock_session.execute.await_count == 2
     data = res.json()
     assert {item["id"] for item in data["business_types"]} >= {"manufacturer", "stockist"}
     products = [
@@ -252,7 +252,7 @@ async def test_create_supplier(client, monkeypatch) -> None:
 
     from app.core.database import get_session
     monkeypatch.setattr("app.api.routes.admin._assert_product_schemas_ready", AsyncMock())
-    monkeypatch.setattr("app.api.routes.admin.sync_supplier_offerings", AsyncMock())
+    monkeypatch.setattr("app.api.routes.admin.replace_supplier_offerings", AsyncMock())
     client.app.dependency_overrides[get_session] = lambda: mock_session
 
     supplier_payload = {

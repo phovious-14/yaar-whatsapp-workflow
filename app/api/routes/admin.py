@@ -181,6 +181,7 @@ class CreateSupplierPayload(BaseModel):
     categories: list[str] = Field(default_factory=list, max_length=100)
     products: list[str] = Field(default_factory=list, max_length=200)
     product_ids: list[str] = Field(default_factory=list, max_length=100)
+    product_capabilities: dict[str, dict[str, Any]] = Field(default_factory=dict)
     custom_products: list[str] = Field(default_factory=list, max_length=25)
     materials: list[str] = Field(default_factory=list, max_length=100)
     minimum_order_qty: int | None = Field(default=None, ge=1, le=999_999_999)
@@ -1315,15 +1316,35 @@ async def get_supplier_onboarding_options(
             )
         )
     ).mappings()
-    options = public_onboarding_options(
-        {
+    from app.services.product_specifications import get_published_templates
+
+    templates = {
+        template.product_key: template
+        for template in await get_published_templates(session)
+    }
+    specifications = {
             specification["product_key"]: {
                 "id": str(specification["id"]),
                 "status": specification["status"],
+                "supplier_fields": [
+                    {
+                        "key": field.key,
+                        "label": field.label,
+                        "input_type": field.input_type,
+                        "unit_type": field.unit_type,
+                        "options": field.options,
+                    }
+                    for field in (
+                        templates[specification["product_key"]].fields
+                        if specification["product_key"] in templates
+                        else []
+                    )
+                    if field.is_active and field.key != "quantity"
+                ],
             }
             for specification in specification_rows
-        }
-    )
+    }
+    options = public_onboarding_options(specifications)
     directory = await load_production_testers()
     return {
         **options,
@@ -1471,6 +1492,12 @@ async def create_supplier(
         )
     )
     selected_products = list(dict.fromkeys([*selected_products, *custom_products]))
+    unknown_capability_products = set(data.product_capabilities) - set(selected_product_ids)
+    if unknown_capability_products:
+        raise HTTPException(
+            status_code=422,
+            detail="Product capabilities must belong to a selected catalog product",
+        )
     business_type_ids = {item["id"] for item in BUSINESS_TYPES}
     if data.business_type and data.business_type not in business_type_ids:
         raise HTTPException(status_code=422, detail="Choose a valid supplier business type")
@@ -1583,7 +1610,22 @@ async def create_supplier(
     session.add(supplier)
     await session.flush()
     if selected_product_ids:
-        await sync_supplier_offerings(session, supplier, selected_product_ids)
+        try:
+            await replace_supplier_offerings(
+                session,
+                supplier,
+                [
+                    {
+                        "catalog_product_id": product_id,
+                        "capabilities": data.product_capabilities.get(product_id, {}),
+                        "is_active": True,
+                        "notes": None,
+                    }
+                    for product_id in selected_product_ids
+                ],
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
     _audit_admin(
         session,
         "supplier.created",

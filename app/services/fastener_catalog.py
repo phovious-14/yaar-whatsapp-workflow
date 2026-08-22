@@ -223,6 +223,9 @@ def public_onboarding_options(
                         "schema_ready": specifications_by_key.get(
                             product.get("specification_key", group["specification_key"]), {}
                         ).get("status") == "published",
+                        "supplier_fields": specifications_by_key.get(
+                            product.get("specification_key", group["specification_key"]), {}
+                        ).get("supplier_fields", []),
                     }
                     for product in group["products"]
                 ],
