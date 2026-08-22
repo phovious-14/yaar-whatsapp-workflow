@@ -132,7 +132,11 @@ class CloudTasksService:
             settings.whatsapp_window_queue,
             f"{settings.cloud_run_base_url}{settings.api_v1_prefix}/tasks/whatsapp-window-reminder",
             {"phone": phone, "provider_message_id": provider_message_id},
-            delay_minutes=delay_minutes or settings.whatsapp_window_reminder_minutes,
+            delay_minutes=(
+                settings.whatsapp_window_reminder_minutes
+                if delay_minutes is None
+                else max(delay_minutes, 0)
+            ),
             task_id=f"whatsapp-window-{safe_message_id}",
         )
 

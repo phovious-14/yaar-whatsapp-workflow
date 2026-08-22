@@ -48,6 +48,7 @@ def queue_outbox_message(
         OutboundMessageOutbox(
             dedupe_key=f"{source_message_id}:{index}",
             source_message_id=source_message_id,
+            source_environment=settings.app_env,
             to_phone=normalize_phone(to_phone, settings.default_country_code),
             message_kind=kind,
             body_text=body,
@@ -127,6 +128,10 @@ async def _send_outbox_message(
     client: WhatsAppClient,
     item: OutboundMessageOutbox,
 ) -> tuple[dict, str]:
+    if item.source_environment and item.source_environment != settings.app_env:
+        raise RuntimeError(
+            f"Outbox item belongs to {item.source_environment}, not {settings.app_env}"
+        )
     payload = item.payload_json or {}
     async def send_session_message() -> dict:
         if item.message_kind == "location_request":
@@ -215,6 +220,7 @@ async def deliver_pending_outbox(session: AsyncSession, source_message_id: str) 
                     provider_message_id=provider_message_id,
                     provider_status=MessageProviderStatus.sent,
                     to_phone=item.to_phone,
+                    source_environment=settings.app_env,
                     message_type=delivered_type,
                     body_text=item.body_text,
                     payload_json=response,

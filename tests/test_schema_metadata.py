@@ -4,7 +4,6 @@ import app.models  # noqa: F401
 
 def test_agentic_schema_tables_are_clean() -> None:
     assert sorted(Base.metadata.tables) == [
-        "agent_runs",
         "audit_logs",
         "buyers",
         "conversation_state",
@@ -18,7 +17,6 @@ def test_agentic_schema_tables_are_clean() -> None:
         "outbound_message_outbox",
         "product_specifications",
         "quotes",
-        "scheduled_jobs",
         "supplier_credit_transactions",
         "supplier_payment_transactions",
         "suppliers",

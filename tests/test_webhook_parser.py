@@ -1,5 +1,5 @@
 from app.services.webhook_parser import parse_whatsapp_messages, parse_status_updates
-from app.api.routes.webhooks import _filter_payload_for_staging
+from app.api.routes.webhooks import _filter_payload_events
 
 
 def test_parse_whatsapp_messages() -> None:
@@ -50,34 +50,51 @@ def test_parse_whatsapp_messages_removes_leading_plus() -> None:
     assert message["display_name"] == "Buyer"
 
 
-def test_staging_payload_filter_separates_test_numbers() -> None:
+def test_routing_filter_dual_delivers_statuses_and_quarantines_messages() -> None:
     payload = {
         "entry": [{
             "changes": [{
                 "value": {
-                    "contacts": [
-                        {"wa_id": "919974628189"},
-                        {"wa_id": "919999999999"},
-                    ],
                     "messages": [
-                        {"id": "stage", "from": "919974628189"},
-                        {"id": "prod", "from": "919999999999"},
+                        {"id": "active", "from": "919000000001"},
+                        {"id": "held", "from": "919000000002"},
+                        {"id": "prod", "from": "919000000003"},
+                    ],
+                    "statuses": [
+                        {"id": "stage-status", "recipient_id": "919000000001"},
+                        {"id": "held-status", "recipient_id": "919000000002"},
+                        {"id": "prod-status", "recipient_id": "919000000003"},
                     ],
                 }
             }]
         }]
     }
 
-    staging_numbers = {"919974628189"}
-    staging = _filter_payload_for_staging(payload, staging=True, staging_numbers=staging_numbers)
-    production = _filter_payload_for_staging(payload, staging=False, staging_numbers=staging_numbers)
+    staging = _filter_payload_events(
+        payload,
+        message_numbers={"919000000001"},
+        status_numbers={"919000000001", "919000000002"},
+    )
+    quarantined = _filter_payload_events(
+        payload,
+        message_numbers={"919000000002"},
+        status_numbers=set(),
+    )
+    production = _filter_payload_events(
+        payload,
+        message_numbers={"919000000001", "919000000002"},
+        invert_messages=True,
+        include_all_statuses=True,
+    )
 
-    assert staging["entry"][0]["changes"][0]["value"]["messages"] == [
-        {"id": "stage", "from": "919974628189"}
-    ]
-    assert production["entry"][0]["changes"][0]["value"]["messages"] == [
-        {"id": "prod", "from": "919999999999"}
-    ]
+    staging_value = staging["entry"][0]["changes"][0]["value"]
+    held_value = quarantined["entry"][0]["changes"][0]["value"]
+    production_value = production["entry"][0]["changes"][0]["value"]
+    assert [item["id"] for item in staging_value["messages"]] == ["active"]
+    assert [item["id"] for item in staging_value["statuses"]] == ["stage-status", "held-status"]
+    assert [item["id"] for item in held_value["messages"]] == ["held"]
+    assert [item["id"] for item in production_value["messages"]] == ["prod"]
+    assert len(production_value["statuses"]) == 3
 
 
 def test_parse_status_updates() -> None:

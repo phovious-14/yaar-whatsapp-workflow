@@ -36,6 +36,11 @@ async def _process_inbound_message(message: dict) -> None:
     )
     async with SessionLocal() as session:
         if await _message_already_processed(session, message):
+            if message.get("provider_message_id") and message.get("from_phone"):
+                CloudTasksService().schedule_whatsapp_window_reminder(
+                    message["from_phone"],
+                    message["provider_message_id"],
+                )
             logger.info("skip_duplicate_inbound_message", provider_message_id=message.get("provider_message_id"))
             return
 
@@ -49,13 +54,10 @@ async def _process_inbound_message(message: dict) -> None:
         _enqueue_extra_outbound_messages(workflow)
         _enqueue_mobile_push_messages(workflow)
         if message.get("provider_message_id") and message.get("from_phone"):
-            try:
-                CloudTasksService().schedule_whatsapp_window_reminder(
-                    message["from_phone"],
-                    message["provider_message_id"],
-                )
-            except Exception:
-                logger.exception("whatsapp_window_reminder_schedule_failed")
+            CloudTasksService().schedule_whatsapp_window_reminder(
+                message["from_phone"],
+                message["provider_message_id"],
+            )
 
         if workflow.response_interaction:
             interaction = workflow.response_interaction

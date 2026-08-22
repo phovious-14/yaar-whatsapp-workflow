@@ -55,3 +55,40 @@ async def verify_gcp_oidc_token(
     except Exception as e:
         logger.warning("gcp_oidc_verification_failed", error=str(e))
         raise HTTPException(status_code=403, detail="Invalid GCP OIDC Token")
+
+
+async def verify_staging_directory_oidc_token(
+    request: Request,
+    authorization: str | None = Header(None),
+) -> None:
+    """Allow only the staging runtime to read production tester identities."""
+    if settings.app_env == "local":
+        return
+    if settings.app_env != "production":
+        raise HTTPException(status_code=404, detail="Directory is available from production only")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing authorization token")
+
+    try:
+        claim = id_token.verify_oauth2_token(
+            authorization.split(" ", 1)[1],
+            requests.Request(),
+            audience=None,
+        )
+        audience = claim.get("aud")
+        expected_audience = settings.cloud_run_base_url.rstrip("/")
+        email = str(claim.get("email") or "").lower()
+        if claim.get("iss") not in {"accounts.google.com", "https://accounts.google.com"}:
+            raise ValueError("Wrong issuer")
+        if not audience or not (
+            audience == expected_audience or audience.startswith(expected_audience + "/")
+        ):
+            raise ValueError("Audience mismatch")
+        if (
+            not claim.get("email_verified")
+            or email != settings.staging_runtime_service_account.strip().lower()
+        ):
+            raise ValueError("Only the staging runtime may access this directory")
+    except Exception as exc:
+        logger.warning("staging_directory_oidc_verification_failed", error=str(exc))
+        raise HTTPException(status_code=403, detail="Invalid staging directory token") from exc

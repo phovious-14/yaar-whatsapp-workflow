@@ -48,12 +48,6 @@ class PubSubService:
     def publish_whatsapp_inbound(self, payload: dict[str, Any], local_handler: Callable[[dict[str, Any]], Any] | None = None) -> str | None:
         return self.publish_json(settings.pubsub_whatsapp_inbound_topic, payload, local_handler=local_handler)
 
-    def publish_agent_workflow(self, payload: dict[str, Any], local_handler: Callable[[dict[str, Any]], Any] | None = None) -> str | None:
-        return self.publish_json(settings.pubsub_agent_workflow_topic, payload, local_handler=local_handler)
-
-    def publish_supplier_reply(self, payload: dict[str, Any], local_handler: Callable[[dict[str, Any]], Any] | None = None) -> str | None:
-        return self.publish_json(settings.pubsub_supplier_reply_topic, payload, local_handler=local_handler)
-
     def _publisher_client(self):
         if self._publisher is None:
             from google.cloud import pubsub_v1

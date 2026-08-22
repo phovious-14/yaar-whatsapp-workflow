@@ -181,7 +181,8 @@ async def test_orchestrator_custom_feedback_loop() -> None:
         # Once required specs are complete, proceed directly to confirmation.
         assert conversation.current_state == InquiryStatus.ready_to_route.value
         assert result.response_interaction is not None
-        assert "Please confirm before I send this to suppliers" in result.response_interaction.body
+        assert "*Review request" in result.response_interaction.body
+        assert "Is everything correct?" in result.response_interaction.body
 
 
 @pytest.mark.asyncio
