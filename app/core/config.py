@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     llm_provider: str = "gemini"
     gemini_api_key: str = "replace-me"
     gemini_model: str = "gemini-2.5-flash"
+    google_places_api_key: str = ""
 
     # Agent loop guardrails keep one WhatsApp message from running forever.
     max_steps_per_message: int = 5

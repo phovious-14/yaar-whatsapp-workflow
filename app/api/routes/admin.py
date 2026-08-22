@@ -20,6 +20,7 @@ from app.core.phone import PhoneNormalizationError, normalize_phone, phone_looku
 from app.core.database import get_session
 from app.core.queue import outbound_queue
 from app.models.user import User, Buyer, Supplier, UserRole
+from app.models.supplier_place import SupplierPlace
 
 async def _enqueue_outbound_message(task_name: str, *args):
     if outbound_queue is not None:
@@ -65,6 +66,12 @@ from app.services.supplier_product_offerings import (
     replace_supplier_offerings,
     supplier_offering_details,
     sync_supplier_offerings,
+)
+from app.services.supplier_places import (
+    primary_supplier_place,
+    resolve_google_maps_place,
+    supplier_place_dict,
+    upsert_primary_supplier_place,
 )
 from app.schemas.interaction import ListRow, OutboundInteraction
 from app.agentic.inquiry_extractor import InquiryExtractorAgent, InquiryExtractionInput
@@ -167,6 +174,26 @@ class UpdateQuotePayload(BaseModel):
     parse_status: Literal["valid", "incomplete", "needs_review"] | None = None
 
 
+class ResolveGoogleMapsPlacePayload(BaseModel):
+    url: str = Field(min_length=12, max_length=2000)
+
+
+class SupplierPlacePayload(BaseModel):
+    provider: str = Field(default="manual", max_length=40)
+    provider_place_id: str | None = Field(default=None, max_length=255)
+    source_url: str | None = Field(default=None, max_length=2000)
+    maps_url: str | None = Field(default=None, max_length=2000)
+    display_name: str | None = Field(default=None, max_length=240)
+    formatted_address: str | None = Field(default=None, max_length=1000)
+    area: str | None = Field(default=None, max_length=180)
+    city: str | None = Field(default=None, max_length=180)
+    state: str | None = Field(default=None, max_length=180)
+    postal_code: str | None = Field(default=None, max_length=24)
+    country_code: str | None = Field(default=None, max_length=8)
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+
+
 class QuoteClarificationPayload(BaseModel):
     message: str = Field(min_length=2, max_length=1000)
 
@@ -178,6 +205,7 @@ class CreateSupplierPayload(BaseModel):
     location: str | None = Field(default=None, max_length=180)
     gps: dict[str, float | int | str] | None = None
     service_radius_km: int = Field(default=50, ge=1, le=500)
+    place: SupplierPlacePayload | None = None
     categories: list[str] = Field(default_factory=list, max_length=100)
     products: list[str] = Field(default_factory=list, max_length=200)
     product_ids: list[str] = Field(default_factory=list, max_length=100)
@@ -200,6 +228,7 @@ class UpdateSupplierPayload(BaseModel):
     location: str | None = Field(default=None, max_length=180)
     gps: dict[str, float | int | str] | None = None
     service_radius_km: int | None = Field(default=None, ge=1, le=500)
+    place: SupplierPlacePayload | None = None
     categories: list[str] | None = Field(default=None, max_length=100)
     products: list[str] | None = Field(default=None, max_length=200)
     product_ids: list[str] | None = Field(default=None, max_length=100)
@@ -1247,7 +1276,17 @@ async def get_suppliers(
     session: AsyncSession = Depends(get_session),
     authenticated: bool = Depends(check_admin_auth)
 ):
-    stmt = select(Supplier, User).join(User, User.id == Supplier.user_id)
+    stmt = (
+        select(Supplier, User, SupplierPlace)
+        .join(User, User.id == Supplier.user_id)
+        .outerjoin(
+            SupplierPlace,
+            and_(
+                SupplierPlace.supplier_id == Supplier.id,
+                SupplierPlace.is_primary.is_(True),
+            ),
+        )
+    )
     filters = []
     if category:
         filters.append(Supplier.categories.contains([category]))
@@ -1297,9 +1336,64 @@ async def get_suppliers(
             "gps": (s.metadata_json or {}).get("gps"),
             "service_radius_km": (s.metadata_json or {}).get("service_radius_km", 50),
             "can_remove": settings.app_env == "staging",
+            "place": supplier_place_dict(place, s),
         }
-        for s, u in results
+        for s, u, place in results
     ]
+
+
+@router.get("/admin/api/supplier-network")
+async def get_supplier_network(
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    rows = (
+        await session.execute(
+            select(Supplier, SupplierPlace)
+            .outerjoin(
+                SupplierPlace,
+                and_(
+                    SupplierPlace.supplier_id == Supplier.id,
+                    SupplierPlace.is_primary.is_(True),
+                ),
+            )
+            .order_by(Supplier.shop_name.asc())
+        )
+    ).all()
+    suppliers = []
+    for supplier, stored_place in rows:
+        place = supplier_place_dict(stored_place, supplier)
+        if not place:
+            continue
+        metadata = supplier.metadata_json or {}
+        suppliers.append(
+            {
+                "id": supplier.id,
+                "shop_name": supplier.shop_name,
+                "is_active": supplier.is_active,
+                "verification_status": metadata.get("verification_status") or "pending",
+                "product_count": len(metadata.get("product_ids") or supplier.products or []),
+                "delivery_available": supplier.delivery_available,
+                "response_score": supplier.response_score,
+                "place": place,
+            }
+        )
+    mapped_ids = {item["id"] for item in suppliers}
+    total = len(rows)
+    active = sum(1 for item in suppliers if item["is_active"])
+    radii = [float(item["place"]["service_radius_km"]) for item in suppliers]
+    return {
+        "summary": {
+            "total_suppliers": total,
+            "mapped_suppliers": len(suppliers),
+            "unmapped_suppliers": total - len(mapped_ids),
+            "active_mapped_suppliers": active,
+            "inactive_mapped_suppliers": len(suppliers) - active,
+            "average_radius_km": round(sum(radii) / len(radii), 1) if radii else 0,
+        },
+        "suppliers": suppliers,
+        "refreshed_at": datetime.now(UTC).isoformat(),
+    }
 
 
 @router.get("/admin/api/supplier-onboarding/options")
@@ -1352,6 +1446,17 @@ async def get_supplier_onboarding_options(
         "test_numbers": directory.items,
         "test_numbers_available": directory.available,
     }
+
+
+@router.post("/admin/api/places/resolve-google-maps")
+async def resolve_supplier_google_maps_place(
+    data: ResolveGoogleMapsPlacePayload,
+    authenticated: bool = Depends(check_admin_auth),
+):
+    try:
+        return await resolve_google_maps_place(data.url)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 async def _supplier_phone_routing_state(session: AsyncSession, phone: str) -> str:
@@ -1447,15 +1552,6 @@ async def _assert_product_schemas_ready(
                 + ", ".join(missing)
             ),
         )
-    if not _supplier_product_keys(supplier):
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Select at least one catalog fastener linked to a product specification. "
-                "Custom products alone cannot receive automated routing."
-            ),
-        )
-
 @router.post("/admin/api/suppliers/create")
 async def create_supplier(
     data: CreateSupplierPayload,
@@ -1504,7 +1600,13 @@ async def create_supplier(
     gstin = data.gstin.strip().upper() if data.gstin else None
     if gstin and (len(gstin) != 15 or not gstin.isalnum()):
         raise HTTPException(status_code=422, detail="Enter a valid 15-character GSTIN")
-    gps = _clean_gps(data.gps)
+    place_payload = data.place.model_dump() if data.place else None
+    place_gps = (
+        {"latitude": data.place.latitude, "longitude": data.place.longitude}
+        if data.place
+        else None
+    )
+    gps = _clean_gps(data.gps or place_gps)
     should_activate = data.action == "activate" if data.is_active is None else data.is_active
     if should_activate:
         await _assert_supplier_phone_can_activate(session, phone)
@@ -1609,6 +1711,18 @@ async def create_supplier(
 
     session.add(supplier)
     await session.flush()
+    if gps:
+        try:
+            await upsert_primary_supplier_place(
+                session,
+                supplier,
+                place_payload,
+                gps,
+                data.service_radius_km,
+                lookup_existing=False,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
     if selected_product_ids:
         try:
             await replace_supplier_offerings(
@@ -1658,6 +1772,7 @@ async def get_supplier_detail(
         raise HTTPException(status_code=404, detail="Supplier not found")
         
     supplier, user = result
+    place = await primary_supplier_place(session, supplier.id)
     offerings = await supplier_offering_details(session, supplier)
     
     # Inquiry history (routes)
@@ -1724,7 +1839,8 @@ async def get_supplier_detail(
             "quote_quality_score": supplier.quote_quality_score,
             "is_active": supplier.is_active,
             "notes": supplier.notes,
-            "metadata_json": supplier.metadata_json
+            "metadata_json": supplier.metadata_json,
+            "place": supplier_place_dict(place, supplier),
         },
         "offerings": offerings,
         "inquiry_history": inquiry_history,
@@ -1750,6 +1866,7 @@ async def update_supplier(
         await _assert_supplier_phone_can_activate(session, user.phone_e164)
     gps_update = updates.pop("gps", None) if "gps" in updates else None
     radius_update = updates.pop("service_radius_km", None) if "service_radius_km" in updates else None
+    place_update = updates.pop("place", None) if "place" in updates else None
     product_ids_update = updates.pop("product_ids", None) if "product_ids" in updates else None
     custom_products_update = updates.pop("custom_products", None) if "custom_products" in updates else None
     if product_ids_update is not None:
@@ -1793,6 +1910,9 @@ async def update_supplier(
         supplier.is_active = updates["is_active"]
         if user:
             user.is_active = updates["is_active"]
+        stored_place = await primary_supplier_place(session, supplier.id)
+        if stored_place:
+            stored_place.is_active = updates["is_active"]
             
     if updates.get("shop_name") is not None:
         supplier.shop_name = updates["shop_name"]
@@ -1822,6 +1942,21 @@ async def update_supplier(
         supplier.metadata_json = {**(supplier.metadata_json or {}), "gps": cleaned_gps}
     if radius_update is not None:
         supplier.metadata_json = {**(supplier.metadata_json or {}), "service_radius_km": radius_update}
+    if gps_update is not None or radius_update is not None or place_update is not None:
+        current_gps = _clean_gps((supplier.metadata_json or {}).get("gps"))
+        if not current_gps:
+            raise HTTPException(status_code=422, detail="Pin a valid supplier shop location on the map")
+        current_radius = float((supplier.metadata_json or {}).get("service_radius_km") or 50)
+        try:
+            await upsert_primary_supplier_place(
+                session,
+                supplier,
+                place_update,
+                current_gps,
+                current_radius,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
     if updates.get("is_active") is True:
         if not supplier.location or not supplier.location.strip():
             raise HTTPException(status_code=422, detail="Enter the supplier's primary city before activation")
