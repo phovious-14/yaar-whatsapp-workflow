@@ -3,7 +3,13 @@ from app.models.conversation import Conversation, ConversationState
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.inquiry_attachment import InquiryAttachment
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
-from app.models.product_spec import ProductSpecification
+from app.models.product_spec import (
+    ProductSpecification,
+    ProductSpecificationField,
+    ProductSpecificationResource,
+    ProductSpecificationVersion,
+    SupplierProductOffering,
+)
 from app.models.quote import Quote
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus, SupplierDelivery, SupplierDeliveryStatus
 from app.models.user import Buyer, Supplier, User, UserRole
@@ -34,6 +40,10 @@ __all__ = [
     "MessageLog",
     "MessageProviderStatus",
     "ProductSpecification",
+    "ProductSpecificationField",
+    "ProductSpecificationResource",
+    "ProductSpecificationVersion",
+    "SupplierProductOffering",
     "Quote",
     "Supplier",
     "SupplierDelivery",

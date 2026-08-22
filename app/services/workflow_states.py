@@ -89,7 +89,6 @@ def project_inquiry_state(
     if route in {
         InquirySupplierRouteStatus.declined,
         InquirySupplierRouteStatus.no_response,
-        InquirySupplierRouteStatus.failed,
         InquirySupplierRouteStatus.expired,
     }:
         label = "Passed" if route == InquirySupplierRouteStatus.declined else "Closed"
@@ -97,6 +96,22 @@ def project_inquiry_state(
     if route == InquirySupplierRouteStatus.replied:
         return WorkflowStateProjection(
             "quote_submitted", "Quote submitted", "Track buyer decision", WorkflowTone.routing
+        )
+    if route in {
+        InquirySupplierRouteStatus.queued,
+        InquirySupplierRouteStatus.failed,
+    } and inquiry_status in {
+        InquiryStatus.routed_to_suppliers,
+        InquiryStatus.waiting_for_quotes,
+        InquiryStatus.quote_incomplete,
+        InquiryStatus.quotes_ready,
+        InquiryStatus.buyer_reviewing,
+    }:
+        return WorkflowStateProjection(
+            "response_needed",
+            "Response needed",
+            "Open this lead in the app and respond",
+            WorkflowTone.action,
         )
     if route == InquirySupplierRouteStatus.sent and inquiry_status in {
         InquiryStatus.routed_to_suppliers,

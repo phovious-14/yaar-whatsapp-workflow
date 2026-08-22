@@ -16,9 +16,10 @@ class SupplierCandidate(BaseModel):
     location: str | None = None
     categories: list[str] = Field(default_factory=list)
     products: list[str] = Field(default_factory=list)
+    product_keys: list[str] = Field(default_factory=list)
+    capabilities_by_product: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
     materials: list[str] = Field(default_factory=list)
     cities_served: list[str] = Field(default_factory=list)
-    minimum_order_qty: int | None = None
     distance_km: float | None = Field(default=None, ge=0)
     service_radius_km: float | None = Field(default=None, ge=1, le=500)
     response_score: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -71,7 +72,10 @@ class SupplierMatcher:
         reasons: list[str] = []
 
         category_score = self._match_list(request.product_category, supplier.categories)
-        product_score = self._match_list(request.product_key, supplier.products)
+        product_score = self._match_list(
+            request.product_key,
+            supplier.product_keys or supplier.products,
+        )
         if request.product_category and category_score == 0:
             return None
         if request.product_key and product_score == 0:
@@ -83,6 +87,13 @@ class SupplierMatcher:
         if product_score:
             score += 0.28 * product_score
             reasons.append("product match" if product_score == 1 else "all-product supplier")
+
+        capability_score = self._capability_score(request, supplier)
+        if capability_score is None:
+            return None
+        if capability_score:
+            score += min(0.18, capability_score * 0.04)
+            reasons.append("requested specifications supported")
 
         material = self._first_value(request.structured_json, "material", "grade", "material_grade")
         material_score = self._match_list(material, supplier.materials)
@@ -98,15 +109,6 @@ class SupplierMatcher:
                 reasons.append(f"{supplier.distance_km:.1f} km from delivery point")
             else:
                 reasons.append("serves buyer location")
-
-        quantity = self._quantity_value(request.structured_json)
-        if quantity is not None and supplier.minimum_order_qty is not None:
-            if quantity >= supplier.minimum_order_qty:
-                score += 0.06
-                reasons.append("quantity meets MOQ")
-            else:
-                score -= 0.08
-                reasons.append("quantity below MOQ")
 
         operational_score = (
             supplier.response_score * 0.06
@@ -127,6 +129,60 @@ class SupplierMatcher:
             score=round(min(score, 1.0), 4),
             reasons=reasons,
         )
+
+    def _capability_score(
+        self,
+        request: SupplierMatchInput,
+        supplier: SupplierCandidate,
+    ) -> float | None:
+        if not request.product_key:
+            return 0.0
+        constraints = supplier.capabilities_by_product.get(request.product_key) or {}
+        if not constraints:
+            return 0.0
+        ignored = {
+            "product",
+            "product_key",
+            "product_name",
+            "category",
+            "location",
+            "quantity",
+            "urgency",
+        }
+        matched = 0
+        for field_key, allowed_values in constraints.items():
+            requested = request.structured_json.get(field_key)
+            if field_key in ignored or requested in (None, "", [], {}):
+                continue
+            requested_values = requested if isinstance(requested, list) else [requested]
+            if not any(
+                self._capability_value_matches(str(value), allowed_values)
+                for value in requested_values
+            ):
+                return None
+            matched += 1
+        return float(matched)
+
+    def _capability_value_matches(self, requested: str, allowed_values: list[str]) -> bool:
+        requested_norm = self._normalize(requested)
+        for allowed in allowed_values:
+            allowed_norm = self._normalize(allowed)
+            if allowed_norm in ALL_TOKENS or self._match_list(requested, [allowed]):
+                return True
+            if self._matches_numeric_range(requested, allowed):
+                return True
+        return False
+
+    def _matches_numeric_range(self, requested: str, allowed: str) -> bool:
+        if not re.search(r"(?:-|\bto\b|\u2013|\u2014)", allowed, re.IGNORECASE):
+            return False
+        requested_numbers = re.findall(r"\d+(?:\.\d+)?", requested)
+        range_numbers = re.findall(r"\d+(?:\.\d+)?", allowed)
+        if len(requested_numbers) != 1 or len(range_numbers) < 2:
+            return False
+        value = float(requested_numbers[0])
+        lower, upper = float(range_numbers[0]), float(range_numbers[1])
+        return min(lower, upper) <= value <= max(lower, upper)
 
     def _match_list(self, requested: str | None, supplier_values: list[str]) -> float:
         if not requested:
@@ -164,13 +220,6 @@ class SupplierMatcher:
             if value not in (None, "", [], {}):
                 return str(value)
         return None
-
-    def _quantity_value(self, structured_json: dict[str, Any]) -> int | None:
-        value = structured_json.get("quantity")
-        try:
-            return int(value) if value not in (None, "") else None
-        except (TypeError, ValueError):
-            return None
 
     def _normalize(self, value: str | None) -> str:
         normalized = re.sub(r"[^a-z0-9]+", " ", str(value or "").lower())

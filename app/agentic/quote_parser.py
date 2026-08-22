@@ -61,18 +61,17 @@ Extract only facts present in the reply:
 - available_quantity
 - eta_text
 - eta_hours
-- minimum_order_qty
 - notes
 - missing_fields
 - confidence
 - needs_clarification
 
 Rules:
-- Do not invent stock, MOQ, ETA, or price.
+- Do not invent stock, ETA, or price.
 - "today" means ETA text today, not delivery by Yaar.
 - Yaar does not deliver goods; suppliers may state dispatch, pickup, or availability timing.
 - If supplier rejects or says no stock, do not ask for price.
-- If a quote has price but lacks stock/ETA/MOQ, mark those missing as needed.
+- If a quote has price but lacks stock or ETA, mark those missing as needed.
 - Return strict JSON matching SupplierQuoteParseOutput.
 """
 
@@ -106,7 +105,6 @@ class SupplierQuoteParserAgent:
             price=price,
             availability=availability,
             eta_text=eta_text,
-            minimum_order_qty=minimum_order_qty,
         )
         confidence = self._confidence(response_type, price, missing_fields)
 
@@ -214,7 +212,6 @@ class SupplierQuoteParserAgent:
         price: float | None,
         availability: QuoteAvailability,
         eta_text: str | None,
-        minimum_order_qty: int | None,
     ) -> list[str]:
         if response_type in {QuoteResponseType.reject, QuoteResponseType.no_stock}:
             return []
@@ -228,8 +225,6 @@ class SupplierQuoteParserAgent:
             missing.append("stock")
         if eta_text is None:
             missing.append("eta")
-        if minimum_order_qty is None:
-            missing.append("moq")
         return missing
 
     def _confidence(self, response_type: QuoteResponseType, price: float | None, missing_fields: list[str]) -> float:

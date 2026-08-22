@@ -226,6 +226,13 @@ async def handle_supplier_followup(
         ).scalar_one_or_none() if supplier else None
         if not supplier_user:
             raise RuntimeError("Supplier user record is missing")
+        if (
+            not supplier.is_active
+            or not supplier_user.is_active
+            or (supplier.metadata_json or {}).get("verification_status") != "approved"
+            or (supplier.metadata_json or {}).get("accepting_leads") is False
+        ):
+            return {"status": "skipped_inactive_supplier"}
 
         product = (
             (inquiry.metadata_json or {}).get("product_name")
@@ -301,7 +308,12 @@ async def handle_inquiry_expiry(
                 .where(
                     InquirySupplierRoute.inquiry_id == inquiry_id,
                     InquirySupplierRoute.status.in_(
-                        [InquirySupplierRouteStatus.sent, InquirySupplierRouteStatus.no_response]
+                        [
+                            InquirySupplierRouteStatus.queued,
+                            InquirySupplierRouteStatus.sent,
+                            InquirySupplierRouteStatus.failed,
+                            InquirySupplierRouteStatus.no_response,
+                        ]
                     ),
                 )
             )

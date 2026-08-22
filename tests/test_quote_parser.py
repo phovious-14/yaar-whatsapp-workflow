@@ -46,7 +46,7 @@ def test_quote_parser_marks_short_quote_as_incomplete() -> None:
     assert output.price == 10
     assert output.unit == "piece"
     assert output.eta_text == "today"
-    assert output.missing_fields == ["stock", "moq"]
+    assert output.missing_fields == ["stock"]
     assert output.needs_clarification is True
 
 

@@ -104,7 +104,7 @@ def test_fastener_research_fallback_is_not_quantity_only() -> None:
     assert template.fields[0].question == "What fastener type or standard do you need?"
 
 
-def test_research_agent_adjusts_specification() -> None:
+def test_runtime_inquiry_cannot_adjust_published_specification() -> None:
     from unittest.mock import AsyncMock, MagicMock
     from app.agentic.research_agent import HardwareResearchAgent
     from app.models.product_spec import ProductSpecification
@@ -123,10 +123,8 @@ def test_research_agent_adjusts_specification() -> None:
 
     asyncio.run(agent.adjust_specification_for_inquiry(session, "bolts", ["diameter", "finish"]))
 
-    assert "finish" in mock_row.required_fields
-    assert len(mock_row.fields) == 2
-    assert mock_row.fields[1]["key"] == "finish"
-    assert mock_row.fields[1]["question"] == "What finish do you need?"
+    assert mock_row.required_fields == ["diameter"]
+    assert len(mock_row.fields) == 1
 
 
 def test_research_agent_import_external_source() -> None:
@@ -161,29 +159,22 @@ def test_research_agent_import_external_source() -> None:
     asyncio.run(agent.import_specifications_from_external_source(session, source_data))
 
     assert session.add.called
-    added_row = session.add.call_args[0][0]
-    assert isinstance(added_row, ProductSpecification)
+    from app.models.product_spec import ProductSpecificationVersion
+
+    added_rows = [call.args[0] for call in session.add.call_args_list]
+    added_row = next(row for row in added_rows if isinstance(row, ProductSpecification))
+    version = next(row for row in added_rows if isinstance(row, ProductSpecificationVersion))
     assert added_row.product_key == "anchors"
-    assert added_row.required_fields == ["size", "quantity"]
+    assert added_row.status == "draft"
+    assert version.status == "draft"
 
 
-def test_orchestrator_parses_formatted_spec() -> None:
-    from app.services.workflow_orchestrator import WorkflowOrchestrator
-
-    service = WorkflowOrchestrator()
-
-    assert service._parse_formatted_spec("finish: zinc plated") == ("finish", "zinc plated")
-    assert service._parse_formatted_spec("thread = coarse") == ("thread", "coarse")
-    assert service._parse_formatted_spec("hello") is None
-
-
-def test_orchestrator_handles_user_formatted_spec_reply() -> None:
-    from unittest.mock import AsyncMock, MagicMock
+def test_ready_to_route_text_does_not_add_free_form_spec() -> None:
+    from unittest.mock import AsyncMock
     from app.services.workflow_orchestrator import WorkflowOrchestrator
     from app.models.user import Buyer, User
     from app.models.conversation import Conversation
     from app.models.inquiry import Inquiry, InquiryStatus
-    from app.models.product_spec import ProductSpecification
 
     service = WorkflowOrchestrator()
     session = AsyncMock()
@@ -205,24 +196,13 @@ def test_orchestrator_handles_user_formatted_spec_reply() -> None:
     service._get_active_inquiry = AsyncMock(return_value=inquiry)
     service._ensure_buyer = AsyncMock(return_value=buyer)
 
-    mock_row = ProductSpecification(
-        category_key="fasteners",
-        product_key="bolts",
-        product_name="Bolts",
-        required_fields=["diameter"],
-        fields=[{"key": "diameter", "label": "Diameter", "question": "What size?"}]
-    )
-
-    session.execute.return_value = MagicMock(scalar_one_or_none=lambda: mock_row)
-
     message = {"body_text": "finish: black oxide", "from_phone": "919999999999"}
 
     result = asyncio.run(service._handle_buyer_inquiry(session, user, conversation, message))
 
-    assert inquiry.structured_json["finish"] == "black oxide"
-    assert "finish" in mock_row.required_fields
+    assert "finish" not in inquiry.structured_json
     assert result.handled is True
-    assert "*Finish:* black oxide" in result.response_interaction.body
+    assert "choose Edit Requirement" in result.response_interaction.body
 
 
 def test_orchestrator_buyer_missing_spec_loop_guard() -> None:
@@ -249,7 +229,16 @@ def test_orchestrator_buyer_missing_spec_loop_guard() -> None:
         status=InquiryStatus.missing_specs,
         raw_message="Need bolts",
         structured_json={},
-        metadata_json={"product_key": "bolts"}
+        metadata_json={
+            "product_key": "bolts",
+            "spec_schema_snapshot": {
+                "category_key": "fasteners",
+                "product_key": "bolts",
+                "label": "Bolts",
+                "required_fields": ["diameter"],
+                "fields": [{"key": "diameter", "label": "Diameter", "question": "What size?"}],
+            },
+        }
     )
 
     service._get_active_inquiry = AsyncMock(return_value=inquiry)
@@ -352,16 +341,16 @@ def test_orchestrator_ready_to_route_invalid_spec_warning() -> None:
     result = asyncio.run(service._handle_buyer_inquiry(session, user, conversation, message))
 
     assert result.handled is True
-    assert "I didn't understand that format" in result.response_interaction.body
+    assert "choose Edit Requirement" in result.response_interaction.body
 
 
-def test_orchestrator_edit_inquiry_formatted_spec() -> None:
-    from unittest.mock import AsyncMock, MagicMock
+def test_orchestrator_edit_inquiry_replaces_full_requirement() -> None:
+    from unittest.mock import AsyncMock
+    from app.agentic.inquiry_extractor import InquiryExtractionOutput, InquiryIntakePlan
     from app.services.workflow_orchestrator import WorkflowOrchestrator
     from app.models.user import User
     from app.models.conversation import Conversation
     from app.models.inquiry import Inquiry, InquiryStatus
-    from app.models.product_spec import ProductSpecification
 
     service = WorkflowOrchestrator()
     session = AsyncMock()
@@ -378,19 +367,35 @@ def test_orchestrator_edit_inquiry_formatted_spec() -> None:
 
     service._get_active_inquiry = AsyncMock(return_value=inquiry)
 
-    mock_row = ProductSpecification(
-        category_key="fasteners",
-        product_key="bolts",
-        product_name="Bolts",
-        required_fields=["diameter"],
-        fields=[{"key": "diameter", "label": "Diameter", "question": "What size?"}]
+    service.inquiry_extractor.build_intake_plan = AsyncMock(
+        return_value=InquiryIntakePlan(
+            extraction=InquiryExtractionOutput(
+                product_category="fasteners",
+                product_key="bolts",
+                product_name="Bolts",
+                structured_json={
+                    "diameter": "M10",
+                    "length": "40mm",
+                    "material": "SS304",
+                    "quantity": 250,
+                },
+                confidence=0.98,
+                reason="Complete corrected requirement",
+            ),
+            ready_to_route=True,
+        )
     )
-    session.execute.return_value = MagicMock(scalar_one_or_none=lambda: mock_row)
 
-    message = {"body_text": "finish: zinc plated", "from_phone": "919999999999"}
+    message = {
+        "body_text": "Need M10 x 40 SS304 bolts, 250 pieces",
+        "from_phone": "919999999999",
+    }
 
     result = asyncio.run(service._edit_active_inquiry(session, user, conversation, message))
 
-    assert inquiry.structured_json["finish"] == "zinc plated"
+    assert inquiry.raw_message == "Need M10 x 40 SS304 bolts, 250 pieces"
+    assert inquiry.structured_json["diameter"] == "M10"
+    assert inquiry.structured_json["quantity"] == 250
+    assert "finish" not in inquiry.structured_json
     assert conversation.current_state == InquiryStatus.ready_to_route.value
-    assert "*Finish:* zinc plated" in result.response_interaction.body
+    assert "*Diameter:* M10" in result.response_interaction.body

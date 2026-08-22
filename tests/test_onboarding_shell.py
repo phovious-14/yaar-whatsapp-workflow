@@ -103,6 +103,39 @@ def test_registered_buyer_start_does_not_restart_profile_onboarding() -> None:
     session.add.assert_not_called()
 
 
+def test_inactive_supplier_receives_no_whatsapp_response() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import asyncio
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    user = User(
+        id="user-paused",
+        phone="919777777777",
+        role=UserRole.supplier,
+        is_active=False,
+    )
+    conversation = Conversation(
+        user_id=user.id,
+        current_state="registered",
+        metadata_json={},
+    )
+    service._get_or_create_user = AsyncMock(return_value=user)
+    service._get_or_create_conversation = AsyncMock(return_value=conversation)
+    service._privacy_consent_required = MagicMock(return_value=False)
+
+    result = asyncio.run(
+        service.handle_inbound_message(
+            session,
+            {"from_phone": user.phone, "body_text": "hi", "message_type": "text"},
+        )
+    )
+
+    assert result.handled is True
+    assert result.response_text is None
+    assert result.response_interaction is None
+
+
 def test_greeting_recovers_buyer_from_stale_onboarding_state() -> None:
     from unittest.mock import AsyncMock
     import asyncio
@@ -453,7 +486,6 @@ def test_confirmation_response_has_confirm_edit_cancel_buttons() -> None:
     assert [row.title for row in result.response_interaction.rows] == [
         "Send to Suppliers",
         "Edit Requirement",
-        "Add Another Detail",
         "Cancel",
     ]
 
@@ -659,7 +691,7 @@ def test_send_supplier_quote_options_returns_interaction() -> None:
     
     assert result.handled is True
     assert result.response_interaction is not None
-    assert "Step 1 of 4" in result.response_interaction.body
+    assert "Step 1 of 3" in result.response_interaction.body
     assert "Choose current availability" in result.response_interaction.body
     assert [row.title for row in result.response_interaction.rows] == [
         "Ready Stock",
@@ -669,6 +701,76 @@ def test_send_supplier_quote_options_returns_interaction() -> None:
         "Pass",
         "Write Full Quote"
     ]
+
+
+def test_send_quote_button_opens_guided_supplier_flow() -> None:
+    from app.models.supplier_delivery import InquirySupplierRoute
+    from app.models.user import Supplier
+
+    service = WorkflowOrchestrator()
+    session = AsyncMock()
+    user = User(id="user-1", phone="919999999999", role=UserRole.supplier)
+    supplier = Supplier(id="supplier-1", user_id=user.id)
+    route = InquirySupplierRoute(
+        id="route-1",
+        inquiry_id="inquiry-1",
+        supplier_id=supplier.id,
+        status="sent",
+        metadata_json={"short_code": "YQ-ABC123"},
+    )
+    inquiry = Inquiry(
+        id="inquiry-1",
+        status=InquiryStatus.waiting_for_quotes,
+        metadata_json={"short_code": "YQ-ABC123"},
+    )
+    conversation = Conversation(user_id=user.id)
+    expected = WorkflowResult(handled=True, response_text="guided")
+    service._ensure_supplier = AsyncMock(return_value=supplier)
+    service._find_supplier_route_for_reply = AsyncMock(return_value=route)
+    service._send_supplier_quote_options = AsyncMock(return_value=expected)
+    session.get.return_value = inquiry
+
+    result = asyncio.run(
+        service._handle_supplier_reply(
+            session,
+            user,
+            conversation,
+            {
+                "body_text": "quote_YQ-ABC123",
+                "interactive_id": "quote_YQ-ABC123",
+                "interactive_title": "Send Quote",
+            },
+        )
+    )
+
+    assert result is expected
+    service._send_supplier_quote_options.assert_awaited_once_with(
+        session,
+        user,
+        conversation,
+        inquiry,
+    )
+
+
+def test_buyer_review_does_not_offer_free_form_detail() -> None:
+    service = WorkflowOrchestrator()
+    conversation = Conversation(user_id="user-1")
+    inquiry = Inquiry(
+        id="inquiry-1",
+        status=InquiryStatus.ready_to_route,
+        structured_json={"diameter": "M8", "quantity": 50},
+        metadata_json={"short_code": "YQ-ABC123", "product_name": "Bolts"},
+    )
+
+    result = service._confirmation_response(conversation, inquiry)
+
+    assert result.response_interaction is not None
+    assert [row.id for row in result.response_interaction.rows] == [
+        "confirm_inquiry",
+        "edit_inquiry",
+        "cancel_inquiry",
+    ]
+    assert "label: value" not in result.response_interaction.body.lower()
 
 
 def test_stale_supplier_onboarding_is_closed_without_profile_mutation() -> None:
@@ -865,7 +967,7 @@ def test_location_step_recovers_legacy_inquiry_without_product_key() -> None:
 
     assert inquiry.metadata_json["product_key"] is None
     assert conversation.metadata_json["awaiting_inquiry_location"] is True
-    assert "Share the current delivery location" in result.response_location_request
+    assert "Share your current location" in result.response_location_request
 
 
 def test_unknown_user_sends_new_inquiry_auto_registers() -> None:

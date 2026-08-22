@@ -117,7 +117,7 @@ def test_extractor_extracts_unknown_product_name_and_key() -> None:
     assert extraction.structured_json["location"] == "Odhav"
 
 
-def test_extractor_runs_fallback_research() -> None:
+def test_unknown_product_does_not_create_runtime_schema() -> None:
     from unittest.mock import AsyncMock, MagicMock, patch
     agent = InquiryExtractorAgent(catalog=ProductSpecCatalog.from_templates([]))
     
@@ -126,28 +126,17 @@ def test_extractor_runs_fallback_research() -> None:
     session.execute.return_value = MagicMock(scalar_one_or_none=lambda: None, scalars=lambda: MagicMock(all=lambda: []))
     
     with patch("app.agentic.research_agent.is_live_agent_enabled", return_value=False):
-        # Generic fallback must collect an identifying specification before quantity.
         plan = asyncio.run(agent.build_intake_plan(
             InquiryExtractionInput(raw_message="Need abrasives near Odhav"),
             session=session
         ))
         
         assert plan.ready_to_route is False
-        assert plan.missing_spec_plan is not None
-        assert plan.missing_spec_plan.product_key == "abrasives"
-        assert plan.missing_spec_plan.missing_fields == ["specification", "quantity"]
-        assert plan.missing_spec_plan.next_field == "specification"
-
-        # Quantity alone must not make an unknown product ready to route.
-        plan_with_qty = asyncio.run(agent.build_intake_plan(
-            InquiryExtractionInput(raw_message="Need abrasives 500 pcs near Odhav"),
-            session=session
-        ))
-        assert plan_with_qty.ready_to_route is False
-        assert plan_with_qty.missing_spec_plan.missing_fields == ["specification"]
+        assert plan.specification is None
+        assert plan.missing_spec_plan is None
 
 
-def test_unknown_fastener_triggers_category_research() -> None:
+def test_unpublished_fastener_does_not_trigger_runtime_research() -> None:
     from unittest.mock import AsyncMock, MagicMock, patch
 
     from app.agentic.spec_templates import ProductTemplate, SpecField
@@ -183,15 +172,12 @@ def test_unknown_fastener_triggers_category_research() -> None:
             )
         )
 
-    research.assert_awaited_once_with(
-        session,
-        "rivets",
-        category_key="fasteners",
-    )
+    research.assert_not_awaited()
     assert plan.extraction.product_category == "fasteners"
     assert plan.extraction.product_key == "rivets"
     assert plan.extraction.structured_json["quantity"] == 500
-    assert plan.missing_spec_plan.next_field == "diameter"
+    assert plan.specification is None
+    assert plan.missing_spec_plan is None
 
 
 def test_live_extraction_normalizes_known_fastener_category() -> None:

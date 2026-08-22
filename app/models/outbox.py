@@ -11,6 +11,7 @@ from app.models.base import TimestampMixin, UUIDMixin
 class OutboxStatus(StrEnum):
     pending = "pending"
     sent = "sent"
+    failed = "failed"
 
 
 class OutboundMessageOutbox(UUIDMixin, TimestampMixin, Base):

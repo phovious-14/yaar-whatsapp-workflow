@@ -1,4 +1,6 @@
-from sqlalchemy import String
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -16,3 +18,92 @@ class ProductSpecification(UUIDMixin, TimestampMixin, Base):
     required_fields: Mapped[list] = mapped_column(JSONB, default=list)
     optional_fields: Mapped[list] = mapped_column(JSONB, default=list)
     fields: Mapped[list] = mapped_column(JSONB, default=list)
+    status: Mapped[str] = mapped_column(String(24), default="published", index=True)
+    published_version: Mapped[int] = mapped_column(Integer, default=1)
+    draft_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ProductSpecificationVersion(UUIDMixin, TimestampMixin, Base):
+    __tablename__ = "product_specification_versions"
+    __table_args__ = (
+        UniqueConstraint("product_specification_id", "version_number", name="uq_product_spec_version"),
+    )
+
+    product_specification_id: Mapped[str] = mapped_column(
+        ForeignKey("product_specifications.id", ondelete="CASCADE"), index=True
+    )
+    version_number: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(24), default="draft", index=True)
+    product_name: Mapped[str] = mapped_column(String(180))
+    aliases: Mapped[list] = mapped_column(JSONB, default=list)
+    source_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+
+
+class ProductSpecificationField(UUIDMixin, TimestampMixin, Base):
+    __tablename__ = "product_specification_fields"
+    __table_args__ = (
+        UniqueConstraint("version_id", "field_key", name="uq_product_spec_version_field"),
+    )
+
+    version_id: Mapped[str] = mapped_column(
+        ForeignKey("product_specification_versions.id", ondelete="CASCADE"), index=True
+    )
+    field_key: Mapped[str] = mapped_column(String(80))
+    label: Mapped[str] = mapped_column(String(160))
+    question: Mapped[str] = mapped_column(Text)
+    requirement_level: Mapped[str] = mapped_column(String(24), default="required")
+    display_order: Mapped[int] = mapped_column(Integer, default=0)
+    input_type: Mapped[str] = mapped_column(String(32), default="text")
+    unit_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    options_json: Mapped[list] = mapped_column(JSONB, default=list)
+    aliases_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    validation_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    condition_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    allow_custom: Mapped[bool] = mapped_column(Boolean, default=True)
+    allow_unknown: Mapped[bool] = mapped_column(Boolean, default=False)
+    asked_from: Mapped[str] = mapped_column(String(24), default="buyer")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class ProductSpecificationResource(UUIDMixin, TimestampMixin, Base):
+    __tablename__ = "product_specification_resources"
+
+    product_specification_id: Mapped[str | None] = mapped_column(
+        ForeignKey("product_specifications.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("product_specification_versions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    source_type: Mapped[str] = mapped_column(String(24))
+    file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    mime_type: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    extracted_text: Mapped[str] = mapped_column(Text)
+    parse_status: Mapped[str] = mapped_column(String(24), default="ready", index=True)
+    parse_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    uploaded_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+
+
+class SupplierProductOffering(UUIDMixin, TimestampMixin, Base):
+    __tablename__ = "supplier_product_offerings"
+    __table_args__ = (
+        UniqueConstraint("supplier_id", "catalog_product_id", name="uq_supplier_catalog_product"),
+    )
+
+    supplier_id: Mapped[str] = mapped_column(
+        ForeignKey("suppliers.id", ondelete="CASCADE"), index=True
+    )
+    catalog_product_id: Mapped[str] = mapped_column(String(120), index=True)
+    product_specification_id: Mapped[str | None] = mapped_column(
+        ForeignKey("product_specifications.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    product_key: Mapped[str] = mapped_column(String(120), index=True)
+    product_name: Mapped[str] = mapped_column(String(180))
+    schema_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    capabilities_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)

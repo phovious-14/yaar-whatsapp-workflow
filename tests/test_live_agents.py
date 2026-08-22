@@ -27,7 +27,7 @@ async def test_live_router_agent() -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_inquiry_extractor_and_research_agent() -> None:
+async def test_live_inquiry_extractor_does_not_publish_research_at_runtime() -> None:
     extractor = InquiryExtractorAgent()
     research = HardwareResearchAgent()
     
@@ -70,12 +70,10 @@ async def test_live_inquiry_extractor_and_research_agent() -> None:
         )
         
         assert plan.ready_to_route is False
-        assert plan.missing_spec_plan is not None
-        assert plan.missing_spec_plan.product_key == "laser_level"
-        assert plan.missing_spec_plan.missing_fields == ["accuracy", "brand"]
-        assert plan.missing_spec_plan.next_field == "accuracy"
+        assert plan.specification is None
+        assert plan.missing_spec_plan is None
         mock_run_extract.assert_called_once()
-        mock_run_research.assert_called_once()
+        mock_run_research.assert_not_called()
 
 
 @pytest.mark.asyncio

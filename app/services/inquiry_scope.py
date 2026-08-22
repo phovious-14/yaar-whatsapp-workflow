@@ -169,7 +169,7 @@ def classify_inquiry_scope(
     return InquiryScopeDecision("needs_review", "product_not_recognized", product_name)
 
 
-def validate_spec_value(field: str, value: Any) -> str | int | float | bool:
+def validate_spec_value(field: str, value: Any) -> str | int | float | bool | list[str]:
     key = _normalized(field).replace(" ", "_")
     if value is None:
         raise ValueError("Specification value is required")
@@ -179,6 +179,13 @@ def validate_spec_value(field: str, value: Any) -> str | int | float | bool:
         if key in QUANTITY_FIELDS and value <= 0:
             raise ValueError("Quantity must be greater than zero")
         return value
+    if isinstance(value, (list, tuple, set)):
+        if not value or len(value) > 20:
+            raise ValueError("Choose between 1 and 20 specification values")
+        cleaned_values = [" ".join(str(item).split()) for item in value]
+        if any(not item or len(item) > 120 or not re.search(r"[a-zA-Z0-9]", item) for item in cleaned_values):
+            raise ValueError("Enter recognizable specification values")
+        return list(dict.fromkeys(cleaned_values))
 
     cleaned = " ".join(str(value).split())
     if not cleaned:
