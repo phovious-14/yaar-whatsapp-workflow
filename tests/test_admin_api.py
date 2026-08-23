@@ -328,6 +328,7 @@ async def test_create_supplier_draft_allows_products_to_be_completed_later(clien
             "phone": "+91 99009 90098",
             "shop_name": "Draft Fasteners",
             "action": "save_draft",
+            "onboarding_step": 2,
         },
     )
 
@@ -345,6 +346,7 @@ async def test_create_supplier_draft_allows_products_to_be_completed_later(clien
     )
     assert added_supplier.is_active is False
     assert added_supplier.metadata_json["verification_status"] == "pending"
+    assert added_supplier.metadata_json["onboarding_step"] == 2
     assert added_user.phone == "919900990098"
     assert added_user.is_active is False
 
@@ -541,6 +543,61 @@ async def test_deactivate_supplier(client, mock_outbound_queue) -> None:
     mock_outbound_queue.enqueue.assert_not_called()
     mock_session.execute.assert_awaited_once()
 
+    client.app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_guided_supplier_edit_activates_draft_and_saves_capabilities(client, monkeypatch) -> None:
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password},
+    )
+    supplier = Supplier(
+        id="66666666-6666-4666-8666-666666666666",
+        user_id="user-guided-edit",
+        shop_name="Draft Fasteners",
+        location="Ahmedabad",
+        categories=["fasteners"],
+        products=[],
+        materials=[],
+        cities_served=[],
+        is_active=False,
+        metadata_json={
+            "verification_status": "pending",
+            "onboarding_status": "draft",
+            "onboarding_step": 2,
+            "gps": {"latitude": 23.0225, "longitude": 72.5714},
+        },
+    )
+    user = User(id="user-guided-edit", phone="919811111111", role=UserRole.supplier, is_active=False)
+    mock_session = AsyncMock()
+    mock_session.get.side_effect = [supplier, user]
+    monkeypatch.setattr("app.api.routes.admin._assert_supplier_phone_can_activate", AsyncMock())
+    monkeypatch.setattr("app.api.routes.admin._assert_product_schemas_ready", AsyncMock())
+    monkeypatch.setattr("app.api.routes.admin.primary_supplier_place", AsyncMock(return_value=None))
+    replace_offerings = AsyncMock(return_value=[])
+    monkeypatch.setattr("app.api.routes.admin.replace_supplier_offerings", replace_offerings)
+
+    from app.core.database import get_session
+    client.app.dependency_overrides[get_session] = lambda: mock_session
+    response = client.post(
+        "/admin/api/suppliers/66666666-6666-4666-8666-666666666666/update",
+        json={
+            "action": "activate",
+            "onboarding_step": 3,
+            "business_type": "stockist",
+            "product_ids": ["hex-bolts"],
+            "product_capabilities": {"hex-bolts": {"material": ["SS 304"]}},
+        },
+    )
+
+    assert response.status_code == 200
+    assert supplier.is_active is True
+    assert user.is_active is True
+    assert supplier.metadata_json["onboarding_status"] == "active"
+    assert supplier.metadata_json["onboarding_step"] == 3
+    assert supplier.metadata_json["business_type"] == "stockist"
+    replace_offerings.assert_awaited_once()
     client.app.dependency_overrides.clear()
 
 

@@ -217,6 +217,7 @@ class CreateSupplierPayload(BaseModel):
     cities_served: list[str] = Field(default_factory=list, max_length=100)
     is_active: bool | None = None
     action: Literal["save_draft", "activate"] = "activate"
+    onboarding_step: int = Field(default=0, ge=0, le=3)
     business_type: str | None = Field(default=None, max_length=40)
     gstin: str | None = Field(default=None, max_length=15)
     notes: str | None = Field(default=None, max_length=4000)
@@ -232,6 +233,7 @@ class UpdateSupplierPayload(BaseModel):
     categories: list[str] | None = Field(default=None, max_length=100)
     products: list[str] | None = Field(default=None, max_length=200)
     product_ids: list[str] | None = Field(default=None, max_length=100)
+    product_capabilities: dict[str, dict[str, Any]] | None = None
     custom_products: list[str] | None = Field(default=None, max_length=25)
     materials: list[str] | None = Field(default=None, max_length=100)
     minimum_order_qty: int | None = Field(default=None, ge=1, le=999_999_999)
@@ -241,6 +243,10 @@ class UpdateSupplierPayload(BaseModel):
     notes: str | None = Field(default=None, max_length=4000)
     response_score: float | None = Field(default=None, ge=0, le=100)
     quote_quality_score: float | None = Field(default=None, ge=0, le=100)
+    action: Literal["save_draft", "activate"] | None = None
+    onboarding_step: int | None = Field(default=None, ge=0, le=3)
+    business_type: str | None = Field(default=None, max_length=40)
+    gstin: str | None = Field(default=None, max_length=15)
 
 
 class SupplierProductOfferingPayload(BaseModel):
@@ -1675,6 +1681,7 @@ async def create_supplier(
         ),
         "onboarding_source": "admin",
         "onboarding_version": 3,
+        "onboarding_step": 3 if should_activate else data.onboarding_step,
         "business_type": data.business_type,
         "gstin": gstin,
         **_catalog_metadata(selected_product_ids, custom_products),
@@ -1860,6 +1867,19 @@ async def update_supplier(
         
     user = await session.get(User, supplier.user_id)
     updates = data.model_dump(exclude_unset=True)
+    action = updates.pop("action", None)
+    onboarding_step = updates.pop("onboarding_step", None)
+    business_type_update = updates.pop("business_type", None) if "business_type" in updates else None
+    gstin_update = updates.pop("gstin", None) if "gstin" in updates else None
+    product_capabilities_update = (
+        updates.pop("product_capabilities", None)
+        if "product_capabilities" in updates
+        else None
+    )
+    if action == "activate":
+        updates["is_active"] = True
+    elif action == "save_draft" and not supplier.is_active:
+        updates["is_active"] = False
     if updates.get("is_active") is True:
         if not user:
             raise HTTPException(status_code=409, detail="Supplier user identity is missing")
@@ -1869,6 +1889,8 @@ async def update_supplier(
     place_update = updates.pop("place", None) if "place" in updates else None
     product_ids_update = updates.pop("product_ids", None) if "product_ids" in updates else None
     custom_products_update = updates.pop("custom_products", None) if "custom_products" in updates else None
+    if product_capabilities_update is not None and product_ids_update is None:
+        raise HTTPException(status_code=422, detail="Product capabilities require the selected product list")
     if product_ids_update is not None:
         try:
             canonical_products = product_names_from_ids(product_ids_update)
@@ -1904,6 +1926,44 @@ async def update_supplier(
             "onboarding_version": 3,
         }
         updates.pop("products", None)
+    metadata = {**(supplier.metadata_json or {})}
+    if business_type_update is not None:
+        business_type_ids = {item["id"] for item in BUSINESS_TYPES}
+        if business_type_update and business_type_update not in business_type_ids:
+            raise HTTPException(status_code=422, detail="Choose a valid supplier business type")
+        metadata["business_type"] = business_type_update or None
+    if gstin_update is not None:
+        normalized_gstin = gstin_update.strip().upper() if gstin_update else None
+        if normalized_gstin and (len(normalized_gstin) != 15 or not normalized_gstin.isalnum()):
+            raise HTTPException(status_code=422, detail="Enter a valid 15-character GSTIN")
+        if normalized_gstin:
+            duplicate = (
+                await session.execute(
+                    select(Supplier).where(
+                        Supplier.id != supplier.id,
+                        Supplier.metadata_json["gstin"].astext == normalized_gstin,
+                    )
+                )
+            ).scalar_one_or_none()
+            if duplicate:
+                raise HTTPException(status_code=409, detail="A supplier profile already exists for this GSTIN")
+        metadata["gstin"] = normalized_gstin
+    if onboarding_step is not None:
+        metadata["onboarding_step"] = onboarding_step
+    if action == "activate":
+        metadata.update(
+            {
+                "verification_status": "approved",
+                "onboarding_status": "active",
+                "onboarding_step": 3,
+                "activated_at": metadata.get("activated_at") or datetime.now(UTC).isoformat(),
+            }
+        )
+    elif action == "save_draft" and not supplier.is_active:
+        metadata["verification_status"] = "pending"
+        if metadata.get("onboarding_status") != "awaiting_release":
+            metadata["onboarding_status"] = "draft"
+    supplier.metadata_json = metadata
     if "contact_name" in updates and user:
         user.name = updates["contact_name"]
     if "is_active" in updates:
@@ -1973,7 +2033,28 @@ async def update_supplier(
     flag_modified(supplier, "cities_served")
     flag_modified(supplier, "metadata_json")
     if product_ids_update is not None:
-        await sync_supplier_offerings(session, supplier, product_ids_update)
+        try:
+            if product_capabilities_update is None:
+                await sync_supplier_offerings(session, supplier, product_ids_update)
+            else:
+                unknown_products = set(product_capabilities_update) - set(product_ids_update)
+                if unknown_products:
+                    raise ValueError("Product capabilities must belong to a selected catalog product")
+                await replace_supplier_offerings(
+                    session,
+                    supplier,
+                    [
+                        {
+                            "catalog_product_id": product_id,
+                            "capabilities": product_capabilities_update.get(product_id, {}),
+                            "is_active": True,
+                            "notes": None,
+                        }
+                        for product_id in product_ids_update
+                    ],
+                )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
     
     # Generate and update vector embedding for supplier
     try:
