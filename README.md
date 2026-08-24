@@ -114,7 +114,7 @@ python -m pytest tests
 ```text
 app/
   agentic/             state/action contracts and future ADK runtime
-  api/                 FastAPI routes
+  api/                 FastAPI routes; admin domains live in api/admin_routes
   core/                settings, logging, database, queues
   models/              SQLAlchemy models and existing schema history
   schemas/             Pydantic shared contracts
@@ -124,4 +124,5 @@ docs/                  architecture and build notes
 tests/                 unit tests
 ```
 
-See `docs/AGENTIC_BUILD_PLAN.md` for the approved step-by-step implementation plan.
+See `docs/COMPLETE_SYSTEM_FLOW.md` for the complete product and backend flow.
+See `docs/ARCHITECTURE.md` for concise module ownership and dependency rules.

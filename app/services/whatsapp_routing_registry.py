@@ -57,8 +57,6 @@ class WhatsAppRoutingRegistry:
             if rule.deleted_at is not None:
                 continue
             if rule.released_at is not None or rule.target_environment == "production":
-                if rule.status_forward_until and rule.status_forward_until > now:
-                    status_staging.add(rule.phone_e164)
                 continue
             effective = rule.enabled and (rule.expires_at is None or rule.expires_at > now)
             if effective:

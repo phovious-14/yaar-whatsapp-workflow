@@ -14,6 +14,7 @@ from app.models.quote import Quote
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus, SupplierDelivery, SupplierDeliveryStatus
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.models.supplier_place import SupplierPlace
+from app.models.supplier_promotion import SupplierPromotion
 from app.models.credit import SupplierCreditTransaction, CreditTransactionType, SupplierPaymentTransaction, PaymentStatus
 from app.models.system_setting import SystemSetting
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
@@ -48,6 +49,7 @@ __all__ = [
     "Quote",
     "Supplier",
     "SupplierPlace",
+    "SupplierPromotion",
     "SupplierDelivery",
     "SupplierDeliveryStatus",
     "User",

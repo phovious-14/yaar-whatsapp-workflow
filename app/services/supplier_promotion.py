@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+import hashlib
+import json
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+import structlog
+from fastapi.concurrency import run_in_threadpool
+from google.auth.transport.requests import Request
+from google.oauth2.id_token import fetch_id_token
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.phone import phone_lookup_values
+from app.models.inquiry import Inquiry
+from app.models.message_log import MessageLog
+from app.models.outbox import OutboundMessageOutbox, OutboxStatus
+from app.models.product_spec import SupplierProductOffering
+from app.models.supplier_delivery import InquirySupplierRoute
+from app.models.supplier_place import SupplierPlace
+from app.models.user import Supplier, User, UserRole
+from app.services.inquiry_policy import TERMINAL_INQUIRY_STATUSES
+from app.services.supplier_places import primary_supplier_place, supplier_place_dict
+
+
+logger = structlog.get_logger(__name__)
+
+TRANSFERABLE_METADATA_KEYS = {
+    "business_type",
+    "contact_name",
+    "custom_products",
+    "gps",
+    "gstin",
+    "service_radius_km",
+    "shop_address",
+    "shop_area",
+    "shop_maps_url",
+    "shop_postal_code",
+}
+
+
+class SupplierPromotionUnavailable(RuntimeError):
+    pass
+
+
+def _check(key: str, label: str, ok: bool, detail: str) -> dict[str, Any]:
+    return {"key": key, "label": label, "ok": ok, "detail": detail}
+
+
+async def build_staging_supplier_snapshot(
+    session: AsyncSession,
+    phone_e164: str,
+) -> dict[str, Any]:
+    user = (
+        await session.execute(
+            select(User).where(
+                User.phone.in_(phone_lookup_values(phone_e164, settings.default_country_code))
+            )
+        )
+    ).scalar_one_or_none()
+    supplier = None
+    if user:
+        supplier = (
+            await session.execute(select(Supplier).where(Supplier.user_id == user.id))
+        ).scalar_one_or_none()
+    if not user or not supplier or user.role not in {UserRole.supplier, UserRole.both}:
+        raise LookupError("No staging supplier is onboarded for this test number")
+
+    place = await primary_supplier_place(session, supplier.id)
+    place_payload = supplier_place_dict(place, supplier)
+    offerings = list(
+        (
+            await session.execute(
+                select(SupplierProductOffering)
+                .where(
+                    SupplierProductOffering.supplier_id == supplier.id,
+                    SupplierProductOffering.is_active.is_(True),
+                )
+                .order_by(SupplierProductOffering.product_name)
+            )
+        ).scalars()
+    )
+    active_work = int(
+        (
+            await session.execute(
+                select(func.count(InquirySupplierRoute.id))
+                .join(Inquiry, Inquiry.id == InquirySupplierRoute.inquiry_id)
+                .where(
+                    InquirySupplierRoute.supplier_id == supplier.id,
+                    Inquiry.status.not_in(TERMINAL_INQUIRY_STATUSES),
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    pending_outbox = int(
+        (
+            await session.execute(
+                select(func.count(OutboundMessageOutbox.id)).where(
+                    OutboundMessageOutbox.to_phone.in_(
+                        phone_lookup_values(phone_e164, settings.default_country_code)
+                    ),
+                    OutboundMessageOutbox.status == OutboxStatus.pending,
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    pending_messages = int(
+        (
+            await session.execute(
+                select(func.count(MessageLog.id)).where(
+                    MessageLog.phone.in_(
+                        phone_lookup_values(phone_e164, settings.default_country_code)
+                    ),
+                    MessageLog.processed.is_(False),
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+
+    metadata = supplier.metadata_json or {}
+    approved = metadata.get("verification_status") == "approved"
+    has_place = bool(
+        place_payload
+        and place_payload.get("latitude") is not None
+        and place_payload.get("longitude") is not None
+    )
+    checks = [
+        _check("supplier_active", "Supplier is active", supplier.is_active, "Activate the staging supplier before release"),
+        _check("supplier_approved", "Supplier is approved", approved, "Complete admin verification before release"),
+        _check("location", "Shop location is pinned", has_place, "Add the supplier shop pin and service radius"),
+        _check("catalog", "Catalog is configured", bool(offerings), "Select at least one active product offering"),
+        _check("active_work", "No active staging work", active_work == 0, f"{active_work} active routed request(s) remain"),
+        _check("pending_outbox", "No pending outbound messages", pending_outbox == 0, f"{pending_outbox} outbound message(s) remain"),
+        _check("pending_messages", "No unprocessed inbound messages", pending_messages == 0, f"{pending_messages} inbound message(s) remain"),
+    ]
+    profile = {
+        "source_supplier_id": supplier.id,
+        "phone_e164": phone_e164,
+        "user": {
+            "name": user.name,
+            "language": user.language,
+            "privacy_consent_at": user.privacy_consent_at.isoformat() if user.privacy_consent_at else None,
+            "privacy_policy_version": user.privacy_policy_version,
+            "privacy_consent_source": user.privacy_consent_source,
+        },
+        "supplier": {
+            "shop_name": supplier.shop_name,
+            "location": supplier.location,
+            "categories": supplier.categories or [],
+            "products": supplier.products or [],
+            "materials": supplier.materials or [],
+            "minimum_order_qty": supplier.minimum_order_qty,
+            "delivery_available": supplier.delivery_available,
+            "cities_served": supplier.cities_served or [],
+            "notes": supplier.notes,
+            "metadata": {
+                key: metadata[key]
+                for key in TRANSFERABLE_METADATA_KEYS
+                if key in metadata
+            },
+        },
+        "place": place_payload,
+        "offerings": [
+            {
+                "catalog_product_id": row.catalog_product_id,
+                "product_key": row.product_key,
+                "product_name": row.product_name,
+                "schema_version": row.schema_version,
+                "capabilities": row.capabilities_json or {},
+                "is_active": row.is_active,
+                "notes": row.notes,
+            }
+            for row in offerings
+        ],
+    }
+    revision = hashlib.sha256(
+        json.dumps(profile, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
+    return {
+        "source_environment": "staging",
+        "generated_at": datetime.now(UTC).isoformat(),
+        "source_revision": revision,
+        "ready": all(check["ok"] for check in checks),
+        "checks": checks,
+        "profile": profile,
+    }
+
+
+def _staging_base_url() -> str:
+    configured = settings.staging_webhook_url.strip()
+    parsed = urlsplit(configured)
+    if not parsed.scheme or not parsed.netloc:
+        raise SupplierPromotionUnavailable("The staging backend URL is not configured")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+async def _staging_request(method: str, path: str, payload: dict | None = None) -> dict:
+    if settings.app_env == "local":
+        raise SupplierPromotionUnavailable("Cross-environment promotion is unavailable locally")
+    base_url = _staging_base_url()
+    try:
+        token = await run_in_threadpool(fetch_id_token, Request(), base_url)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+            response = await client.request(
+                method,
+                f"{base_url}/api/v1/internal{path}",
+                headers={"Authorization": f"Bearer {token}"},
+                json=payload,
+            )
+        if response.status_code == 404:
+            raise LookupError(response.json().get("detail") or "Staging supplier was not found")
+        response.raise_for_status()
+        return response.json()
+    except LookupError:
+        raise
+    except Exception as exc:
+        logger.warning("staging_supplier_promotion_unavailable", path=path, error=str(exc))
+        raise SupplierPromotionUnavailable(
+            "Staging could not provide the supplier profile. Try again before releasing."
+        ) from exc
+
+
+async def load_staging_supplier_snapshot(phone_e164: str) -> dict[str, Any]:
+    return await _staging_request("GET", f"/supplier-promotion-snapshots/{phone_e164}")
+
+
+async def acknowledge_staging_supplier_promotion(
+    source_supplier_id: str,
+    production_supplier_id: str,
+    promotion_id: str,
+) -> bool:
+    try:
+        await _staging_request(
+            "POST",
+            f"/supplier-promotion-snapshots/{source_supplier_id}/promoted",
+            {
+                "production_supplier_id": production_supplier_id,
+                "promotion_id": promotion_id,
+            },
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "staging_supplier_promotion_ack_failed",
+            source_supplier_id=source_supplier_id,
+            promotion_id=promotion_id,
+            error=str(exc),
+        )
+        return False
+
+
+async def mark_staging_supplier_promoted(
+    session: AsyncSession,
+    source_supplier_id: str,
+    production_supplier_id: str,
+    promotion_id: str,
+) -> dict[str, Any]:
+    supplier = await session.get(Supplier, source_supplier_id)
+    if not supplier:
+        raise LookupError("Staging supplier was not found")
+    user = await session.get(User, supplier.user_id)
+    supplier.is_active = False
+    if user:
+        user.is_active = False
+    supplier.metadata_json = {
+        **(supplier.metadata_json or {}),
+        "onboarding_status": "promoted",
+        "promoted_to_production_at": datetime.now(UTC).isoformat(),
+        "production_supplier_id": production_supplier_id,
+        "promotion_id": promotion_id,
+    }
+    place = await primary_supplier_place(session, supplier.id)
+    if place:
+        place.is_active = False
+    await session.commit()
+    return {"status": "promoted", "source_supplier_id": supplier.id}

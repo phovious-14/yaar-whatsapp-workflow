@@ -86,7 +86,7 @@ def test_expired_and_disabled_routes_are_quarantined() -> None:
     assert snapshot.status_staging_numbers == {"919000000001", "919000000002"}
 
 
-def test_released_route_goes_to_production_but_keeps_status_grace() -> None:
+def test_released_route_goes_to_production_immediately_for_messages_and_statuses() -> None:
     now = datetime.now(UTC)
     snapshot = WhatsAppRoutingRegistry._build_snapshot(
         [
@@ -101,7 +101,7 @@ def test_released_route_goes_to_production_but_keeps_status_grace() -> None:
     )
 
     assert snapshot.decision("919000000001") == "production"
-    assert snapshot.status_staging_numbers == {"919000000001"}
+    assert snapshot.status_staging_numbers == set()
 
 
 def test_routing_phone_fields_build_canonical_identity() -> None:

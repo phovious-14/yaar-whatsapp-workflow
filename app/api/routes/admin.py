@@ -8,43 +8,77 @@ import secrets
 import time
 from typing import Any, Literal
 from uuid import UUID, uuid4
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, and_, or_, func, delete, update, text
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
 
+from app.api.admin_routes.shared import (
+    audit_admin,
+    check_admin_auth,
+    sign_data,
+    verify_signature,
+)
+from app.api.admin_routes.credits import (
+    get_credit_stats,
+    get_credit_system_setting,
+    get_credit_transactions,
+    router as credit_router,
+    update_credit_system_setting,
+)
+from app.api.admin_routes.product_specifications import (
+    GenerateSpecificationFromResourcePayload,
+    PreviewSpecificationPayload,
+    ProductSpecificationDraftPayload,
+    archive_product_specification,
+    create_product_specification_draft,
+    delete_product_specification,
+    download_product_specification_import_template,
+    generate_product_specification_draft_from_resource,
+    get_product_specification_detail,
+    get_product_specifications,
+    import_structured_product_specification_resource,
+    preview_product_specification,
+    publish_product_specification,
+    restore_product_specification,
+    router as product_specification_router,
+    seed_fastener_product_specifications,
+    update_product_specification_draft,
+    upload_product_specification_resource,
+)
+from app.api.admin_routes.whatsapp_routing import (
+    BulkWhatsAppRoutingRulesPayload,
+    CheckWhatsAppRoutingPayload,
+    CreateWhatsAppRoutingRulePayload,
+    ReleaseWhatsAppRoutingRulePayload,
+    UpdateWhatsAppRoutingRulePayload,
+    _production_promotion_conflicts,
+    _routing_phone_parts,
+    bulk_create_whatsapp_routing_rules,
+    check_whatsapp_routing_rule,
+    create_whatsapp_routing_rule,
+    delete_whatsapp_routing_rule,
+    get_whatsapp_routing_rules,
+    preview_whatsapp_routing_rule_release,
+    release_whatsapp_routing_rule,
+    retry_staging_supplier_cleanup,
+    router as whatsapp_routing_router,
+    update_whatsapp_routing_rule,
+)
 from app.core.config import settings
 from app.core.phone import PhoneNormalizationError, normalize_phone, phone_lookup_values
 from app.core.database import get_session
 from app.core.queue import outbound_queue
 from app.models.user import User, Buyer, Supplier, UserRole
 from app.models.supplier_place import SupplierPlace
-
-async def _enqueue_outbound_message(task_name: str, *args):
-    if outbound_queue is not None:
-        outbound_queue.enqueue(task_name, *args)
-    else:
-        # We are in production, call the handler directly inline
-        from app.workers.tasks import _send_buyer_message, _send_interactive_message
-        if task_name == "app.workers.tasks.send_buyer_message":
-            await _send_buyer_message(args[0], args[1])
-        elif task_name == "app.workers.tasks.send_interactive_message":
-            to_phone = args[0]
-            body = args[1]
-            buttons = args[2]
-            rows = args[3] if len(args) > 3 else []
-            list_button_text = args[4] if len(args) > 4 else "Choose"
-            await _send_interactive_message(to_phone, body, buttons, rows, list_button_text)
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.quote import Quote
 from app.models.message_log import MessageLog, MessageDirection
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
 from app.models.support_request import SupportRequest, SupportRequestStatus
 from app.models.support_message import SupportMessage, SupportMessageSender
-from app.models.audit import AuditLog
-from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.models.credit import SupplierCreditTransaction, SupplierPaymentTransaction
 from app.models.conversation import ConversationState
 from app.models.outbox import OutboundMessageOutbox, OutboxStatus
@@ -78,28 +112,34 @@ from app.agentic.inquiry_extractor import InquiryExtractorAgent, InquiryExtracti
 from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatchInput
 
 router = APIRouter()
+router.include_router(credit_router)
+router.include_router(product_specification_router)
+router.include_router(whatsapp_routing_router)
 logger = structlog.get_logger(__name__)
 _login_attempts: dict[str, deque[float]] = defaultdict(deque)
 _login_attempts_lock = asyncio.Lock()
 
 
-def _audit_admin(
-    session: AsyncSession,
-    event_name: str,
-    entity_type: str,
-    entity_id: str,
-    metadata: dict | None = None,
-) -> None:
-    session.add(
-        AuditLog(
-            actor_user_id=None,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            event_name=event_name,
-            description="Admin console action",
-            metadata_json={"actor": "admin", **(metadata or {})},
+_audit_admin = audit_admin
+
+
+async def _enqueue_outbound_message(task_name: str, *args):
+    if outbound_queue is not None:
+        outbound_queue.enqueue(task_name, *args)
+        return
+
+    from app.workers.tasks import _send_buyer_message, _send_interactive_message
+
+    if task_name == "app.workers.tasks.send_buyer_message":
+        await _send_buyer_message(args[0], args[1])
+    elif task_name == "app.workers.tasks.send_interactive_message":
+        await _send_interactive_message(
+            args[0],
+            args[1],
+            args[2],
+            args[3] if len(args) > 3 else [],
+            args[4] if len(args) > 4 else "Choose",
         )
-    )
 
 
 def _clean_gps(value: dict[str, float | int | str] | None) -> dict[str, float] | None:
@@ -141,25 +181,6 @@ class UpdateInquiryFieldsPayload(BaseModel):
 
 class ApproveFeedbackSpecPayload(BaseModel):
     spec_key: str = Field(pattern=r"^[a-z][a-z0-9_]{1,39}$")
-
-
-class ProductSpecificationDraftPayload(BaseModel):
-    category_key: Literal["fasteners"] = "fasteners"
-    product_key: str = Field(pattern=r"^[a-z][a-z0-9_]{1,79}$")
-    product_name: str = Field(min_length=2, max_length=180)
-    aliases: list[str] = Field(default_factory=list, max_length=100)
-    fields: list[dict[str, Any]] = Field(min_length=1, max_length=100)
-    source_summary: str | None = Field(default=None, max_length=2000)
-
-
-class GenerateSpecificationFromResourcePayload(BaseModel):
-    product_key: str = Field(pattern=r"^[a-z][a-z0-9_]{1,79}$")
-    product_name: str = Field(min_length=2, max_length=180)
-    aliases: list[str] = Field(default_factory=list, max_length=100)
-
-
-class PreviewSpecificationPayload(BaseModel):
-    answers: dict[str, Any] = Field(default_factory=dict)
 
 
 class RouteSuppliersPayload(BaseModel):
@@ -259,160 +280,6 @@ class SupplierProductOfferingPayload(BaseModel):
 class ReplaceSupplierProductOfferingsPayload(BaseModel):
     offerings: list[SupplierProductOfferingPayload] = Field(min_length=1, max_length=100)
 
-
-class CreateWhatsAppRoutingRulePayload(BaseModel):
-    country_code: str = Field(default="91", min_length=1, max_length=5)
-    national_number: str = Field(min_length=6, max_length=20)
-    label: str | None = Field(default=None, max_length=120)
-    notes: str | None = Field(default=None, max_length=1000)
-    expires_at: datetime | None = None
-    confirm_staging_identity: bool = False
-
-
-class BulkWhatsAppRoutingRulesPayload(BaseModel):
-    country_code: str = Field(default="91", min_length=1, max_length=5)
-    numbers: list[str] = Field(min_length=1, max_length=100)
-    label: str | None = Field(default=None, max_length=120)
-    expires_at: datetime | None = None
-    confirm_staging_identity: bool = False
-
-
-class UpdateWhatsAppRoutingRulePayload(BaseModel):
-    label: str | None = Field(default=None, max_length=120)
-    notes: str | None = Field(default=None, max_length=1000)
-    enabled: bool | None = None
-    expires_at: datetime | None = None
-    clear_expiry: bool = False
-
-
-class CheckWhatsAppRoutingPayload(BaseModel):
-    country_code: str = Field(default="91", min_length=1, max_length=5)
-    national_number: str = Field(min_length=6, max_length=20)
-
-
-class ReleaseWhatsAppRoutingRulePayload(BaseModel):
-    confirm_no_active_staging_work: bool = False
-    notes: str = Field(min_length=3, max_length=1000)
-
-
-def _require_production_routing_environment() -> None:
-    if settings.app_env != "production":
-        raise HTTPException(
-            status_code=409,
-            detail="WhatsApp test routing is controlled by the production ingress",
-        )
-
-
-def _routing_phone_parts(country_code: str, national_number: str) -> tuple[str, str, str]:
-    country_digits = "".join(character for character in country_code if character.isdigit())
-    national_digits = "".join(character for character in national_number if character.isdigit())
-    if national_digits.startswith("0"):
-        national_digits = national_digits[1:]
-    if not 1 <= len(country_digits) <= 4 or not 6 <= len(national_digits) <= 14:
-        raise HTTPException(status_code=422, detail="Enter a valid country code and WhatsApp number")
-    try:
-        phone_e164 = normalize_phone(f"{country_digits}{national_digits}", country_digits)
-    except PhoneNormalizationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return country_digits, national_digits, phone_e164
-
-
-def _validated_expiry(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        raise HTTPException(status_code=422, detail="Expiry must include a timezone")
-    normalized = value.astimezone(UTC)
-    if normalized <= datetime.now(UTC):
-        raise HTTPException(status_code=422, detail="Expiry must be in the future")
-    return normalized
-
-
-def _routing_rule_dict(rule: WhatsAppRoutingRule) -> dict:
-    now = datetime.now(UTC)
-    expired = bool(rule.expires_at and rule.expires_at <= now)
-    released = bool(rule.released_at or rule.target_environment == "production")
-    state = "production" if released else "staging" if rule.enabled and not expired else "quarantined"
-    expires_soon = bool(
-        rule.expires_at
-        and not expired
-        and rule.expires_at <= now + timedelta(days=3)
-    )
-    return {
-        "id": rule.id,
-        "country_code": rule.country_code,
-        "national_number": rule.national_number,
-        "phone_e164": rule.phone_e164,
-        "target_environment": rule.target_environment,
-        "label": rule.label,
-        "notes": rule.notes,
-        "enabled": rule.enabled,
-        "expired": expired,
-        "expires_soon": expires_soon,
-        "effective": state == "staging" and rule.deleted_at is None,
-        "routing_state": state,
-        "expires_at": rule.expires_at.isoformat() if rule.expires_at else None,
-        "released_at": rule.released_at.isoformat() if rule.released_at else None,
-        "released_by": rule.released_by,
-        "release_notes": rule.release_notes,
-        "status_forward_until": (
-            rule.status_forward_until.isoformat() if rule.status_forward_until else None
-        ),
-        "created_at": rule.created_at.isoformat() if rule.created_at else None,
-        "updated_at": rule.updated_at.isoformat() if rule.updated_at else None,
-    }
-
-# Custom secure signature methods for session cookies without external itsdangerous dependency
-def sign_data(data: str, secret: str) -> str:
-    signature = hmac.new(secret.encode("utf-8"), data.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{data}.{signature}"
-
-def verify_signature(signed_data: str, secret: str) -> str | None:
-    try:
-        data, signature = signed_data.rsplit(".", 1)
-        expected_signature = hmac.new(secret.encode("utf-8"), data.encode("utf-8"), hashlib.sha256).hexdigest()
-        if hmac.compare_digest(signature, expected_signature):
-            return data
-    except Exception:
-        pass
-    return None
-
-def check_admin_auth(request: Request) -> bool:
-    cookie = request.cookies.get("admin_session")
-    if not cookie:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    
-    verified = verify_signature(cookie, settings.secret_key)
-    if not verified:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-        
-    try:
-        data = json.loads(verified)
-        # Verify session timestamp
-        exp = data.get("exp")
-        if not exp or datetime.now(UTC).timestamp() > exp:
-            raise HTTPException(status_code=401, detail="Session expired")
-            
-        if data.get("admin_authenticated") is True:
-            if request.method not in {"GET", "HEAD", "OPTIONS"}:
-                csrf_cookie = request.cookies.get("admin_csrf")
-                csrf_header = request.headers.get("X-CSRF-Token")
-                session_csrf = data.get("csrf")
-                if (
-                    not csrf_cookie
-                    or not csrf_header
-                    or not session_csrf
-                    or not hmac.compare_digest(csrf_cookie, csrf_header)
-                    or not hmac.compare_digest(csrf_cookie, session_csrf)
-                ):
-                    raise HTTPException(status_code=403, detail="Invalid CSRF token")
-            return True
-    except HTTPException:
-        raise
-    except Exception:
-        pass
-        
-    raise HTTPException(status_code=401, detail="Unauthorized")
 
 # API Routes
 @router.post("/admin/api/login")
@@ -1478,8 +1345,7 @@ async def _assert_supplier_phone_can_activate(session: AsyncSession, phone: str)
             status_code=409,
             detail=(
                 f"This WhatsApp number is {routing_state} in Test Routing. "
-                "Save the production supplier as a draft and use Release to production "
-                "when staging work is complete."
+                "Complete the staging supplier and use Move to production when staging work is complete."
             ),
         )
 
@@ -1572,6 +1438,14 @@ async def create_supplier(
 
     await _assert_staging_tester_identity(phone)
     routing_state = await _supplier_phone_routing_state(session, phone)
+    if settings.app_env == "production" and routing_state != "production":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This test number must be onboarded in staging. Use Move to production "
+                "to copy the confirmed profile; do not create a second production draft."
+            ),
+        )
 
     try:
         if data.product_ids:
@@ -2646,827 +2520,3 @@ async def activate_buyer(
         )
     await session.commit()
     return {"status": "success"}
-
-
-async def _upsert_whatsapp_routing_rule(
-    session: AsyncSession,
-    *,
-    country_code: str,
-    national_number: str,
-    label: str | None,
-    notes: str | None,
-    expires_at: datetime | None,
-) -> tuple[WhatsAppRoutingRule, bool]:
-    country_code, national_number, phone_e164 = _routing_phone_parts(country_code, national_number)
-    expiry = _validated_expiry(expires_at)
-    production_user = (
-        await session.execute(
-            select(User).where(
-                User.phone.in_(phone_lookup_values(phone_e164, settings.default_country_code))
-            )
-        )
-    ).scalar_one_or_none()
-    if production_user:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "This number already has a production identity. Resolve or use a dedicated "
-                "test number before routing it to staging."
-            ),
-        )
-    rule = (
-        await session.execute(
-            select(WhatsAppRoutingRule).where(WhatsAppRoutingRule.phone_e164 == phone_e164)
-        )
-    ).scalar_one_or_none()
-    created = rule is None
-    if rule is None:
-        rule = WhatsAppRoutingRule(
-            country_code=country_code,
-            national_number=national_number,
-            phone_e164=phone_e164,
-            target_environment="staging",
-            label=label.strip() if label else None,
-            notes=notes.strip() if notes else None,
-            enabled=True,
-            expires_at=expiry,
-            created_by=settings.admin_username,
-            updated_by=settings.admin_username,
-        )
-        session.add(rule)
-    else:
-        rule.country_code = country_code
-        rule.national_number = national_number
-        rule.target_environment = "staging"
-        rule.label = label.strip() if label else rule.label
-        rule.notes = notes.strip() if notes else rule.notes
-        rule.enabled = True
-        rule.expires_at = expiry
-        rule.released_at = None
-        rule.released_by = None
-        rule.release_notes = None
-        rule.status_forward_until = None
-        rule.deleted_at = None
-        rule.updated_by = settings.admin_username
-    await session.flush()
-    _audit_admin(
-        session,
-        "whatsapp_routing_rule_created" if created else "whatsapp_routing_rule_reactivated",
-        "whatsapp_routing_rule",
-        rule.id,
-        {"phone_e164": phone_e164, "target_environment": "staging"},
-    )
-    return rule, created
-
-
-@router.get("/admin/api/settings/whatsapp-routing")
-async def get_whatsapp_routing_rules(
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    _require_production_routing_environment()
-    rules = (
-        await session.execute(
-            select(WhatsAppRoutingRule)
-            .where(WhatsAppRoutingRule.deleted_at.is_(None))
-            .order_by(WhatsAppRoutingRule.enabled.desc(), WhatsAppRoutingRule.updated_at.desc())
-        )
-    ).scalars().all()
-    items = [_routing_rule_dict(rule) for rule in rules]
-    return {
-        "source_environment": "production",
-        "target_environment": "staging",
-        "staging_webhook_configured": bool(settings.staging_webhook_url),
-        "cache_ttl_seconds": whatsapp_routing_registry.ttl_seconds,
-        "active_count": sum(1 for item in items if item["effective"]),
-        "quarantined_count": sum(1 for item in items if item["routing_state"] == "quarantined"),
-        "expiring_soon_count": sum(1 for item in items if item["expires_soon"]),
-        "items": items,
-    }
-
-
-@router.post("/admin/api/settings/whatsapp-routing/numbers", status_code=201)
-async def create_whatsapp_routing_rule(
-    data: CreateWhatsAppRoutingRulePayload,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    _require_production_routing_environment()
-    if not data.confirm_staging_identity:
-        raise HTTPException(
-            status_code=422,
-            detail="Confirm that these numbers belong to approved staging test identities",
-        )
-    rule, created = await _upsert_whatsapp_routing_rule(
-        session,
-        country_code=data.country_code,
-        national_number=data.national_number,
-        label=data.label,
-        notes=data.notes,
-        expires_at=data.expires_at,
-    )
-    await session.commit()
-    whatsapp_routing_registry.invalidate()
-    return {"status": "created" if created else "reactivated", "rule": _routing_rule_dict(rule)}
-
-
-@router.post("/admin/api/settings/whatsapp-routing/bulk", status_code=201)
-async def bulk_create_whatsapp_routing_rules(
-    data: BulkWhatsAppRoutingRulesPayload,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    _require_production_routing_environment()
-    if not data.confirm_staging_identity:
-        raise HTTPException(
-            status_code=422,
-            detail="Confirm that these numbers belong to approved staging test identities",
-        )
-    results: list[dict] = []
-    seen: set[str] = set()
-    for raw_number in data.numbers:
-        country_code, national_number, phone_e164 = _routing_phone_parts(data.country_code, raw_number)
-        if phone_e164 in seen:
-            continue
-        seen.add(phone_e164)
-        rule, created = await _upsert_whatsapp_routing_rule(
-            session,
-            country_code=country_code,
-            national_number=national_number,
-            label=data.label,
-            notes=None,
-            expires_at=data.expires_at,
-        )
-        results.append({"status": "created" if created else "reactivated", "rule": _routing_rule_dict(rule)})
-    await session.commit()
-    whatsapp_routing_registry.invalidate()
-    return {"count": len(results), "items": results}
-
-
-@router.patch("/admin/api/settings/whatsapp-routing/numbers/{rule_id}")
-async def update_whatsapp_routing_rule(
-    rule_id: str,
-    data: UpdateWhatsAppRoutingRulePayload,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    _require_production_routing_environment()
-    rule = await session.get(WhatsAppRoutingRule, rule_id)
-    if not rule or rule.deleted_at is not None:
-        raise HTTPException(status_code=404, detail="Routing number not found")
-    if rule.released_at or rule.target_environment == "production":
-        raise HTTPException(status_code=409, detail="A released production route cannot be edited")
-    before = _routing_rule_dict(rule)
-    fields = data.model_fields_set
-    if "label" in fields:
-        rule.label = data.label.strip() if data.label else None
-    if "notes" in fields:
-        rule.notes = data.notes.strip() if data.notes else None
-    if data.enabled is not None:
-        rule.enabled = data.enabled
-    if data.clear_expiry:
-        rule.expires_at = None
-    elif "expires_at" in fields:
-        rule.expires_at = _validated_expiry(data.expires_at)
-    rule.updated_by = settings.admin_username
-    _audit_admin(
-        session,
-        "whatsapp_routing_rule_updated",
-        "whatsapp_routing_rule",
-        rule.id,
-        {"before": before, "after": _routing_rule_dict(rule)},
-    )
-    await session.commit()
-    whatsapp_routing_registry.invalidate()
-    return {"status": "success", "rule": _routing_rule_dict(rule)}
-
-
-@router.delete("/admin/api/settings/whatsapp-routing/numbers/{rule_id}")
-async def delete_whatsapp_routing_rule(
-    rule_id: str,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    _require_production_routing_environment()
-    rule = await session.get(WhatsAppRoutingRule, rule_id)
-    if not rule or rule.deleted_at is not None:
-        raise HTTPException(status_code=404, detail="Routing number not found")
-    if rule.released_at or rule.target_environment == "production":
-        raise HTTPException(status_code=409, detail="A released production route cannot be quarantined")
-    rule.enabled = False
-    rule.updated_by = settings.admin_username
-    _audit_admin(
-        session,
-        "whatsapp_routing_rule_quarantined",
-        "whatsapp_routing_rule",
-        rule.id,
-        {"phone_e164": rule.phone_e164},
-    )
-    await session.commit()
-    whatsapp_routing_registry.invalidate()
-    return {"status": "quarantined", "id": rule.id}
-
-
-@router.post("/admin/api/settings/whatsapp-routing/numbers/{rule_id}/release")
-async def release_whatsapp_routing_rule(
-    rule_id: str,
-    data: ReleaseWhatsAppRoutingRulePayload,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    _require_production_routing_environment()
-    if not data.confirm_no_active_staging_work:
-        raise HTTPException(
-            status_code=422,
-            detail="Confirm that staging has no active inquiries, quotes, or pending messages",
-        )
-    rule = await session.get(WhatsAppRoutingRule, rule_id)
-    if not rule or rule.deleted_at is not None:
-        raise HTTPException(status_code=404, detail="Routing number not found")
-    if rule.released_at or rule.target_environment == "production":
-        return {"status": "already_released", "rule": _routing_rule_dict(rule)}
-
-    user = (
-        await session.execute(
-            select(User).where(
-                User.phone.in_(phone_lookup_values(rule.phone_e164, settings.default_country_code))
-            )
-        )
-    ).scalar_one_or_none()
-    if not user or user.role not in {UserRole.supplier, UserRole.both}:
-        raise HTTPException(
-            status_code=409,
-            detail="Create this supplier as a production draft before releasing the number",
-        )
-    supplier = (
-        await session.execute(select(Supplier).where(Supplier.user_id == user.id))
-    ).scalar_one_or_none()
-    if not supplier:
-        raise HTTPException(
-            status_code=409,
-            detail="Create this supplier as a production draft before releasing the number",
-        )
-    if not supplier.location or not supplier.location.strip():
-        raise HTTPException(status_code=422, detail="Enter the supplier's primary city before release")
-    if not _clean_gps((supplier.metadata_json or {}).get("gps")):
-        raise HTTPException(status_code=422, detail="Pin the supplier's shop location before release")
-    _require_supplier_catalog(supplier, "release")
-
-    now = datetime.now(UTC)
-    before = _routing_rule_dict(rule)
-    rule.target_environment = "production"
-    rule.enabled = False
-    rule.released_at = now
-    rule.released_by = settings.admin_username
-    rule.release_notes = data.notes.strip()
-    rule.status_forward_until = now + timedelta(days=7)
-    rule.updated_by = settings.admin_username
-    user.is_active = True
-    supplier.is_active = True
-    supplier.metadata_json = {
-        **(supplier.metadata_json or {}),
-        "verification_status": "approved",
-        "onboarding_status": "active",
-        "activated_at": now.isoformat(),
-        "released_from_staging_at": now.isoformat(),
-    }
-    from sqlalchemy.orm.attributes import flag_modified
-    flag_modified(supplier, "metadata_json")
-    _audit_admin(
-        session,
-        "whatsapp_routing_rule_released_to_production",
-        "whatsapp_routing_rule",
-        rule.id,
-        {"before": before, "after": _routing_rule_dict(rule), "supplier_id": supplier.id},
-    )
-    await session.commit()
-    whatsapp_routing_registry.invalidate()
-    return {"status": "released", "rule": _routing_rule_dict(rule)}
-
-
-@router.post("/admin/api/settings/whatsapp-routing/check")
-async def check_whatsapp_routing_rule(
-    data: CheckWhatsAppRoutingPayload,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    _require_production_routing_environment()
-    _country_code, _national_number, phone_e164 = _routing_phone_parts(
-        data.country_code,
-        data.national_number,
-    )
-    target = await whatsapp_routing_registry.decision_for_phone(session, phone_e164)
-    return {"phone_e164": phone_e164, "target_environment": target}
-
-
-@router.get("/admin/api/settings/credit-system")
-async def get_credit_system_setting(
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth)
-):
-    from app.models.system_setting import SystemSetting
-    result = await session.execute(
-        select(SystemSetting).where(SystemSetting.key == "credit_system_enabled")
-    )
-    setting = result.scalar_one_or_none()
-    enabled = True
-    if setting is not None:
-        enabled = setting.value.lower() == "true"
-    return {"enabled": enabled}
-
-
-@router.post("/admin/api/settings/credit-system")
-async def update_credit_system_setting(
-    data: dict,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth)
-):
-    from app.models.system_setting import SystemSetting
-    enabled = data.get("enabled", True)
-    
-    result = await session.execute(
-        select(SystemSetting).where(SystemSetting.key == "credit_system_enabled")
-    )
-    setting = result.scalar_one_or_none()
-    
-    if setting is not None:
-        setting.value = str(enabled).lower()
-    else:
-        setting = SystemSetting(key="credit_system_enabled", value=str(enabled).lower())
-        session.add(setting)
-        
-    await session.commit()
-    return {"status": "success", "enabled": enabled}
-
-
-@router.get("/admin/api/credits/transactions")
-async def get_credit_transactions(
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth)
-):
-    from app.models.credit import SupplierCreditTransaction
-    from app.models.user import Supplier, User
-    from app.models.inquiry import Inquiry
-
-    stmt = (
-        select(SupplierCreditTransaction, Supplier, User)
-        .join(Supplier, Supplier.id == SupplierCreditTransaction.supplier_id)
-        .join(User, User.id == Supplier.user_id)
-        .order_by(SupplierCreditTransaction.created_at.desc())
-    )
-    results = (await session.execute(stmt)).all()
-
-    # Collect inquiry IDs to load inquiries in bulk
-    inquiry_ids = set()
-    for txn, _, _ in results:
-        inq_id = (txn.metadata_json or {}).get("inquiry_id")
-        if inq_id:
-            inquiry_ids.add(inq_id)
-
-    inquiries = {}
-    if inquiry_ids:
-        inq_stmt = select(Inquiry).where(Inquiry.id.in_(list(inquiry_ids)))
-        inq_results = (await session.execute(inq_stmt)).scalars().all()
-        inquiries = {i.id: i for i in inq_results}
-
-    response_data = []
-    for txn, supplier, user in results:
-        inq_id = (txn.metadata_json or {}).get("inquiry_id")
-        inq = inquiries.get(inq_id) if inq_id else None
-        
-        inquiry_info = None
-        if inq:
-            inquiry_info = {
-                "id": inq.id,
-                "short_code": (inq.metadata_json or {}).get("short_code") or f"YQ-{inq.id[:6].upper()}",
-                "product_name": (inq.metadata_json or {}).get("product_name") or "hardware item"
-            }
-
-        response_data.append({
-            "id": txn.id,
-            "supplier_id": supplier.id,
-            "shop_name": supplier.shop_name,
-            "phone": user.phone,
-            "transaction_type": txn.transaction_type,
-            "amount": txn.amount,
-            "balance_after": txn.balance_after,
-            "description": txn.description,
-            "metadata": txn.metadata_json,
-            "created_at": txn.created_at,
-            "inquiry": inquiry_info
-        })
-
-    return response_data
-
-
-@router.get("/admin/api/credits/stats")
-async def get_credit_stats(
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth)
-):
-    from app.models.credit import SupplierCreditTransaction, CreditTransactionType
-    from app.models.user import Supplier
-    from sqlalchemy import func
-
-    # 1. Total purchased credits
-    purchased_query = select(func.sum(SupplierCreditTransaction.amount)).where(
-        SupplierCreditTransaction.transaction_type == CreditTransactionType.purchase
-    )
-    total_purchased = (await session.execute(purchased_query)).scalar() or 0
-
-    # 2. Total revenue (INR)
-    from app.models.credit import SupplierPaymentTransaction, PaymentStatus
-    revenue_query = select(func.sum(SupplierPaymentTransaction.amount)).where(
-        SupplierPaymentTransaction.status == PaymentStatus.success
-    )
-    total_revenue = float((await session.execute(revenue_query)).scalar() or 0.0)
-
-    # 3. Total credits spent (deductions)
-    deductions_query = select(func.sum(SupplierCreditTransaction.amount)).where(
-        SupplierCreditTransaction.transaction_type == CreditTransactionType.deduction
-    )
-    total_spent = abs((await session.execute(deductions_query)).scalar() or 0)
-
-    # 4. Total outstanding balance
-    balance_query = select(func.sum(Supplier.credit_balance))
-    total_balance = (await session.execute(balance_query)).scalar() or 0
-
-    return {
-        "total_purchased": int(total_purchased),
-        "total_revenue": total_revenue,
-        "total_spent": int(total_spent),
-        "total_outstanding_balance": int(total_balance)
-    }
-
-
-@router.get("/admin/api/product-specifications/import-template")
-async def download_product_specification_import_template(
-    authenticated: bool = Depends(check_admin_auth),
-):
-    content = (
-        "category_key,product_key,product_name,product_aliases,field_key,label,question,"
-        "requirement_level,input_type,unit_type,options,allow_custom,allow_unknown\n"
-        "fasteners,bolts,Bolts,bolt|hex bolt,diameter,Thread diameter,"
-        "What thread diameter do you need?,required,single_select,metric_thread,"
-        "M6|M8|M10,true,false\n"
-    )
-    return PlainTextResponse(
-        content,
-        media_type="text/csv",
-        headers={"Content-Disposition": 'attachment; filename="yaar-fastener-spec-template.csv"'},
-    )
-
-
-@router.post("/admin/api/product-specifications/seed-fasteners")
-async def seed_fastener_product_specifications(
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.services.product_specifications import seed_fastener_drafts
-
-    try:
-        items = await seed_fastener_drafts(session)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    _audit_admin(session, "fastener_spec_drafts_seeded", "product_specification", "catalog", {"count": len(items)})
-    await session.commit()
-    return {"status": "success", "count": len(items), "items": items}
-
-
-@router.post("/admin/api/product-specifications/resources")
-async def upload_product_specification_resource(
-    file: UploadFile = File(...),
-    product_specification_id: str | None = Form(default=None),
-    source_url: str | None = Form(default=None),
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.models.product_spec import ProductSpecification
-    from app.services.product_specifications import MAX_RESOURCE_BYTES, store_resource
-
-    if product_specification_id and not await session.get(ProductSpecification, product_specification_id):
-        raise HTTPException(status_code=404, detail="Product specification not found")
-    content = await file.read(MAX_RESOURCE_BYTES + 1)
-    if len(content) > MAX_RESOURCE_BYTES:
-        raise HTTPException(status_code=413, detail="Resource must be 5 MB or smaller")
-    try:
-        resource = await store_resource(
-            session,
-            content=content,
-            file_name=file.filename or "reference.txt",
-            mime_type=file.content_type,
-            product_specification_id=product_specification_id,
-            source_url=source_url,
-        )
-    except (ValueError, OSError) as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    _audit_admin(
-        session,
-        "product_spec_resource_uploaded",
-        "product_specification_resource",
-        resource.id,
-        {"file_name": resource.file_name, "product_specification_id": product_specification_id},
-    )
-    await session.commit()
-    return {
-        "status": "success",
-        "resource": {
-            "id": resource.id,
-            "file_name": resource.file_name,
-            "mime_type": resource.mime_type,
-            "parse_status": resource.parse_status,
-            "product_specification_id": resource.product_specification_id,
-        },
-    }
-
-
-@router.post("/admin/api/product-specifications/resources/{resource_id}/import")
-async def import_structured_product_specification_resource(
-    resource_id: str,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.models.product_spec import ProductSpecificationResource
-    from app.services.product_specifications import save_draft, structured_schemas_from_resource
-
-    resource = await session.get(ProductSpecificationResource, resource_id, with_for_update=True)
-    if not resource:
-        raise HTTPException(status_code=404, detail="Specification resource not found")
-    try:
-        schemas = structured_schemas_from_resource(resource)
-        if not schemas:
-            raise ValueError("The resource does not contain any product specifications")
-        items = []
-        # A multi-product resource is one operation: never keep the early drafts
-        # when a later row is invalid.
-        async with session.begin_nested():
-            for schema in schemas:
-                spec, version = await save_draft(
-                    session,
-                    category_key=schema.get("category_key") or "fasteners",
-                    product_key=schema["product_key"],
-                    product_name=schema.get("product_name") or schema.get("label") or schema["product_key"].replace("_", " ").title(),
-                    aliases=schema.get("aliases") or [],
-                    fields=schema.get("fields") or [],
-                    source_summary=f"Draft imported from {resource.file_name or 'external resource'}.",
-                )
-                if len(schemas) == 1:
-                    resource.product_specification_id = spec.id
-                    resource.version_id = version.id
-                items.append({"id": spec.id, "product_key": spec.product_key, "draft_version": version.version_number})
-        resource.parse_status = "draft_created"
-        resource.parse_error = None
-    except (KeyError, TypeError, ValueError) as error:
-        resource.parse_status = "failed"
-        resource.parse_error = str(error)[:2000]
-        await session.commit()
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    _audit_admin(session, "product_spec_resource_imported", "product_specification_resource", resource.id, {"draft_count": len(items)})
-    await session.commit()
-    return {"status": "success", "count": len(items), "items": items}
-
-
-@router.post("/admin/api/product-specifications/resources/{resource_id}/generate-draft")
-async def generate_product_specification_draft_from_resource(
-    resource_id: str,
-    data: GenerateSpecificationFromResourcePayload,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.agentic.adk_adapter import is_live_agent_enabled, load_google_adk_agent_class, run_adk_agent
-    from app.agentic.research_agent import ResearchSpecificationOutput
-    from app.models.product_spec import ProductSpecificationResource
-    from app.services.product_specifications import save_draft
-
-    resource = await session.get(ProductSpecificationResource, resource_id, with_for_update=True)
-    if not resource:
-        raise HTTPException(status_code=404, detail="Specification resource not found")
-    if not is_live_agent_enabled():
-        raise HTTPException(status_code=503, detail="AI draft generation is not enabled in this environment")
-    Agent = load_google_adk_agent_class()
-    agent = Agent(
-        name="yaar_admin_fastener_spec_research",
-        model=settings.gemini_model,
-        instruction=(
-            "Extract a complete fastener purchasing specification schema from the supplied reference. "
-            "Do not invent standards or option values absent from the reference. Extract every purchasing field the reference defines. "
-            "Every extracted field needs a precise buyer-facing question and is required by default; an admin may relax it later. "
-            "Quantity must be required. Return only the output schema."
-        ),
-        output_schema=ResearchSpecificationOutput,
-    )
-    try:
-        result = await run_adk_agent(
-            agent,
-            f"Product: {data.product_name} ({data.product_key})\n\nReference:\n{resource.extracted_text[:50_000]}",
-        )
-    except Exception as error:
-        resource.parse_status = "failed"
-        resource.parse_error = f"AI draft generation failed: {error}"[:2000]
-        await session.commit()
-        raise HTTPException(status_code=502, detail="AI draft generation failed; the reference remains available for review") from error
-    if not result:
-        resource.parse_status = "failed"
-        resource.parse_error = "The AI returned no specification schema"
-        await session.commit()
-        raise HTTPException(status_code=422, detail="The AI could not derive a specification schema from this resource")
-    fields = []
-    for index, field in enumerate(result.fields):
-        raw = field.model_dump(mode="json")
-        raw["requirement_level"] = "required"
-        raw["display_order"] = index
-        fields.append(raw)
-    try:
-        spec, version = await save_draft(
-            session,
-            category_key="fasteners",
-            product_key=data.product_key,
-            product_name=data.product_name,
-            aliases=list(dict.fromkeys([*data.aliases, *(result.aliases or [])])),
-            fields=fields,
-            source_summary=f"AI-assisted draft from {resource.file_name or 'external reference'}; admin validation required.",
-        )
-    except ValueError as error:
-        resource.parse_status = "failed"
-        resource.parse_error = str(error)[:2000]
-        await session.commit()
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    resource.product_specification_id = spec.id
-    resource.version_id = version.id
-    resource.parse_status = "draft_created"
-    resource.parse_error = None
-    _audit_admin(session, "product_spec_ai_draft_generated", "product_specification", spec.id, {"resource_id": resource.id})
-    await session.commit()
-    return {"status": "success", "id": spec.id, "draft_version": version.version_number}
-
-
-@router.get("/admin/api/product-specifications")
-async def get_product_specifications(
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.services.product_specifications import list_specifications
-
-    return await list_specifications(session)
-
-
-@router.post("/admin/api/product-specifications")
-async def create_product_specification_draft(
-    data: ProductSpecificationDraftPayload,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.services.product_specifications import save_draft
-
-    try:
-        spec, version = await save_draft(session, **data.model_dump())
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    _audit_admin(session, "product_spec_draft_saved", "product_specification", spec.id, {"draft_version": version.version_number})
-    await session.commit()
-    return {"status": "success", "id": spec.id, "draft_version": version.version_number}
-
-
-@router.get("/admin/api/product-specifications/{spec_id}")
-async def get_product_specification_detail(
-    spec_id: str,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.services.product_specifications import specification_detail
-
-    detail = await specification_detail(session, spec_id)
-    if not detail:
-        raise HTTPException(status_code=404, detail="Product specification not found")
-    return detail
-
-
-@router.put("/admin/api/product-specifications/{spec_id}/draft")
-async def update_product_specification_draft(
-    spec_id: str,
-    data: ProductSpecificationDraftPayload,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.models.product_spec import ProductSpecification
-    from app.services.product_specifications import save_draft
-
-    spec = await session.get(ProductSpecification, spec_id)
-    if not spec:
-        raise HTTPException(status_code=404, detail="Product specification not found")
-    if spec.product_key != data.product_key:
-        raise HTTPException(status_code=409, detail="Product key cannot change after creation")
-    try:
-        spec, version = await save_draft(session, **data.model_dump())
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    _audit_admin(session, "product_spec_draft_updated", "product_specification", spec.id, {"draft_version": version.version_number})
-    await session.commit()
-    return {"status": "success", "id": spec.id, "draft_version": version.version_number}
-
-
-@router.post("/admin/api/product-specifications/{spec_id}/preview")
-async def preview_product_specification(
-    spec_id: str,
-    data: PreviewSpecificationPayload,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.agentic.spec_templates import ProductSpecCatalog, build_spec_prompt
-    from app.models.product_spec import ProductSpecification, ProductSpecificationVersion
-    from app.services.product_specifications import version_to_template
-
-    spec = await session.get(ProductSpecification, spec_id)
-    if not spec:
-        raise HTTPException(status_code=404, detail="Product specification not found")
-    target_version = spec.draft_version or spec.published_version
-    version = (
-        await session.execute(
-            select(ProductSpecificationVersion).where(
-                ProductSpecificationVersion.product_specification_id == spec.id,
-                ProductSpecificationVersion.version_number == target_version,
-            )
-        )
-    ).scalar_one_or_none()
-    if not version:
-        raise HTTPException(status_code=404, detail="Specification version not found")
-    template = await version_to_template(session, spec, version)
-    plan = ProductSpecCatalog.from_templates([template]).plan_missing_specs(template, data.answers)
-    return {"template": template.model_dump(mode="json"), "plan": plan.model_dump(mode="json"), "prompt": build_spec_prompt(plan)}
-
-
-@router.post("/admin/api/product-specifications/{spec_id}/publish")
-async def publish_product_specification(
-    spec_id: str,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.services.product_specifications import publish_draft
-
-    try:
-        template = await publish_draft(session, spec_id)
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    _audit_admin(
-        session,
-        "product_spec_published",
-        "product_specification",
-        spec_id,
-        {"schema_version": template.schema_version, "required_fields": template.required_fields},
-    )
-    await session.commit()
-    return {"status": "success", "template": template.model_dump(mode="json")}
-
-
-@router.post("/admin/api/product-specifications/{spec_id}/archive")
-async def archive_product_specification(
-    spec_id: str,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.services.product_specifications import archive_specification
-
-    try:
-        spec = await archive_specification(session, spec_id)
-    except ValueError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-    _audit_admin(session, "product_spec_archived", "product_specification", spec.id)
-    await session.commit()
-    return {"status": "success", "product_status": spec.status}
-
-
-@router.post("/admin/api/product-specifications/{spec_id}/restore")
-async def restore_product_specification(
-    spec_id: str,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.services.product_specifications import restore_specification
-
-    try:
-        spec = await restore_specification(session, spec_id)
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    _audit_admin(session, "product_spec_restored", "product_specification", spec.id)
-    await session.commit()
-    return {"status": "success", "product_status": spec.status}
-
-
-@router.delete("/admin/api/product-specifications/{spec_id}")
-async def delete_product_specification(
-    spec_id: str,
-    session: AsyncSession = Depends(get_session),
-    authenticated: bool = Depends(check_admin_auth),
-):
-    from app.services.product_specifications import delete_unused_specification
-
-    try:
-        await delete_unused_specification(session, spec_id)
-    except ValueError as error:
-        message = str(error)
-        status_code = 404 if message == "Product specification not found" else 409
-        raise HTTPException(status_code=status_code, detail=message) from error
-    _audit_admin(session, "product_spec_deleted", "product_specification", spec_id)
-    await session.commit()
-    return {"status": "success"}
-

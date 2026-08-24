@@ -24,6 +24,7 @@ def test_agentic_schema_tables_are_clean() -> None:
         "supplier_payment_transactions",
         "supplier_places",
         "supplier_product_offerings",
+        "supplier_promotions",
         "suppliers",
         "support_messages",
         "support_requests",
