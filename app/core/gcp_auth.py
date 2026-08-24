@@ -92,3 +92,51 @@ async def verify_staging_directory_oidc_token(
     except Exception as exc:
         logger.warning("staging_directory_oidc_verification_failed", error=str(exc))
         raise HTTPException(status_code=403, detail="Invalid staging directory token") from exc
+
+
+async def verify_production_promotion_oidc_token(
+    request: Request,
+    authorization: str | None = Header(None),
+) -> None:
+    """Allow the production runtime to read and retire staging supplier profiles."""
+    if settings.app_env == "local":
+        return
+    if settings.app_env != "staging":
+        raise HTTPException(status_code=404, detail="Promotion snapshots are available from staging only")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing authorization token")
+
+    allowed_accounts = {
+        value.strip().lower()
+        for value in (
+            settings.production_runtime_service_account
+            or settings.gcp_oidc_allowed_service_accounts
+        ).split(",")
+        if value.strip()
+    }
+    if not allowed_accounts:
+        raise HTTPException(
+            status_code=503,
+            detail="Production promotion identity is not configured",
+        )
+
+    try:
+        claim = id_token.verify_oauth2_token(
+            authorization.split(" ", 1)[1],
+            requests.Request(),
+            audience=None,
+        )
+        audience = claim.get("aud")
+        expected_audience = settings.cloud_run_base_url.rstrip("/")
+        email = str(claim.get("email") or "").lower()
+        if claim.get("iss") not in {"accounts.google.com", "https://accounts.google.com"}:
+            raise ValueError("Wrong issuer")
+        if not audience or not (
+            audience == expected_audience or audience.startswith(expected_audience + "/")
+        ):
+            raise ValueError("Audience mismatch")
+        if not claim.get("email_verified") or email not in allowed_accounts:
+            raise ValueError("Only the production runtime may access promotion snapshots")
+    except Exception as exc:
+        logger.warning("production_promotion_oidc_verification_failed", error=str(exc))
+        raise HTTPException(status_code=403, detail="Invalid production promotion token") from exc

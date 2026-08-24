@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     llm_provider: str = "gemini"
     gemini_api_key: str = "replace-me"
     gemini_model: str = "gemini-2.5-flash"
+    google_places_api_key: str = ""
 
     # Agent loop guardrails keep one WhatsApp message from running forever.
     max_steps_per_message: int = 5
@@ -87,6 +88,7 @@ class Settings(BaseSettings):
     cloud_run_base_url: str = ""
     production_backend_url: str = ""
     staging_runtime_service_account: str = ""
+    production_runtime_service_account: str = ""
     use_pubsub: bool = False
     use_cloud_tasks: bool = False
     use_vertex_ai: bool = False
@@ -153,8 +155,12 @@ class Settings(BaseSettings):
             raise ValueError(f"Missing managed-environment configuration: {', '.join(missing)}")
         if self.app_env == "staging" and not self.production_backend_url:
             raise ValueError("PRODUCTION_BACKEND_URL is required in staging")
+        if self.app_env == "staging" and not self.production_runtime_service_account:
+            raise ValueError("PRODUCTION_RUNTIME_SERVICE_ACCOUNT is required in staging")
         if self.app_env == "production" and not self.staging_runtime_service_account:
             raise ValueError("STAGING_RUNTIME_SERVICE_ACCOUNT is required in production")
+        if self.app_env == "production" and not self.staging_webhook_url:
+            raise ValueError("STAGING_WEBHOOK_URL is required in production")
         if len(self.admin_password) < 16:
             raise ValueError("ADMIN_PASSWORD must be at least 16 characters in managed environments")
         if len(self.secret_key) < 32:

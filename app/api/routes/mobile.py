@@ -42,6 +42,7 @@ from app.services.workflow_states import project_inquiry_state
 from app.services.mobile_push import MobilePushMessage, MobilePushService, dispatch_mobile_pushes, is_expo_push_token
 from app.services.mobile_retention import build_buyer_weekly_digest
 from app.services.outbox import deliver_pending_outbox, interaction_payload, queue_outbox_message
+from app.services.supplier_places import supplier_contact_place
 from app.cloud.storage_service import CloudStorageService
 
 
@@ -343,15 +344,22 @@ def _shared_contact_dict(
     role: Literal["buyer", "supplier"],
     user: User | None,
     business_name: str | None = None,
+    maps_url: str | None = None,
+    address: str | None = None,
 ) -> dict | None:
     if not user or not user.phone_e164:
         return None
-    return {
+    contact = {
         "role": role,
         "name": user.display_name or None,
         "business_name": business_name,
         "phone": user.phone_e164,
     }
+    if maps_url:
+        contact["maps_url"] = maps_url
+    if address:
+        contact["address"] = address
+    return contact
 
 
 def _spec_prompt_dict(plan, fallback_fields: list[str] | None = None) -> dict | None:
@@ -998,10 +1006,13 @@ async def mobile_buyer_request_detail(
         if inquiry.status == InquiryStatus.supplier_selected and confirmed_supplier
         else None
     )
+    confirmed_place = supplier_contact_place(confirmed_supplier) if confirmed_supplier else None
     shared_contact = _shared_contact_dict(
         "supplier",
         confirmed_supplier_user,
         confirmed_supplier.shop_name if confirmed_supplier else None,
+        confirmed_place.get("maps_url") if confirmed_place else None,
+        confirmed_place.get("formatted_address") if confirmed_place else None,
     )
     await session.commit()
     return {
@@ -1799,11 +1810,18 @@ async def confirm_mobile_quote(
     if inquiry.status == InquiryStatus.supplier_selected:
         if selected_quote_id == quote.id:
             supplier_user = await session.get(User, supplier.user_id)
+            place = supplier_contact_place(supplier)
             await deliver_pending_outbox(session, source_id)
             return {
                 "inquiry": {
                     **_inquiry_dict(inquiry),
-                    "shared_contact": _shared_contact_dict("supplier", supplier_user, supplier.shop_name),
+                    "shared_contact": _shared_contact_dict(
+                        "supplier",
+                        supplier_user,
+                        supplier.shop_name,
+                        place.get("maps_url") if place else None,
+                        place.get("formatted_address") if place else None,
+                    ),
                 },
                 "quote": _quote_dict(quote, supplier),
                 "idempotent": True,
@@ -1817,13 +1835,20 @@ async def confirm_mobile_quote(
         await session.rollback()
         raise HTTPException(status_code=409, detail=workflow.response_text or "Could not confirm this quote")
     supplier_user = await session.get(User, supplier.user_id)
+    place = supplier_contact_place(supplier)
     await _queue_workflow_outbound(session, workflow, source_id)
     await session.commit()
     await _deliver_mobile_workflow(session, source_id, workflow.mobile_push_messages)
     return {
         "inquiry": {
             **_inquiry_dict(inquiry),
-            "shared_contact": _shared_contact_dict("supplier", supplier_user, supplier.shop_name),
+            "shared_contact": _shared_contact_dict(
+                "supplier",
+                supplier_user,
+                supplier.shop_name,
+                place.get("maps_url") if place else None,
+                place.get("formatted_address") if place else None,
+            ),
         },
         "quote": _quote_dict(quote, supplier),
     }

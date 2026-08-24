@@ -38,6 +38,7 @@ from app.services.inquiry_reorder import REORDERABLE_INQUIRY_STATUSES, create_re
 from app.services.inquiry_policy import mark_scope_metadata, routing_block_reason
 from app.services.mobile_push import MobilePushMessage
 from app.services.supplier_product_offerings import capability_map_for_suppliers
+from app.services.supplier_places import supplier_contact_place
 from app.services.workflow_states import project_inquiry_state
 from app.services.whatsapp_routing_registry import (
     RoutingRegistryUnavailable,
@@ -1630,12 +1631,15 @@ class WorkflowOrchestrator:
             if selected_quote_id == quote.id:
                 supplier = await session.get(Supplier, quote.supplier_id)
                 supplier_user = await session.get(User, supplier.user_id) if supplier else None
+                place = supplier_contact_place(supplier) if supplier else None
+                map_line = f"\n*Shop map:* {place['maps_url']}" if place and place.get("maps_url") else ""
                 return WorkflowResult(
                     handled=True,
                     response_text=(
                         f"✅ *Supplier already confirmed · {self._inquiry_code(inquiry)}*\n\n"
                         f"*Supplier:* {(supplier.shop_name if supplier else 'Supplier')}\n"
                         f"*Mobile:* {(supplier_user.phone_e164 if supplier_user else 'not available')}"
+                        f"{map_line}"
                     ),
                 )
             return WorkflowResult(
@@ -1654,6 +1658,7 @@ class WorkflowOrchestrator:
 
         supplier = await session.get(Supplier, quote.supplier_id, with_for_update=True)
         supplier_user = await session.get(User, supplier.user_id) if supplier else None
+        place = supplier_contact_place(supplier) if supplier else None
         
         if await self.is_credit_system_enabled(session):
             order_value = self.calculate_quote_order_value(
@@ -1744,10 +1749,16 @@ class WorkflowOrchestrator:
                 )
                 extra_messages.append(OutboundMessage(to_phone=supplier_user.phone, body=supplier_body))
 
+            buyer_map_line = (
+                f"*Shop map:* {place['maps_url']}\n"
+                if place and place.get("maps_url")
+                else ""
+            )
             response_text = (
                 f"✅ *Supplier confirmed · {self._inquiry_code(inquiry)}*\n\n"
                 f"*Supplier:* {(supplier.shop_name if supplier else 'Supplier')}\n"
-                f"*Mobile:* {(supplier_user.phone_e164 if supplier_user else 'not available')}\n\n"
+                f"*Mobile:* {(supplier_user.phone_e164 if supplier_user else 'not available')}\n"
+                f"{buyer_map_line}\n"
                 "The supplier has been notified and received your WhatsApp number. Contact them directly "
                 "to complete the order. Yaar does not process payment or guarantee the transaction."
             )
