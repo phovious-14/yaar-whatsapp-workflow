@@ -4,6 +4,7 @@ from sqlalchemy import text
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.router import api_router
+from app.contracts.admin_supplier_editor import admin_supplier_editor_contract
 from app.core.config import settings
 from app.core.database import engine
 from app.core.logging import configure_logging
@@ -71,6 +72,10 @@ def create_app() -> FastAPI:
     @app.get("/healthz", tags=["system"])
     async def healthz() -> dict[str, str]:
         return {"status": "ok", "service": settings.app_name}
+
+    @app.get("/health/contracts/admin-supplier-editor", tags=["system"])
+    async def admin_supplier_editor_health_contract() -> dict:
+        return admin_supplier_editor_contract(settings.app_env)
 
     @app.get("/readyz", tags=["system"])
     async def readyz():

@@ -67,6 +67,7 @@ from app.api.admin_routes.whatsapp_routing import (
     router as whatsapp_routing_router,
     update_whatsapp_routing_rule,
 )
+from app.contracts.admin_supplier_editor import admin_supplier_editor_contract
 from app.core.config import settings
 from app.core.phone import PhoneNormalizationError, normalize_phone, phone_lookup_values
 from app.core.database import get_session
@@ -1315,10 +1316,18 @@ async def get_supplier_onboarding_options(
     directory = await load_production_testers()
     return {
         **options,
+        "contract": admin_supplier_editor_contract(settings.app_env),
         "environment": settings.app_env,
         "test_numbers": directory.items,
         "test_numbers_available": directory.available,
     }
+
+
+@router.get("/admin/api/contracts/supplier-editor")
+async def get_admin_supplier_editor_contract(
+    authenticated: bool = Depends(check_admin_auth),
+):
+    return admin_supplier_editor_contract(settings.app_env)
 
 
 @router.post("/admin/api/places/resolve-google-maps")
@@ -1702,6 +1711,7 @@ async def get_supplier_detail(
     ]
     
     return {
+        "contract": admin_supplier_editor_contract(settings.app_env),
         "supplier": {
             "id": supplier.id,
             "shop_name": supplier.shop_name,

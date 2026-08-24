@@ -48,6 +48,22 @@ def test_admin_auth_protects_routes(client) -> None:
     res = client.get("/admin/api/inquiries")
     assert res.status_code == 401
 
+
+def test_admin_supplier_editor_contract_is_authenticated_and_versioned(client) -> None:
+    unauthorized = client.get("/admin/api/contracts/supplier-editor")
+    assert unauthorized.status_code == 401
+
+    client.post(
+        "/admin/api/login",
+        json={"username": settings.admin_username, "password": settings.admin_password},
+    )
+    response = client.get("/admin/api/contracts/supplier-editor")
+
+    assert response.status_code == 200
+    assert response.json()["name"] == "admin_supplier_editor"
+    assert response.json()["version"] == 1
+    assert "atomic_supplier_profile_save" in response.json()["features"]
+
 def test_admin_login_success(client) -> None:
     # Test checking auth before logging in
     res = client.get("/admin/api/check-auth")

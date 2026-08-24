@@ -44,6 +44,37 @@ def normalize_capabilities(
     return normalized
 
 
+def normalize_capabilities_for_update(
+    raw: dict[str, Any] | None,
+    allowed_fields: set[str],
+    existing: dict[str, Any] | None,
+) -> dict[str, list[str]]:
+    """Validate current fields while preserving values from an older schema.
+
+    A published schema can remove or rename a supplier field after an offering
+    was saved. Editing another part of that supplier must not then fail or
+    erase the historical capability. Brand-new unknown keys remain invalid.
+    """
+    raw = raw or {}
+    existing = existing or {}
+    submitted_unknown = set(raw) - allowed_fields - {"quantity"}
+    existing_unknown = set(existing) - allowed_fields - {"quantity"}
+    new_unknown = submitted_unknown - existing_unknown
+    if new_unknown:
+        raise ValueError(f"Unknown supplier capability field: {sorted(new_unknown)[0]}")
+
+    current = normalize_capabilities(
+        {key: value for key, value in raw.items() if key in allowed_fields},
+        allowed_fields,
+    )
+    preserved = {
+        key: list(value) if isinstance(value, list) else [str(value)]
+        for key, value in existing.items()
+        if key in existing_unknown and key in raw
+    }
+    return {**preserved, **current}
+
+
 async def _specifications_by_key(
     session: AsyncSession,
     product_keys: set[str],
@@ -135,17 +166,23 @@ async def replace_supplier_offerings(
                 for field in template.fields
                 if field.is_active and field.key != "quantity"
             }
-            row.capabilities_json = normalize_capabilities(item.get("capabilities"), allowed_fields)
+            row.capabilities_json = normalize_capabilities_for_update(
+                item.get("capabilities"),
+                allowed_fields,
+                row.capabilities_json,
+            )
         row.notes = str(item.get("notes") or "").strip()[:2000] or None
         row.is_active = bool(item.get("is_active", True))
         flag_modified(row, "capabilities_json")
 
+    active_rows = [row for row in rows if row.is_active]
+    active_product_ids = [row.catalog_product_id for row in active_rows]
     custom_products = (supplier.metadata_json or {}).get("custom_products") or []
-    supplier.products = [*product_names_from_ids(product_ids), *custom_products]
+    supplier.products = [*product_names_from_ids(active_product_ids), *custom_products]
     supplier.metadata_json = {
         **(supplier.metadata_json or {}),
-        "product_ids": product_ids,
-        "product_keys": list(dict.fromkeys(row.product_key for row in rows if row.is_active)),
+        "product_ids": active_product_ids,
+        "product_keys": list(dict.fromkeys(row.product_key for row in active_rows)),
     }
     flag_modified(supplier, "products")
     flag_modified(supplier, "metadata_json")
