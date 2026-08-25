@@ -1,7 +1,12 @@
 import asyncio
 from unittest.mock import AsyncMock
 
-from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatcher, SupplierMatchInput
+from app.agentic.supplier_matcher import (
+    SupplierCandidate,
+    SupplierMatcher,
+    SupplierMatchInput,
+    SupplierOfferingCandidate,
+)
 from app.models.inquiry import Inquiry
 from app.models.user import Supplier
 from app.services.workflow_orchestrator import WorkflowOrchestrator
@@ -26,7 +31,7 @@ def test_radius_filter_requires_coordinates_on_both_sides() -> None:
     assert eligible is False
 
 
-def test_radius_filter_uses_supplier_service_radius() -> None:
+def test_radius_filter_uses_database_supplier_place(monkeypatch) -> None:
     orchestrator = WorkflowOrchestrator()
     inquiry = Inquiry(
         id="inquiry-1",
@@ -42,9 +47,22 @@ def test_radius_filter_uses_supplier_service_radius() -> None:
         },
     )
 
-    eligible = asyncio.run(orchestrator._supplier_within_radius(AsyncMock(), inquiry, supplier))
+    session = AsyncMock()
+    radius_check = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        "app.services.workflow_orchestrator.supplier_within_delivery_radius",
+        radius_check,
+    )
+
+    eligible = asyncio.run(orchestrator._supplier_within_radius(session, inquiry, supplier))
 
     assert eligible is True
+    radius_check.assert_awaited_once_with(
+        session,
+        supplier_id="supplier-1",
+        buyer_latitude=23.0225,
+        buyer_longitude=72.5714,
+    )
 
 
 def test_matcher_ranks_near_fastener_supplier_for_bolt_inquiry() -> None:
@@ -215,3 +233,143 @@ def test_matcher_accepts_supplier_numeric_capability_range() -> None:
 
     assert result.matches
     assert "requested specifications supported" in result.matches[0].reasons
+
+
+def test_exact_hex_bolt_does_not_borrow_m8_from_other_bolt_offerings() -> None:
+    matcher = SupplierMatcher()
+    supplier = SupplierCandidate(
+        supplier_id="abc-fasteners",
+        shop_name="ABC Fasteners",
+        categories=["fasteners"],
+        product_keys=["bolts"],
+        offerings=[
+            SupplierOfferingCandidate(
+                catalog_product_id="hex-bolts",
+                product_key="bolts",
+                product_name="Hex bolts",
+                capabilities={"diameter": ["M6"], "material": ["MS"]},
+            ),
+            SupplierOfferingCandidate(
+                catalog_product_id="carriage-bolts",
+                product_key="bolts",
+                product_name="Carriage bolts",
+                capabilities={"diameter": ["M8"], "material": ["GI"]},
+            ),
+        ],
+        requires_verified_offering=True,
+    )
+
+    result = matcher.find_matches(
+        SupplierMatchInput(
+            product_category="fasteners",
+            product_key="bolts",
+            catalog_product_id="hex-bolts",
+            structured_json={"diameter": "M8", "material": "GI", "quantity": 54},
+        ),
+        [supplier],
+    )
+
+    assert result.matches == []
+
+
+def test_generic_bolt_request_matches_one_complete_offering() -> None:
+    matcher = SupplierMatcher()
+    supplier = SupplierCandidate(
+        supplier_id="abc-fasteners",
+        shop_name="ABC Fasteners",
+        categories=["fasteners"],
+        product_keys=["bolts"],
+        offerings=[
+            SupplierOfferingCandidate(
+                catalog_product_id="hex-bolts",
+                product_key="bolts",
+                product_name="Hex bolts",
+                capabilities={"diameter": ["M6"], "material": ["MS"]},
+            ),
+            SupplierOfferingCandidate(
+                catalog_product_id="carriage-bolts",
+                product_key="bolts",
+                product_name="Carriage bolts",
+                capabilities={"diameter": ["M8"], "material": ["GI"]},
+            ),
+        ],
+        requires_verified_offering=True,
+    )
+
+    result = matcher.find_matches(
+        SupplierMatchInput(
+            product_category="fasteners",
+            product_key="bolts",
+            structured_json={"diameter": "M8", "material": "GI", "quantity": 54},
+        ),
+        [supplier],
+    )
+
+    assert result.matches[0].catalog_product_id == "carriage-bolts"
+
+
+def test_matcher_never_builds_capability_from_multiple_offerings() -> None:
+    matcher = SupplierMatcher()
+    supplier = SupplierCandidate(
+        supplier_id="split-capabilities",
+        shop_name="Split Capabilities",
+        categories=["fasteners"],
+        product_keys=["bolts"],
+        offerings=[
+            SupplierOfferingCandidate(
+                catalog_product_id="hex-bolts",
+                product_key="bolts",
+                product_name="Hex bolts",
+                capabilities={"diameter": ["M8"], "material": ["MS"]},
+            ),
+            SupplierOfferingCandidate(
+                catalog_product_id="carriage-bolts",
+                product_key="bolts",
+                product_name="Carriage bolts",
+                capabilities={"diameter": ["M6"], "material": ["SS304"]},
+            ),
+        ],
+        requires_verified_offering=True,
+    )
+
+    result = matcher.find_matches(
+        SupplierMatchInput(
+            product_category="fasteners",
+            product_key="bolts",
+            structured_json={"diameter": "M8", "material": "SS304"},
+        ),
+        [supplier],
+    )
+
+    assert result.matches == []
+
+
+def test_verified_offering_must_cover_every_requested_technical_field() -> None:
+    matcher = SupplierMatcher()
+    supplier = SupplierCandidate(
+        supplier_id="missing-finish",
+        shop_name="Missing Finish",
+        categories=["fasteners"],
+        product_keys=["bolts"],
+        offerings=[
+            SupplierOfferingCandidate(
+                catalog_product_id="hex-bolts",
+                product_key="bolts",
+                product_name="Hex bolts",
+                capabilities={"diameter": ["M8"]},
+            )
+        ],
+        requires_verified_offering=True,
+    )
+
+    result = matcher.find_matches(
+        SupplierMatchInput(
+            product_category="fasteners",
+            product_key="bolts",
+            catalog_product_id="hex-bolts",
+            structured_json={"diameter": "M8", "finish": "Copper"},
+        ),
+        [supplier],
+    )
+
+    assert result.matches == []

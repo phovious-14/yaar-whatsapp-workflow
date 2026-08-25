@@ -22,8 +22,13 @@ from app.agentic.quote_summarizer import (
 )
 from app.agentic.router_agent import MessageIntent, MessageRouterAgent, RouterAgentInput
 from app.agentic.spec_templates import ProductTemplate, build_spec_prompt
-from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatcher, SupplierMatchInput
-from app.services.fastener_catalog import catalog_selection_from_values
+from app.agentic.supplier_matcher import (
+    SupplierCandidate,
+    SupplierMatcher,
+    SupplierMatchInput,
+    capability_fields_from_metadata,
+)
+from app.services.fastener_catalog import catalog_selection_from_values, identify_catalog_product_id
 from app.core.config import settings
 from app.core.phone import normalize_phone, phone_lookup_values
 from app.models.audit import AuditLog
@@ -37,7 +42,11 @@ from app.schemas.interaction import ListRow, OutboundInteraction, ReplyButton
 from app.services.inquiry_reorder import REORDERABLE_INQUIRY_STATUSES, create_reorder_draft
 from app.services.inquiry_policy import mark_scope_metadata, routing_block_reason
 from app.services.mobile_push import MobilePushMessage
-from app.services.supplier_product_offerings import capability_map_for_suppliers
+from app.services.supplier_candidate_search import (
+    load_nearby_supplier_rows,
+    supplier_within_delivery_radius,
+)
+from app.services.supplier_product_offerings import matching_offerings_for_suppliers
 from app.services.supplier_places import supplier_contact_place
 from app.services.workflow_states import project_inquiry_state
 from app.services.whatsapp_routing_registry import (
@@ -724,6 +733,7 @@ class WorkflowOrchestrator:
                 "short_code": short_code,
                 "product_category": intake_plan.extraction.product_category,
                 "product_key": intake_plan.extraction.product_key,
+                "catalog_product_id": intake_plan.extraction.catalog_product_id,
                 "product_name": intake_plan.extraction.product_name,
                 "raw_intake_plan": intake_plan.model_dump(mode="json"),
                 "spec_schema_version": intake_plan.specification.schema_version if intake_plan.specification else None,
@@ -847,6 +857,11 @@ class WorkflowOrchestrator:
         inquiry.urgency = structured.get("urgency") or inquiry.urgency
 
         product_key = (inquiry.metadata_json or {}).get("product_key") or intake_plan.extraction.product_key
+        if intake_plan.extraction.catalog_product_id and not (inquiry.metadata_json or {}).get("catalog_product_id"):
+            inquiry.metadata_json = {
+                **(inquiry.metadata_json or {}),
+                "catalog_product_id": intake_plan.extraction.catalog_product_id,
+            }
         if not template:
             template = catalog.first_template(product_key) if product_key else None
         missing_plan = catalog.plan_missing_specs(template, structured) if template else None
@@ -1015,6 +1030,7 @@ class WorkflowOrchestrator:
             **(inquiry.metadata_json or {}),
             "product_category": intake_plan.extraction.product_category,
             "product_key": intake_plan.extraction.product_key,
+            "catalog_product_id": intake_plan.extraction.catalog_product_id,
             "product_name": intake_plan.extraction.product_name,
             "raw_intake_plan": intake_plan.model_dump(mode="json"),
             "spec_schema_version": intake_plan.specification.schema_version if intake_plan.specification else None,
@@ -1073,14 +1089,25 @@ class WorkflowOrchestrator:
             inquiry.status = InquiryStatus.human_review
             conversation.current_state = InquiryStatus.human_review.value
             return WorkflowResult(handled=True, response_text=block_reason)
-        suppliers = await self._load_supplier_candidates(session, inquiry)
         product_key = (inquiry.metadata_json or {}).get("product_key")
         product_category = (inquiry.metadata_json or {}).get("product_category")
+        catalog_product_id = (
+            (inquiry.metadata_json or {}).get("catalog_product_id")
+            or identify_catalog_product_id(inquiry.raw_message)
+        )
+        if catalog_product_id and not (inquiry.metadata_json or {}).get("catalog_product_id"):
+            inquiry.metadata_json = {
+                **(inquiry.metadata_json or {}),
+                "catalog_product_id": catalog_product_id,
+            }
+        suppliers = await self._load_supplier_candidates(session, inquiry)
         match_result = self.supplier_matcher.find_matches(
             SupplierMatchInput(
                 product_category=product_category,
                 product_key=product_key,
+                catalog_product_id=catalog_product_id,
                 structured_json=inquiry.structured_json or {},
+                capability_fields=capability_fields_from_metadata(inquiry.metadata_json),
                 location=inquiry.location or (inquiry.structured_json or {}).get("location"),
                 limit=settings.max_suppliers_per_inquiry,
             ),
@@ -1120,6 +1147,9 @@ class WorkflowOrchestrator:
                     "short_code": self._inquiry_code(inquiry),
                     "score": match.score,
                     "reasons": match.reasons,
+                    "catalog_product_id": match.catalog_product_id,
+                    "offering_schema_version": match.offering_schema_version,
+                    "matched_fields": match.matched_fields,
                     "followup_generation": followup_generation,
                 },
             )
@@ -1323,41 +1353,29 @@ class WorkflowOrchestrator:
         return await session.get(Inquiry, conversation.active_inquiry_id)
 
     async def _load_supplier_candidates(self, session: AsyncSession, inquiry: Inquiry | None = None) -> list[SupplierCandidate]:
-        # Convert database suppliers into the pure matcher input shape.
-        from app.cloud.vertex_ai_service import GeminiService
-        
-        inquiry_vector = None
-        buyer = None
-        if inquiry:
-            buyer = await session.get(Buyer, inquiry.buyer_id)
-            # Build search text for inquiry
-            product_name = (inquiry.structured_json or {}).get("product", "")
-            cat = (inquiry.metadata_json or {}).get("product_category", "")
-            pkey = (inquiry.metadata_json or {}).get("product_key", "")
-            specs = str(inquiry.structured_json or {})
-            search_text = f"Product: {product_name}. Category: {cat}. Key: {pkey}. Specs: {specs}"
-            
-            try:
-                inquiry_vector = GeminiService().get_embedding(search_text)
-            except Exception:
-                logger.warning("failed_to_get_inquiry_embedding")
-
-        stmt = (
-            select(Supplier, User)
-            .join(User, User.id == Supplier.user_id)
-            .where(Supplier.is_active.is_(True))
+        # PostgreSQL performs the indexed radius, offering, and capacity filters.
+        if not inquiry:
+            return []
+        inquiry_gps = self._gps_from_metadata((inquiry.metadata_json or {}).get("gps"))
+        if not inquiry_gps:
+            return []
+        buyer = await session.get(Buyer, inquiry.buyer_id)
+        product_key = (inquiry.metadata_json or {}).get("product_key")
+        catalog_product_id = (
+            (inquiry.metadata_json or {}).get("catalog_product_id")
+            or identify_catalog_product_id(inquiry.raw_message)
         )
-        if buyer:
-            stmt = stmt.where(Supplier.user_id != buyer.user_id)
-        
-        if inquiry_vector:
-            # Semantic order is useful, but it must not exclude a nearby GPS match.
-            stmt = stmt.order_by(Supplier.embedding.cosine_distance(inquiry_vector))
-
-        rows = (await session.execute(stmt)).all()
-        capabilities_by_supplier = await capability_map_for_suppliers(
+        rows = await load_nearby_supplier_rows(
             session,
-            [supplier.id for supplier, _user in rows],
+            buyer_latitude=inquiry_gps[0],
+            buyer_longitude=inquiry_gps[1],
+            catalog_product_id=catalog_product_id,
+            product_key=product_key,
+            buyer_user_id=buyer.user_id if buyer else None,
+        )
+        offerings_by_supplier = await matching_offerings_for_suppliers(
+            session,
+            [row.supplier.id for row in rows],
         )
         routing_snapshot = None
         if settings.app_env == "production":
@@ -1367,7 +1385,9 @@ class WorkflowOrchestrator:
                 logger.error("supplier_matching_blocked_routing_registry_unavailable")
                 return []
         candidates: list[SupplierCandidate] = []
-        for supplier, user in rows:
+        for row in rows:
+            supplier = row.supplier
+            user = row.user
             if routing_snapshot and routing_snapshot.decision(
                 normalize_phone(user.phone_e164, settings.default_country_code)
             ) != "production":
@@ -1377,17 +1397,6 @@ class WorkflowOrchestrator:
                 continue
             if supplier_metadata.get("accepting_leads") is False:
                 continue
-            if await self._active_supplier_route_count(session, supplier.id) >= 3:
-                continue
-            distance_km = None
-            service_radius_km = self._service_radius_km(supplier)
-            if inquiry and not await self._supplier_within_radius(session, inquiry, supplier):
-                continue
-            if inquiry:
-                inquiry_gps = self._gps_from_metadata((inquiry.metadata_json or {}).get("gps"))
-                supplier_gps = self._gps_from_metadata(supplier_metadata.get("gps"))
-                if inquiry_gps and supplier_gps:
-                    distance_km = self._distance_km(inquiry_gps, supplier_gps)
             candidates.append(
                 SupplierCandidate(
                     supplier_id=supplier.id,
@@ -1401,11 +1410,12 @@ class WorkflowOrchestrator:
                         supplier_metadata.get("product_keys")
                         or catalog_selection_from_values(supplier.products or [])["product_keys"]
                     ),
-                    capabilities_by_product=capabilities_by_supplier.get(supplier.id, {}),
+                    offerings=offerings_by_supplier.get(supplier.id, []),
+                    requires_verified_offering=True,
                     materials=supplier.materials or ["all"],
                     cities_served=supplier.cities_served or [],
-                    distance_km=distance_km,
-                    service_radius_km=service_radius_km,
+                    distance_km=row.distance_km,
+                    service_radius_km=row.service_radius_km,
                     response_score=supplier.response_score or 0.0,
                     quote_quality_score=supplier.quote_quality_score or 0.0,
                     conversion_score=supplier.conversion_score or 0.0,
@@ -1414,32 +1424,17 @@ class WorkflowOrchestrator:
             )
         return candidates
 
-    async def _active_supplier_route_count(self, session: AsyncSession, supplier_id: str) -> int:
-        # Suppliers can hold only three concurrent active inquiry routes.
-        return (
-            await session.execute(
-                select(func.count(InquirySupplierRoute.id)).where(
-                    InquirySupplierRoute.supplier_id == supplier_id,
-                    InquirySupplierRoute.status.in_(
-                        [
-                            InquirySupplierRouteStatus.queued,
-                            InquirySupplierRouteStatus.sent,
-                            InquirySupplierRouteStatus.failed,
-                            InquirySupplierRouteStatus.no_response,
-                        ]
-                    ),
-                )
-            )
-        ).scalar_one()
-
     async def _supplier_within_radius(self, session: AsyncSession, inquiry: Inquiry, supplier: Supplier) -> bool:
         # Both sides must have verified coordinates. Text addresses are display-only.
         inquiry_gps = self._gps_from_metadata((inquiry.metadata_json or {}).get("gps"))
-        supplier_gps = self._gps_from_metadata((supplier.metadata_json or {}).get("gps"))
-        if not inquiry_gps or not supplier_gps:
+        if not inquiry_gps:
             return False
-        radius_km = self._service_radius_km(supplier)
-        return self._distance_km(inquiry_gps, supplier_gps) <= radius_km
+        return await supplier_within_delivery_radius(
+            session,
+            supplier_id=supplier.id,
+            buyer_latitude=inquiry_gps[0],
+            buyer_longitude=inquiry_gps[1],
+        )
 
     def _service_radius_km(self, supplier: Supplier) -> int:
         radius = (supplier.metadata_json or {}).get("service_radius_km", 50)

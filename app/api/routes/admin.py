@@ -87,6 +87,7 @@ from app.services.mobile_push import MobilePushMessage, dispatch_mobile_pushes
 from app.services.fastener_catalog import (
     BUSINESS_TYPES,
     catalog_selection_from_values,
+    identify_catalog_product_id,
     product_keys_from_ids,
     product_names_from_ids,
     public_onboarding_options,
@@ -97,7 +98,7 @@ from app.services.outbox import deliver_pending_outbox, interaction_payload, que
 from app.services.whatsapp_routing_registry import whatsapp_routing_registry
 from app.services.production_tester_directory import load_production_testers
 from app.services.supplier_product_offerings import (
-    capability_map_for_suppliers,
+    matching_offerings_for_suppliers,
     replace_supplier_offerings,
     supplier_offering_details,
     sync_supplier_offerings,
@@ -110,7 +111,11 @@ from app.services.supplier_places import (
 )
 from app.schemas.interaction import ListRow, OutboundInteraction
 from app.agentic.inquiry_extractor import InquiryExtractorAgent, InquiryExtractionInput
-from app.agentic.supplier_matcher import SupplierCandidate, SupplierMatchInput
+from app.agentic.supplier_matcher import (
+    SupplierCandidate,
+    SupplierMatchInput,
+    capability_fields_from_metadata,
+)
 
 router = APIRouter()
 router.include_router(credit_router)
@@ -812,7 +817,7 @@ async def route_suppliers(
         raise HTTPException(status_code=409, detail=block_reason)
 
     supplier_ids = list(dict.fromkeys(data.supplier_ids))
-    capabilities_by_supplier = await capability_map_for_suppliers(session, supplier_ids)
+    offerings_by_supplier = await matching_offerings_for_suppliers(session, supplier_ids)
         
     from app.services.workflow_orchestrator import WorkflowOrchestrator
     orchestrator = WorkflowOrchestrator()
@@ -835,7 +840,12 @@ async def route_suppliers(
             SupplierMatchInput(
                 product_category=(inquiry.metadata_json or {}).get("product_category"),
                 product_key=(inquiry.metadata_json or {}).get("product_key"),
+                catalog_product_id=(
+                    (inquiry.metadata_json or {}).get("catalog_product_id")
+                    or identify_catalog_product_id(inquiry.raw_message)
+                ),
                 structured_json=inquiry.structured_json or {},
+                capability_fields=capability_fields_from_metadata(inquiry.metadata_json),
                 location=inquiry.location,
                 limit=1,
             ),
@@ -846,7 +856,8 @@ async def route_suppliers(
                     categories=supplier.categories or [],
                     products=supplier.products or [],
                     product_keys=_supplier_product_keys(supplier),
-                    capabilities_by_product=capabilities_by_supplier.get(supplier.id, {}),
+                    offerings=offerings_by_supplier.get(supplier.id, []),
+                    requires_verified_offering=True,
                     materials=supplier.materials or [],
                     is_active=supplier.is_active,
                 )
@@ -857,6 +868,7 @@ async def route_suppliers(
                 status_code=422,
                 detail=f"{supplier.shop_name} does not match this inquiry's product catalog",
             )
+        matched = match_result.matches[0]
         user = await session.get(User, supplier.user_id)
         if not user or not user.phone:
             raise HTTPException(status_code=422, detail=f"{supplier.shop_name} has no reachable supplier account")
@@ -882,6 +894,11 @@ async def route_suppliers(
             existing_route.metadata_json = {
                 **route_metadata,
                 "short_code": code,
+                "score": matched.score,
+                "reasons": matched.reasons,
+                "catalog_product_id": matched.catalog_product_id,
+                "offering_schema_version": matched.offering_schema_version,
+                "matched_fields": matched.matched_fields,
                 "followup_generation": followup_generation,
             }
             route_record = existing_route
@@ -894,6 +911,11 @@ async def route_suppliers(
                 retry_count=0,
                 metadata_json={
                     "short_code": code,
+                    "score": matched.score,
+                    "reasons": matched.reasons,
+                    "catalog_product_id": matched.catalog_product_id,
+                    "offering_schema_version": matched.offering_schema_version,
+                    "matched_fields": matched.matched_fields,
                     "followup_generation": followup_generation,
                 }
             )
@@ -1079,6 +1101,7 @@ async def retry_parsing(
         **(inquiry.metadata_json or {}),
         "product_category": intake_plan.extraction.product_category,
         "product_key": intake_plan.extraction.product_key,
+        "catalog_product_id": intake_plan.extraction.catalog_product_id,
         "product_name": intake_plan.extraction.product_name,
         "extraction_confidence": intake_plan.extraction.confidence,
         "spec_schema_version": intake_plan.specification.schema_version if intake_plan.specification else None,

@@ -1,9 +1,10 @@
 import pytest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 from app.models.product_spec import SupplierProductOffering
 from app.models.user import Supplier
 from app.services.supplier_product_offerings import (
+    matching_offerings_for_suppliers,
     normalize_capabilities,
     normalize_capabilities_for_update,
     replace_supplier_offerings,
@@ -48,6 +49,53 @@ def test_schema_evolution_rejects_new_unknown_capabilities() -> None:
             {"material"},
             {"material": ["MS"]},
         )
+
+
+@pytest.mark.asyncio
+async def test_matching_offerings_keep_catalog_products_separate() -> None:
+    rows = [
+        SupplierProductOffering(
+            supplier_id="supplier-1",
+            catalog_product_id="hex-bolts",
+            product_key="bolts",
+            product_name="Hex bolts",
+            capabilities_json={"diameter": ["M6"]},
+            schema_version=2,
+            is_active=True,
+        ),
+        SupplierProductOffering(
+            supplier_id="supplier-1",
+            catalog_product_id="carriage-bolts",
+            product_key="bolts",
+            product_name="Carriage bolts",
+            capabilities_json={"diameter": ["M8"]},
+            schema_version=2,
+            is_active=True,
+        ),
+    ]
+    result = MagicMock()
+    result.scalars.return_value = rows
+    session = AsyncMock()
+    session.execute.return_value = result
+
+    offerings = await matching_offerings_for_suppliers(session, ["supplier-1"])
+
+    assert offerings["supplier-1"] == [
+        {
+            "catalog_product_id": "hex-bolts",
+            "product_key": "bolts",
+            "product_name": "Hex bolts",
+            "capabilities": {"diameter": ["M6"]},
+            "schema_version": 2,
+        },
+        {
+            "catalog_product_id": "carriage-bolts",
+            "product_key": "bolts",
+            "product_name": "Carriage bolts",
+            "capabilities": {"diameter": ["M8"]},
+            "schema_version": 2,
+        },
+    ]
 
 
 @pytest.mark.asyncio

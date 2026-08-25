@@ -5,8 +5,8 @@ import pytest
 from app.cloud.vertex_ai_service import GeminiService
 from app.services.workflow_orchestrator import WorkflowOrchestrator, WorkflowResult
 from app.models.inquiry import Inquiry, InquiryStatus
-from app.models.user import User, Supplier, UserRole
-from app.agentic.supplier_matcher import SupplierCandidate
+from app.models.user import Buyer, User, Supplier, UserRole
+from app.services.supplier_candidate_search import NearbySupplierRow
 
 
 def test_gemini_service_embedding() -> None:
@@ -116,15 +116,22 @@ def test_handle_inbound_message_with_audio_transcription() -> None:
     assert "Mock voice transcription: Need M10 stainless steel bolts" in message["body_text"]
 
 
-def test_load_supplier_candidates_semantic_lookup() -> None:
+def test_load_supplier_candidates_uses_spatial_prefilter(monkeypatch) -> None:
     orchestrator = WorkflowOrchestrator()
     session = AsyncMock()
     
     inquiry = Inquiry(
         id="inq-123",
+        buyer_id="buyer-123",
+        raw_message="Need machine screws",
         status=InquiryStatus.routed_to_suppliers,
         structured_json={"product": "screws"},
-        metadata_json={"product_category": "fasteners", "product_key": "screws"}
+        metadata_json={
+            "product_category": "fasteners",
+            "product_key": "screws",
+            "catalog_product_id": "machine-screws",
+            "gps": {"latitude": 23.0225, "longitude": 72.5714},
+        },
     )
     
     mock_supplier = Supplier(
@@ -139,23 +146,41 @@ def test_load_supplier_candidates_semantic_lookup() -> None:
         conversion_score=0.0,
         metadata_json={"verification_status": "approved"}
     )
-    mock_user = User(phone="919876543210")
-    
-    mock_execute_result = MagicMock()
-    mock_execute_result.all.return_value = [(mock_supplier, mock_user)]
-    session.execute.return_value = mock_execute_result
-    
-    # Bypass active route and radius checks
-    orchestrator._active_supplier_route_count = AsyncMock(return_value=0)
-    orchestrator._supplier_within_radius = AsyncMock(return_value=True)
+    mock_user = User(id="supplier-user", phone="919876543210")
+    buyer = Buyer(id="buyer-123", user_id="buyer-user")
+
+    spatial_loader = AsyncMock(
+        return_value=[
+            NearbySupplierRow(
+                supplier=mock_supplier,
+                user=mock_user,
+                distance_km=2.4,
+                service_radius_km=25.0,
+                active_route_count=0,
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        "app.services.workflow_orchestrator.load_nearby_supplier_rows",
+        spatial_loader,
+    )
+    monkeypatch.setattr(
+        "app.services.workflow_orchestrator.matching_offerings_for_suppliers",
+        AsyncMock(return_value={"sup-123": []}),
+    )
+    session.get.return_value = buyer
     
     candidates = asyncio.run(orchestrator._load_supplier_candidates(session, inquiry))
     
     assert len(candidates) == 1
     assert candidates[0].supplier_id == "sup-123"
     assert candidates[0].shop_name == "Fasteners Shop"
-    
-    # Verify query included ordered distance filter
-    called_stmt = session.execute.call_args_list[0].args[0]
-    assert "suppliers" in str(called_stmt)
-    assert "<=>" in str(called_stmt)
+    assert candidates[0].distance_km == 2.4
+    spatial_loader.assert_awaited_once_with(
+        session,
+        buyer_latitude=23.0225,
+        buyer_longitude=72.5714,
+        catalog_product_id="machine-screws",
+        product_key="screws",
+        buyer_user_id="buyer-user",
+    )

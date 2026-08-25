@@ -8,6 +8,7 @@ import structlog
 from app.agentic.adk_adapter import load_google_adk_agent_class, is_live_agent_enabled, run_adk_agent
 from app.agentic.spec_templates import MissingSpecPlan, ProductTemplate, ProductSpecCatalog
 from app.core.config import settings
+from app.services.fastener_catalog import FASTENER_PRODUCTS_BY_ID, identify_catalog_product_id
 
 logger = structlog.get_logger(__name__)
 
@@ -32,6 +33,7 @@ class InquiryExtractionInput(BaseModel):
 class InquiryExtractionOutput(BaseModel):
     product_category: str | None = None
     product_key: str | None = None
+    catalog_product_id: str | None = None
     product_name: str | None = None
     structured_json: dict[str, Any] = Field(default_factory=dict)
     confidence: float = Field(ge=0, le=1)
@@ -59,6 +61,7 @@ Extract only facts present in the buyer message. Never invent missing specificat
 Return strict JSON with:
 - product_category
 - product_key
+- catalog_product_id
 - product_name
 - structured_json
 - confidence
@@ -106,6 +109,7 @@ class InquiryExtractorAgent:
         raw = request.raw_message.strip()
         catalog = await self._get_catalog(session)
         template = catalog.identify(raw)
+        catalog_product_id = identify_catalog_product_id(raw)
 
         if is_live_agent_enabled():
             try:
@@ -147,6 +151,11 @@ class InquiryExtractorAgent:
                 )
                 extracted_output = await run_adk_agent(agent, raw)
                 if extracted_output:
+                    extracted_output.catalog_product_id = catalog_product_id
+                    if catalog_product_id:
+                        definition = FASTENER_PRODUCTS_BY_ID[catalog_product_id]
+                        extracted_output.product_key = definition["specification_key"]
+                        extracted_output.product_category = "fasteners"
                     fastener = self._identify_unknown_fastener(raw.lower())
                     if fastener:
                         extracted_output.product_key = fastener[0]
@@ -219,6 +228,7 @@ class InquiryExtractorAgent:
         return InquiryExtractionOutput(
             product_category=product_category,
             product_key=product_key,
+            catalog_product_id=catalog_product_id,
             product_name=product_name,
             structured_json=structured,
             confidence=confidence,
