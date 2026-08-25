@@ -19,8 +19,9 @@ def _compiled_sql(*, catalog_product_id: str | None, product_key: str | None) ->
 def test_spatial_candidate_query_uses_indexable_radius_and_batched_capacity() -> None:
     sql = _compiled_sql(catalog_product_id="hex-bolts", product_key="bolts")
 
-    assert sql.count("ST_DWithin") == 2
-    assert "ST_Distance" in sql
+    assert sql.count("extensions.ST_DWithin") == 2
+    assert "extensions.ST_Distance" in sql
+    assert "extensions.geography" in sql
     assert "supplier_places.service_radius_km" in sql
     assert "GROUP BY inquiry_supplier_routes.supplier_id" in sql
     assert "coalesce" in sql.lower()
