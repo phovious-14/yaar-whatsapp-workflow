@@ -25,7 +25,7 @@ class Geography(UserDefinedType):
     cache_ok = True
 
     def get_col_spec(self, **_kw) -> str:
-        return "geography"
+        return "extensions.geography"
 
 
 @dataclass(frozen=True)
@@ -44,8 +44,8 @@ def nearby_supplier_statement(
 ):
     """Build the indexed spatial query used before detailed capability matching."""
     buyer_point = cast(
-        func.ST_SetSRID(
-            func.ST_MakePoint(
+        func.extensions.ST_SetSRID(
+            func.extensions.ST_MakePoint(
                 bindparam("buyer_longitude"),
                 bindparam("buyer_latitude"),
             ),
@@ -54,13 +54,13 @@ def nearby_supplier_statement(
         Geography(),
     )
     supplier_point = cast(
-        func.ST_SetSRID(
-            func.ST_MakePoint(SupplierPlace.longitude, SupplierPlace.latitude),
+        func.extensions.ST_SetSRID(
+            func.extensions.ST_MakePoint(SupplierPlace.longitude, SupplierPlace.latitude),
             WGS84_SRID,
         ),
         Geography(),
     )
-    distance_km = (func.ST_Distance(supplier_point, buyer_point) / 1000.0).label(
+    distance_km = (func.extensions.ST_Distance(supplier_point, buyer_point) / 1000.0).label(
         "distance_km"
     )
 
@@ -110,13 +110,13 @@ def nearby_supplier_statement(
             active_route_count < MAX_ACTIVE_ROUTES,
             exists(select(1).where(*offering_filters)),
             # Constant coarse radius lets PostgreSQL use the GiST expression index.
-            func.ST_DWithin(
+            func.extensions.ST_DWithin(
                 supplier_point,
                 buyer_point,
                 MAX_SERVICE_RADIUS_KM * 1000.0,
             ),
             # The exact check respects each supplier's configured service radius.
-            func.ST_DWithin(
+            func.extensions.ST_DWithin(
                 supplier_point,
                 buyer_point,
                 SupplierPlace.service_radius_km * 1000.0,
@@ -172,15 +172,15 @@ async def supplier_within_delivery_radius(
     buyer_longitude: float,
 ) -> bool:
     buyer_point = cast(
-        func.ST_SetSRID(
-            func.ST_MakePoint(buyer_longitude, buyer_latitude),
+        func.extensions.ST_SetSRID(
+            func.extensions.ST_MakePoint(buyer_longitude, buyer_latitude),
             WGS84_SRID,
         ),
         Geography(),
     )
     supplier_point = cast(
-        func.ST_SetSRID(
-            func.ST_MakePoint(SupplierPlace.longitude, SupplierPlace.latitude),
+        func.extensions.ST_SetSRID(
+            func.extensions.ST_MakePoint(SupplierPlace.longitude, SupplierPlace.latitude),
             WGS84_SRID,
         ),
         Geography(),
@@ -190,7 +190,7 @@ async def supplier_within_delivery_radius(
             select(1).where(
                 SupplierPlace.supplier_id == supplier_id,
                 SupplierPlace.is_active.is_(True),
-                func.ST_DWithin(
+                func.extensions.ST_DWithin(
                     supplier_point,
                     buyer_point,
                     SupplierPlace.service_radius_km * 1000.0,
