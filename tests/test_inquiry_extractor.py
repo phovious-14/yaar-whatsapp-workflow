@@ -41,12 +41,33 @@ def test_extractor_parses_complete_screw_example() -> None:
     assert plan.ready_to_route is True
     assert plan.next_prompt is None
     assert plan.extraction.product_key == "screws"
+    assert plan.extraction.catalog_product_id == "machine-screws"
     assert plan.extraction.structured_json["subcategory"] == "Machine Screw"
     assert plan.extraction.structured_json["diameter"] == "M6"
     assert plan.extraction.structured_json["length"] == "25mm"
     assert plan.extraction.structured_json["material"] == "SS304"
     assert plan.extraction.structured_json["quantity"] == 500
     assert plan.extraction.structured_json["location"] == "Odhav"
+
+
+def test_extractor_preserves_exact_fastener_catalog_product() -> None:
+    template = ProductTemplate(
+        category_key="fasteners",
+        product_key="bolts",
+        label="Bolts",
+        aliases=["bolt", "bolts", "hex bolt"],
+        required_fields=["diameter"],
+        optional_fields=[],
+        fields=[SpecField(key="diameter", label="Diameter", question="What diameter?", options=["M6", "M8"])],
+    )
+    agent = InquiryExtractorAgent(catalog=ProductSpecCatalog.from_templates([template]))
+
+    plan = asyncio.run(
+        agent.build_intake_plan(InquiryExtractionInput(raw_message="I need hex bolt M8"))
+    )
+
+    assert plan.extraction.product_key == "bolts"
+    assert plan.extraction.catalog_product_id == "hex-bolts"
 
 
 def test_extractor_asks_one_screw_spec_at_a_time() -> None:

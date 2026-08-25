@@ -12,7 +12,6 @@ class SupplierPlace(UUIDMixin, TimestampMixin, Base):
     supplier_id: Mapped[str] = mapped_column(
         ForeignKey("suppliers.id", ondelete="CASCADE"),
         unique=True,
-        index=True,
     )
     provider: Mapped[str] = mapped_column(String(40), default="manual")
     provider_place_id: Mapped[str | None] = mapped_column(String(255), index=True)

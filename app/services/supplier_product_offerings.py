@@ -255,10 +255,11 @@ async def supplier_offering_details(
     return output
 
 
-async def capability_map_for_suppliers(
+async def matching_offerings_for_suppliers(
     session: AsyncSession,
     supplier_ids: list[str],
-) -> dict[str, dict[str, dict[str, list[str]]]]:
+) -> dict[str, list[dict[str, Any]]]:
+    """Return active offerings without merging different catalog products."""
     if not supplier_ids:
         return {}
     rows = list(
@@ -271,23 +272,15 @@ async def capability_map_for_suppliers(
             )
         ).scalars()
     )
-    grouped: dict[str, dict[str, list[dict[str, list[str]]]]] = defaultdict(lambda: defaultdict(list))
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
-        grouped[row.supplier_id][row.product_key].append(row.capabilities_json or {})
-
-    output: dict[str, dict[str, dict[str, list[str]]]] = {}
-    for supplier_id, products in grouped.items():
-        output[supplier_id] = {}
-        for product_key, capability_sets in products.items():
-            common_keys = set.intersection(*(set(item) for item in capability_sets)) if capability_sets else set()
-            output[supplier_id][product_key] = {
-                key: list(
-                    dict.fromkeys(
-                        value
-                        for capability_set in capability_sets
-                        for value in capability_set.get(key, [])
-                    )
-                )
-                for key in common_keys
+        grouped[row.supplier_id].append(
+            {
+                "catalog_product_id": row.catalog_product_id,
+                "product_key": row.product_key,
+                "product_name": row.product_name,
+                "capabilities": row.capabilities_json or {},
+                "schema_version": row.schema_version,
             }
-    return output
+        )
+    return dict(grouped)

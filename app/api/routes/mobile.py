@@ -1396,6 +1396,7 @@ async def create_mobile_inquiry(
             "short_code": orchestrator._make_short_code(user.phone_e164, payload.message),
             "product_category": intake_plan.extraction.product_category,
             "product_key": intake_plan.extraction.product_key,
+            "catalog_product_id": intake_plan.extraction.catalog_product_id,
             "product_name": intake_plan.extraction.product_name,
             "raw_intake_plan": intake_plan.model_dump(mode="json"),
             "spec_schema_version": intake_plan.specification.schema_version if intake_plan.specification else None,

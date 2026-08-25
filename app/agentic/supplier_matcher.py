@@ -5,6 +5,23 @@ from pydantic import BaseModel, Field
 
 
 ALL_TOKENS = {"all", "any", "*", "everything", "all_products", "all_categories"}
+IGNORED_CAPABILITY_FIELDS = {
+    "product",
+    "product_key",
+    "product_name",
+    "category",
+    "location",
+    "quantity",
+    "urgency",
+}
+
+
+class SupplierOfferingCandidate(BaseModel):
+    catalog_product_id: str
+    product_key: str
+    product_name: str
+    capabilities: dict[str, list[str]] = Field(default_factory=dict)
+    schema_version: int | None = None
 
 
 class SupplierCandidate(BaseModel):
@@ -18,6 +35,8 @@ class SupplierCandidate(BaseModel):
     products: list[str] = Field(default_factory=list)
     product_keys: list[str] = Field(default_factory=list)
     capabilities_by_product: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
+    offerings: list[SupplierOfferingCandidate] = Field(default_factory=list)
+    requires_verified_offering: bool = False
     materials: list[str] = Field(default_factory=list)
     cities_served: list[str] = Field(default_factory=list)
     distance_km: float | None = Field(default=None, ge=0)
@@ -31,7 +50,9 @@ class SupplierCandidate(BaseModel):
 class SupplierMatchInput(BaseModel):
     product_category: str | None = None
     product_key: str | None = None
+    catalog_product_id: str | None = None
     structured_json: dict[str, Any] = Field(default_factory=dict)
+    capability_fields: list[str] = Field(default_factory=list)
     location: str | None = None
     limit: int = Field(default=8, ge=1, le=8)
 
@@ -42,6 +63,9 @@ class SupplierMatch(BaseModel):
     phone: str | None = None
     score: float = Field(ge=0.0, le=1.0)
     reasons: list[str] = Field(default_factory=list)
+    catalog_product_id: str | None = None
+    offering_schema_version: int | None = None
+    matched_fields: list[str] = Field(default_factory=list)
 
 
 class SupplierMatchResult(BaseModel):
@@ -88,9 +112,10 @@ class SupplierMatcher:
             score += 0.28 * product_score
             reasons.append("product match" if product_score == 1 else "all-product supplier")
 
-        capability_score = self._capability_score(request, supplier)
-        if capability_score is None:
+        capability_result = self._capability_result(request, supplier)
+        if capability_result is None:
             return None
+        capability_score, matched_catalog_product_id, offering_schema_version, matched_fields = capability_result
         if capability_score:
             score += min(0.18, capability_score * 0.04)
             reasons.append("requested specifications supported")
@@ -128,7 +153,73 @@ class SupplierMatcher:
             phone=supplier.phone,
             score=round(min(score, 1.0), 4),
             reasons=reasons,
+            catalog_product_id=matched_catalog_product_id,
+            offering_schema_version=offering_schema_version,
+            matched_fields=matched_fields,
         )
+
+    def _capability_result(
+        self,
+        request: SupplierMatchInput,
+        supplier: SupplierCandidate,
+    ) -> tuple[float, str | None, int | None, list[str]] | None:
+        if supplier.offerings:
+            applicable = [
+                offering
+                for offering in supplier.offerings
+                if (not request.product_key or offering.product_key == request.product_key)
+                and (
+                    not request.catalog_product_id
+                    or offering.catalog_product_id == request.catalog_product_id
+                )
+            ]
+            if not applicable:
+                return None
+            matches: list[tuple[float, str, int | None, list[str]]] = []
+            for offering in applicable:
+                capability_match = self._offering_capability_score(
+                    request.structured_json,
+                    offering.capabilities,
+                    request.capability_fields,
+                )
+                if capability_match is None:
+                    continue
+                score, matched_fields = capability_match
+                matches.append(
+                    (score, offering.catalog_product_id, offering.schema_version, matched_fields)
+                )
+            return max(matches, default=None, key=lambda item: item[0])
+
+        if supplier.requires_verified_offering and request.product_key:
+            return None
+        legacy_score = self._capability_score(request, supplier)
+        if legacy_score is None:
+            return None
+        return legacy_score, None, None, []
+
+    def _offering_capability_score(
+        self,
+        structured_json: dict[str, Any],
+        constraints: dict[str, list[str]],
+        capability_fields: list[str],
+    ) -> tuple[float, list[str]] | None:
+        matched_fields: list[str] = []
+        field_keys = capability_fields or list(structured_json)
+        for field_key in field_keys:
+            requested = structured_json.get(field_key)
+            if field_key in IGNORED_CAPABILITY_FIELDS or requested in (None, "", [], {}):
+                continue
+            allowed_values = constraints.get(field_key) or []
+            if not allowed_values:
+                return None
+            requested_values = requested if isinstance(requested, list) else [requested]
+            if not any(
+                self._capability_value_matches(str(value), allowed_values)
+                for value in requested_values
+            ):
+                return None
+            matched_fields.append(field_key)
+        return float(len(matched_fields)), matched_fields
 
     def _capability_score(
         self,
@@ -140,19 +231,10 @@ class SupplierMatcher:
         constraints = supplier.capabilities_by_product.get(request.product_key) or {}
         if not constraints:
             return 0.0
-        ignored = {
-            "product",
-            "product_key",
-            "product_name",
-            "category",
-            "location",
-            "quantity",
-            "urgency",
-        }
         matched = 0
         for field_key, allowed_values in constraints.items():
             requested = request.structured_json.get(field_key)
-            if field_key in ignored or requested in (None, "", [], {}):
+            if field_key in IGNORED_CAPABILITY_FIELDS or requested in (None, "", [], {}):
                 continue
             requested_values = requested if isinstance(requested, list) else [requested]
             if not any(
@@ -232,3 +314,20 @@ class SupplierMatcher:
         if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
             return token[:-1]
         return token
+
+
+def capability_fields_from_metadata(metadata: dict[str, Any] | None) -> list[str]:
+    snapshot = (metadata or {}).get("spec_schema_snapshot") or {}
+    fields = snapshot.get("fields") if isinstance(snapshot, dict) else []
+    if not isinstance(fields, list):
+        return []
+    return list(
+        dict.fromkeys(
+            str(field.get("key") or "")
+            for field in fields
+            if isinstance(field, dict)
+            and field.get("key")
+            and field.get("is_active", True)
+            and str(field.get("key") or "") not in IGNORED_CAPABILITY_FIELDS
+        )
+    )

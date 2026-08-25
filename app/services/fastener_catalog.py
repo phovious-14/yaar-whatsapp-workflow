@@ -176,6 +176,23 @@ FASTENER_PRODUCT_ID_BY_VALUE = {
 }
 
 
+def identify_catalog_product_id(*values: str | None) -> str | None:
+    """Identify the most specific catalog product explicitly named in text."""
+    normalized = _normalize_catalog_value(" ".join(str(value or "") for value in values))
+    if not normalized:
+        return None
+    padded = f" {normalized} "
+    candidates = sorted(
+        FASTENER_PRODUCT_ID_BY_VALUE.items(),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    for phrase, product_id in candidates:
+        if f" {phrase} " in padded:
+            return product_id
+    return None
+
+
 def catalog_selection_from_values(values: list[str]) -> dict[str, list[str]]:
     """Split legacy display values into canonical catalog capabilities and custom entries."""
     product_ids: list[str] = []
