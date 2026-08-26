@@ -750,6 +750,23 @@ class WorkflowOrchestrator:
         conversation.current_state = InquiryStatus.missing_specs.value
         conversation.metadata_json = self._conversation_metadata_from_plan(intake_plan)
         await session.flush()
+        if intake_plan.extraction.needs_human_review:
+            inquiry.status = InquiryStatus.human_review
+            inquiry.missing_fields = []
+            inquiry.metadata_json = {
+                **(inquiry.metadata_json or {}),
+                "needs_human_review": True,
+                "human_review_reason": intake_plan.extraction.reason,
+            }
+            conversation.current_state = InquiryStatus.human_review.value
+            conversation.metadata_json = {}
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "This request contains more than one product or needs product clarification. "
+                    "The Yaar team will structure it before any supplier receives it."
+                ),
+            )
         return await self._advance_buyer_inquiry(session, conversation, inquiry)
 
     async def _apply_missing_spec_answer(

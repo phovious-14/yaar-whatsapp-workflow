@@ -1387,8 +1387,13 @@ async def create_mobile_inquiry(
         client_request_id=payload.idempotency_key,
         raw_message=payload.message,
         structured_json=structured,
-        status=InquiryStatus.ready_to_route if not missing_fields else InquiryStatus.missing_specs,
-        missing_fields=missing_fields,
+        status=(
+            InquiryStatus.human_review
+            if intake_plan.extraction.needs_human_review
+            else InquiryStatus.ready_to_route if not missing_fields
+            else InquiryStatus.missing_specs
+        ),
+        missing_fields=[] if intake_plan.extraction.needs_human_review else missing_fields,
         location=structured.get("location"),
         urgency=structured.get("urgency"),
         expires_at=orchestrator._expiry_for(structured.get("urgency")),
@@ -1419,6 +1424,12 @@ async def create_mobile_inquiry(
             "gps": gps,
             "scope_status": scope.status,
             "scope_reason": scope.reason,
+            "needs_human_review": intake_plan.extraction.needs_human_review,
+            "human_review_reason": (
+                intake_plan.extraction.reason
+                if intake_plan.extraction.needs_human_review
+                else None
+            ),
         },
     )
     session.add(inquiry)

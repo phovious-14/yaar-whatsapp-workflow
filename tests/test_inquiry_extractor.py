@@ -237,3 +237,125 @@ def test_live_extraction_normalizes_known_fastener_category() -> None:
     assert extraction.product_category == "fasteners"
     assert extraction.product_key == "rivets"
     assert extraction.product_name == "Rivets"
+
+
+def test_live_extraction_discards_invented_nut_bolt_set_specs() -> None:
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.agentic.inquiry_extractor import InquiryExtractionOutput
+
+    agent = InquiryExtractorAgent(catalog=ProductSpecCatalog.from_templates([]))
+    fabricated = InquiryExtractionOutput(
+        product_category="fasteners",
+        product_key="bolts",
+        product_name="Bolts",
+        structured_json={
+            "diameter": "M8",
+            "quantity": 80,
+            "grade": "A4-80",
+            "finish": "Zinc Plated",
+            "length": "20mm",
+            "material": "Brass",
+        },
+        confidence=0.99,
+        needs_human_review=False,
+        reason="Complete request",
+    )
+
+    with patch(
+        "app.agentic.inquiry_extractor.is_live_agent_enabled",
+        return_value=True,
+    ), patch(
+        "app.agentic.inquiry_extractor.run_adk_agent",
+        new_callable=AsyncMock,
+        return_value=fabricated,
+    ) as live_agent:
+        extraction = asyncio.run(
+            agent.extract(
+                InquiryExtractionInput(raw_message="Need nut bolt set M8, 100 sets.")
+            )
+        )
+
+    live_agent.assert_not_awaited()
+    assert extraction.product_name == "Nut and bolt set"
+    assert extraction.product_key is None
+    assert extraction.structured_json == {"diameter": "M8", "quantity": 100}
+    assert extraction.needs_human_review is True
+
+
+def test_live_allen_bolt_uses_exact_product_and_discards_guessed_specs() -> None:
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.agentic.inquiry_extractor import InquiryExtractionOutput
+
+    screws = ProductTemplate(
+        category_key="fasteners",
+        product_key="screws",
+        label="Screws",
+        aliases=["screw", "screws"],
+        required_fields=["head_type", "drive_type", "diameter", "length", "material", "quantity"],
+        fields=[
+            SpecField(key="head_type", label="Head type", question="Head?", options=["Socket Head", "Hex Head"]),
+            SpecField(key="drive_type", label="Drive type", question="Drive?", options=["Hex Socket", "Phillips"]),
+            SpecField(key="diameter", label="Diameter", question="Diameter?", options=["M6", "M8"]),
+            SpecField(key="length", label="Length", question="Length?", options=["20mm", "25mm"]),
+            SpecField(key="material", label="Material", question="Material?", options=["MS", "Brass"]),
+            SpecField(key="quantity", label="Quantity", question="Quantity?", input_type="number"),
+        ],
+    )
+    bolts = ProductTemplate(
+        category_key="fasteners",
+        product_key="bolts",
+        label="Bolts",
+        aliases=["bolt", "bolts"],
+        required_fields=["diameter", "quantity"],
+        fields=[
+            SpecField(key="diameter", label="Diameter", question="Diameter?", options=["M8"]),
+            SpecField(key="quantity", label="Quantity", question="Quantity?", input_type="number"),
+        ],
+    )
+    agent = InquiryExtractorAgent(catalog=ProductSpecCatalog.from_templates([bolts, screws]))
+    fabricated = InquiryExtractionOutput(
+        product_category="fasteners",
+        product_key="bolts",
+        product_name="Bolts",
+        structured_json={
+            "diameter": "M8",
+            "length": "20mm",
+            "material": "MS",
+            "quantity": 100,
+            "head_type": "Hex Head",
+        },
+        confidence=0.99,
+        needs_human_review=False,
+        reason="Complete request",
+    )
+
+    with patch(
+        "app.agentic.inquiry_extractor.is_live_agent_enabled",
+        return_value=True,
+    ), patch(
+        "app.agentic.inquiry_extractor.load_google_adk_agent_class",
+        return_value=MagicMock(),
+    ), patch(
+        "app.agentic.inquiry_extractor.run_adk_agent",
+        new_callable=AsyncMock,
+        return_value=fabricated,
+    ):
+        plan = asyncio.run(
+            agent.build_intake_plan(
+                InquiryExtractionInput(raw_message="Need Allen bolt M8")
+            )
+        )
+
+    assert plan.extraction.catalog_product_id == "socket-head-screws"
+    assert plan.extraction.product_key == "screws"
+    assert plan.extraction.product_name == "Socket head screws"
+    assert plan.extraction.structured_json == {
+        "head_type": "Socket Head",
+        "drive_type": "Hex Socket",
+        "diameter": "M8",
+    }
+    assert plan.ready_to_route is False
+    assert plan.missing_spec_plan is not None
+    assert plan.missing_spec_plan.missing_fields == ["length", "material", "quantity"]

@@ -90,7 +90,14 @@ class InquiryExtractorAgent:
     async def build_intake_plan(self, request: InquiryExtractionInput, session: AsyncSession | None = None) -> InquiryIntakePlan:
         catalog = await self._get_catalog(session)
         extraction = await self.extract(request, session)
-        template = catalog.identify(request.raw_message, extraction.product_key or extraction.product_name)
+        # A detailed catalog identity is stronger evidence than generic wording.
+        # For example, "Allen bolt" belongs to socket-head screws even though the
+        # buyer used the colloquial word "bolt".
+        template = (
+            catalog.first_template(extraction.product_key)
+            if extraction.catalog_product_id and extraction.product_key
+            else None
+        ) or catalog.identify(request.raw_message, extraction.product_key or extraction.product_name)
         
         product_key = extraction.product_key
         if not product_key and extraction.product_name:
@@ -108,8 +115,31 @@ class InquiryExtractorAgent:
     async def extract(self, request: InquiryExtractionInput, session: AsyncSession | None = None) -> InquiryExtractionOutput:
         raw = request.raw_message.strip()
         catalog = await self._get_catalog(session)
-        template = catalog.identify(raw)
         catalog_product_id = identify_catalog_product_id(raw)
+        catalog_product = FASTENER_PRODUCTS_BY_ID.get(catalog_product_id or "")
+        catalog_product_key = catalog_product.get("specification_key") if catalog_product else None
+        template = (
+            catalog.first_template(catalog_product_key)
+            if catalog_product_key
+            else None
+        ) or catalog.identify(raw)
+
+        if self._is_mixed_nut_bolt_request(raw):
+            structured = self._extract_common_fields(raw)
+            diameter, _ = self._extract_size_pair(raw)
+            if diameter:
+                structured["diameter"] = diameter
+            return InquiryExtractionOutput(
+                product_category="fasteners",
+                product_name="Nut and bolt set",
+                structured_json=structured,
+                confidence=0.98,
+                needs_human_review=True,
+                reason=(
+                    "The request contains both nuts and bolts. It must be represented as "
+                    "separate line items before supplier matching."
+                ),
+            )
 
         if is_live_agent_enabled():
             try:
@@ -128,7 +158,8 @@ class InquiryExtractorAgent:
                         "Put the extracted specifications inside `structured_json`. "
                         "Fill product_category, product_key, and product_name fields exactly as: "
                         f"product_category='{template.category_key}', product_key='{template.product_key}', product_name='{template.label}'. "
-                        "Confidence should be high (e.g., 0.95), and needs_human_review should be False."
+                        "Omit every specification that is not explicitly present in the buyer's message. "
+                        "Never use examples, defaults, likely values, or supplier catalog values to fill a missing field."
                     )
                 else:
                     # General extraction instruction for new/unknown product
@@ -152,15 +183,43 @@ class InquiryExtractorAgent:
                 extracted_output = await run_adk_agent(agent, raw)
                 if extracted_output:
                     extracted_output.catalog_product_id = catalog_product_id
-                    if catalog_product_id:
-                        definition = FASTENER_PRODUCTS_BY_ID[catalog_product_id]
+                    if catalog_product:
+                        definition = catalog_product
                         extracted_output.product_key = definition["specification_key"]
                         extracted_output.product_category = "fasteners"
+                        extracted_output.product_name = definition["name"]
+                    elif template:
+                        extracted_output.product_key = template.product_key
+                        extracted_output.product_category = template.category_key
+                        extracted_output.product_name = template.label
                     fastener = self._identify_unknown_fastener(raw.lower())
-                    if fastener:
+                    if fastener and not template:
                         extracted_output.product_key = fastener[0]
                         extracted_output.product_name = fastener[1]
                         extracted_output.product_category = "fasteners"
+
+                    # The language model may help classify the product, but it is
+                    # not an authority for buyer facts. Rebuild specifications
+                    # from evidence in the source text before completeness is
+                    # evaluated by any channel.
+                    proposed = dict(extracted_output.structured_json or {})
+                    grounded = self._extract_grounded_fields(raw, template)
+                    discarded = sorted(
+                        key
+                        for key, value in proposed.items()
+                        if key not in grounded or grounded.get(key) != value
+                    )
+                    if discarded:
+                        logger.warning(
+                            "inquiry_extractor_discarded_ungrounded_fields",
+                            fields=discarded,
+                            catalog_product_id=catalog_product_id,
+                        )
+                        extracted_output.reason = (
+                            f"{extracted_output.reason} Ungrounded AI fields were discarded: "
+                            f"{', '.join(discarded)}."
+                        ).strip()
+                    extracted_output.structured_json = grounded
                     return extracted_output
             except Exception:
                 pass
@@ -215,15 +274,14 @@ class InquiryExtractorAgent:
                     confidence = 0.4
                     reason = f"Extracted product '{product_name}' deterministically using buy term '{found_buy_term}'."
 
-        quantity = self._extract_quantity(raw)
-        if quantity is not None:
-            structured["quantity"] = quantity
-        location = self._extract_location(raw)
-        if location:
-            structured["location"] = location
-        urgency = self._extract_urgency(raw)
-        if urgency:
-            structured["urgency"] = urgency
+        structured.update(self._extract_common_fields(raw))
+
+        if catalog_product:
+            product_category = "fasteners"
+            product_key = catalog_product["specification_key"]
+            product_name = catalog_product["name"]
+            confidence = max(confidence, 0.9)
+            reason = "Matched an explicitly named fastener catalog product."
 
         return InquiryExtractionOutput(
             product_category=product_category,
@@ -260,6 +318,12 @@ class InquiryExtractorAgent:
             option = self._find_option(normalized, field.options)
             if option:
                 structured[field.key] = option
+
+            if "allen" in normalized:
+                if field.key == "head_type" and "Socket Head" in field.options:
+                    structured[field.key] = "Socket Head"
+                if field.key == "drive_type" and "Hex Socket" in field.options:
+                    structured[field.key] = "Hex Socket"
 
         diameter, length = self._extract_size_pair(raw)
         if diameter and "diameter" in template.required_fields:
@@ -306,7 +370,13 @@ class InquiryExtractorAgent:
         )
 
     def _extract_quantity(self, raw: str) -> int | None:
-        matches = list(re.finditer(r"\b(\d{1,7})\s*(pcs|pieces|piece|pc|qty|nos|number)?\b", raw, flags=re.IGNORECASE))
+        matches = list(
+            re.finditer(
+                r"\b(\d{1,7})\s*(pcs|pieces|piece|pc|qty|nos|number|sets|set)?\b",
+                raw,
+                flags=re.IGNORECASE,
+            )
+        )
         for match in matches:
             if match.group(2):
                 return int(match.group(1))
@@ -331,6 +401,35 @@ class InquiryExtractorAgent:
         if "tomorrow" in normalized:
             return "tomorrow"
         return None
+
+    def _extract_common_fields(self, raw: str) -> dict[str, Any]:
+        structured: dict[str, Any] = {}
+        quantity = self._extract_quantity(raw)
+        if quantity is not None:
+            structured["quantity"] = quantity
+        location = self._extract_location(raw)
+        if location:
+            structured["location"] = location
+        urgency = self._extract_urgency(raw)
+        if urgency:
+            structured["urgency"] = urgency
+        return structured
+
+    def _extract_grounded_fields(
+        self,
+        raw: str,
+        template: ProductTemplate | None,
+    ) -> dict[str, Any]:
+        structured = self._extract_template_fields(raw, template) if template else {}
+        structured.update(self._extract_common_fields(raw))
+        return structured
+
+    def _is_mixed_nut_bolt_request(self, raw: str) -> bool:
+        normalized = raw.lower()
+        return bool(
+            re.search(r"\bnuts?\b", normalized)
+            and re.search(r"\bbolts?\b", normalized)
+        )
 
     def _build_missing_spec_prompt(self, missing_plan: MissingSpecPlan | None) -> MissingSpecPrompt | None:
         if not missing_plan or missing_plan.ready or not missing_plan.question:
