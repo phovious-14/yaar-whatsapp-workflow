@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
+from app.agentic.spec_templates import ProductTemplate, SpecField
+from app.services.product_specifications import schema_release_sha256
 from app.api.routes import admin as admin_routes
 from app.api.routes.admin import (
     ReleaseWhatsAppRoutingRulePayload,
@@ -222,3 +224,104 @@ async def test_release_copies_staging_snapshot_and_switches_routing_immediately(
     upsert_place.assert_awaited_once()
     replace_offerings.assert_awaited_once()
     session.commit.assert_awaited_once()
+
+
+def _schema_snapshot(*field_keys: str) -> dict:
+    fields = [
+        SpecField(key=key, label=key.title(), question=f"What {key}?")
+        for key in field_keys
+    ]
+    return ProductTemplate(
+        category_key="fasteners",
+        product_key="bolts",
+        label="Bolts",
+        required_fields=list(field_keys),
+        fields=fields,
+    ).snapshot()
+
+
+@pytest.mark.asyncio
+async def test_promotion_blocks_until_staging_schema_is_pushed_to_production() -> None:
+    from app.api.admin_routes.whatsapp_routing import _production_promotion_assessment
+
+    user_result = MagicMock()
+    user_result.scalar_one_or_none.return_value = None
+    session = AsyncMock()
+    session.execute.return_value = user_result
+    snapshot = _schema_snapshot("diameter", "head_type", "quantity")
+    profile = {
+        "phone_e164": "919876543210",
+        "source_supplier_id": "source-1",
+        "supplier": {"metadata": {}},
+        "offerings": [
+            {
+                "catalog_product_id": "hex-bolts",
+                "product_key": "bolts",
+                "schema_snapshot": snapshot,
+                "schema_release_sha256": schema_release_sha256(snapshot),
+                "capabilities": {"diameter": ["M8"], "head_type": ["Hex Head"]},
+            }
+        ],
+    }
+
+    with patch(
+        "app.api.admin_routes.whatsapp_routing.get_template",
+        AsyncMock(return_value=None),
+    ):
+        assessment = await _production_promotion_assessment(session, profile)
+
+    assert assessment["conflicts"][0]["key"] == "production_schema:hex-bolts"
+    assert "Push the tested Hex bolts schema" in assessment["conflicts"][0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_promotion_requires_exact_schema_and_rejects_unknown_capability() -> None:
+    from app.api.admin_routes.whatsapp_routing import _production_promotion_assessment
+
+    production_template = ProductTemplate(
+        category_key="fasteners",
+        product_key="bolts",
+        label="Bolts",
+        required_fields=["diameter", "quantity"],
+        fields=[
+            SpecField(key="diameter", label="Diameter", question="Diameter?"),
+            SpecField(key="quantity", label="Quantity", question="Quantity?"),
+        ],
+    )
+    user_result = MagicMock()
+    user_result.scalar_one_or_none.return_value = None
+    session = AsyncMock()
+    session.execute.return_value = user_result
+    source_snapshot = _schema_snapshot("diameter", "head_type", "quantity")
+    offering = {
+        "catalog_product_id": "hex-bolts",
+        "product_key": "bolts",
+        "schema_snapshot": source_snapshot,
+        "schema_release_sha256": schema_release_sha256(source_snapshot),
+        "capabilities": {"diameter": ["M8"], "head_type": ["Hex Head"]},
+    }
+    profile = {
+        "phone_e164": "919876543210",
+        "source_supplier_id": "source-1",
+        "supplier": {"metadata": {}},
+        "offerings": [offering],
+    }
+
+    with patch(
+        "app.api.admin_routes.whatsapp_routing.get_template",
+        AsyncMock(return_value=production_template),
+    ):
+        assessment = await _production_promotion_assessment(session, profile)
+
+    assert assessment["conflicts"][0]["key"] == "schema_drift:hex-bolts"
+
+    production_template = ProductTemplate.from_snapshot(source_snapshot)
+    assert production_template is not None
+    offering["capabilities"]["invented_field"] = ["value"]
+    with patch(
+        "app.api.admin_routes.whatsapp_routing.get_template",
+        AsyncMock(return_value=production_template),
+    ):
+        assessment = await _production_promotion_assessment(session, profile)
+
+    assert assessment["conflicts"][0]["key"] == "capabilities:hex-bolts"

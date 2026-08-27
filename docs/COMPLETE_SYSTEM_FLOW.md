@@ -611,7 +611,32 @@ The registry caches for 30 seconds and may use a short stale snapshot if the
 database is temporarily unavailable. If no usable snapshot exists, routing fails
 closed rather than mixing environments.
 
-## 21. Staging Supplier Promotion
+## 21. Product Schema And Supplier Promotion
+
+Product schemas move before supplier profiles:
+
+```mermaid
+sequenceDiagram
+    participant Admin as Staging admin
+    participant Stage as Staging backend
+    participant Prod as Production backend
+    participant DB as Production DB
+
+    Admin->>Stage: Publish and test product schema
+    Admin->>Stage: Preview production release
+    Stage->>Prod: OIDC-authenticated schema snapshot + checksum
+    Prod->>DB: Compare fields and supplier impact
+    Prod-->>Admin: Diff, blockers, and warnings
+    Admin->>Stage: Confirm mobile + WhatsApp tests passed
+    Stage->>Prod: Push exact schema release
+    Prod->>DB: Publish immutable production version + release audit
+```
+
+The checksum is derived from the semantic schema, excluding local version numbers
+and statuses. Production never accepts a tampered snapshot, silently overwrites an
+unpublished production draft, or receives schema changes through supplier release.
+
+After the schema release:
 
 ```mermaid
 sequenceDiagram
@@ -622,12 +647,12 @@ sequenceDiagram
 
     Admin->>Prod: Preview release
     Prod->>Stage: OIDC-authenticated snapshot request
-    Stage-->>Prod: User + supplier + place + offerings + revision
-    Prod->>DB: Check phone, role, GSTIN, catalog, schema conflicts
-    Prod-->>Admin: Readiness and conflicts
+    Stage-->>Prod: User + supplier + place + offerings + schema checksums + revision
+    Prod->>DB: Check phone, role, GSTIN, catalog, and exact schema releases
+    Prod-->>Admin: Readiness and product-level blockers
     Admin->>Prod: Confirm exact promotion id
     Prod->>Stage: Re-fetch current revision
-    Prod->>DB: Copy complete profile in transaction
+    Prod->>DB: Copy complete profile and exact-schema capabilities in transaction
     Prod->>DB: Switch routing immediately to production
     Prod->>Stage: Acknowledge promotion
     Stage->>Stage: Disable staging user, supplier, and place
@@ -636,6 +661,13 @@ sequenceDiagram
 There is no seven-day transition period. Release is immediate after confirmation.
 If staging cleanup fails, production remains active and the promotion becomes
 `cleanup_pending`; admin can retry cleanup without copying the supplier again.
+
+Schema drift blocks only the affected supplier product. Admin must return to Product
+Specs, push the tested staging schema, and preview the supplier again. Supplier
+capabilities are validated only against that exact schema; no staging/production
+field union or legacy-field merge occurs. Successful historical WhatsApp messages
+do not block release; only unresolved failed inbound messages created during the
+supplier's current staging lifecycle do.
 
 An expired test-number rule does not automatically create a production supplier.
 
@@ -969,6 +1001,8 @@ Do not duplicate literal environment values in feature code. Use
 - `PUT /admin/api/product-specifications/{id}/draft`
 - `POST /admin/api/product-specifications/{id}/preview`
 - `POST /admin/api/product-specifications/{id}/publish`
+- `POST /admin/api/product-specifications/{id}/production/preview`
+- `POST /admin/api/product-specifications/{id}/production/push`
 - `POST /admin/api/product-specifications/{id}/archive`
 - `POST /admin/api/product-specifications/{id}/restore`
 - `DELETE /admin/api/product-specifications/{id}`
@@ -984,6 +1018,11 @@ Do not duplicate literal environment values in feature code. Use
 - `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/confirm`
 - `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/cleanup`
 - `POST /admin/api/settings/whatsapp-routing/check`
+
+Cross-environment schema delivery uses OIDC-protected internal endpoints:
+
+- `POST /api/v1/internal/product-schema-releases/preview`
+- `POST /api/v1/internal/product-schema-releases/apply`
 
 ### Admin credits and email
 

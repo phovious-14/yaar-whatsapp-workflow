@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agentic.spec_templates import ProductTemplate
 from app.api.admin_routes.shared import audit_admin, check_admin_auth
 from app.core.config import settings
 from app.core.database import get_session
@@ -16,7 +17,11 @@ from app.models.supplier_promotion import SupplierPromotion
 from app.models.user import Supplier, User, UserRole
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.services.fastener_catalog import FASTENER_PRODUCTS_BY_ID
-from app.services.product_specifications import get_template
+from app.services.product_specifications import (
+    get_template,
+    schema_release_sha256,
+    validate_schema,
+)
 from app.services.supplier_places import upsert_primary_supplier_place
 from app.services.supplier_product_offerings import (
     normalize_capabilities,
@@ -144,6 +149,7 @@ def _promotion_preview_dict(promotion: SupplierPromotion) -> dict[str, Any]:
     offerings = profile.get("offerings") or []
     readiness = promotion.readiness_json or {}
     conflicts = promotion.conflicts_json or []
+    conflict_keys = {str(item.get("key") or "") for item in conflicts}
     return {
         "promotion_id": promotion.id,
         "status": promotion.status,
@@ -151,6 +157,7 @@ def _promotion_preview_dict(promotion: SupplierPromotion) -> dict[str, Any]:
         "ready": bool(readiness.get("source_ready")) and not conflicts,
         "checks": readiness.get("checks") or [],
         "conflicts": conflicts,
+        "warnings": readiness.get("warnings") or [],
         "profile": {
             "shop_name": supplier.get("shop_name"),
             "phone_e164": promotion.phone_e164,
@@ -163,15 +170,49 @@ def _promotion_preview_dict(promotion: SupplierPromotion) -> dict[str, Any]:
                 for offering in offerings
             ),
             "products": [offering.get("product_name") for offering in offerings],
+            "product_releases": [
+                {
+                    "catalog_product_id": offering.get("catalog_product_id"),
+                    "product_name": offering.get("product_name"),
+                    "schema_version": offering.get("schema_version"),
+                    "schema_release_sha256": offering.get("schema_release_sha256"),
+                    "ready": not any(
+                        key.endswith(f":{offering.get('catalog_product_id')}")
+                        for key in conflict_keys
+                    ),
+                }
+                for offering in offerings
+            ],
         },
     }
 
 
-async def _production_promotion_conflicts(
+def _deduplicate_issues(items: list[dict[str, str]]) -> list[dict[str, str]]:
+    return list(
+        {
+            (item["key"], item["message"]): item
+            for item in items
+        }.values()
+    )
+
+
+def _source_template(offering: dict[str, Any]) -> ProductTemplate | None:
+    template = ProductTemplate.from_snapshot(offering.get("schema_snapshot"))
+    if not template or template.product_key != offering.get("product_key"):
+        return None
+    try:
+        validate_schema([field.model_dump(mode="json") for field in template.fields])
+    except ValueError:
+        return None
+    return template
+
+
+async def _production_promotion_assessment(
     session: AsyncSession,
     profile: dict[str, Any],
-) -> list[dict[str, str]]:
+) -> dict[str, list[dict[str, str]]]:
     conflicts: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
     phone_e164 = str(profile.get("phone_e164") or "")
     source_supplier_id = str(profile.get("source_supplier_id") or "")
     user = (
@@ -229,11 +270,48 @@ async def _production_promotion_conflicts(
             )
             continue
         template = await get_template(session, str(offering.get("product_key") or ""))
+        source_template = _source_template(offering)
+        if not source_template:
+            conflicts.append(
+                {
+                    "key": f"source_schema:{product_id}",
+                    "message": (
+                        f"{definition['name']} was not configured against a valid published "
+                        "staging schema"
+                    ),
+                }
+            )
+            continue
+        source_sha256 = schema_release_sha256(source_template)
+        declared_sha256 = str(offering.get("schema_release_sha256") or "")
+        if not declared_sha256 or declared_sha256 != source_sha256:
+            conflicts.append(
+                {
+                    "key": f"source_schema_checksum:{product_id}",
+                    "message": f"Re-save {definition['name']} in staging before release",
+                }
+            )
+            continue
         if not template:
             conflicts.append(
                 {
-                    "key": f"schema:{product_id}",
-                    "message": f"Production specifications are missing for {definition['name']}",
+                    "key": f"production_schema:{product_id}",
+                    "message": (
+                        f"Push the tested {definition['name']} schema to production before "
+                        "releasing this supplier"
+                    ),
+                }
+            )
+            continue
+        production_sha256 = schema_release_sha256(template)
+        if production_sha256 != source_sha256:
+            conflicts.append(
+                {
+                    "key": f"schema_drift:{product_id}",
+                    "message": (
+                        f"Production has a different {definition['name']} schema. Push staging "
+                        "schema {source_sha256[:12]} first."
+                    ),
                 }
             )
             continue
@@ -243,7 +321,10 @@ async def _production_promotion_conflicts(
             if field.is_active and field.key != "quantity"
         }
         try:
-            normalize_capabilities(offering.get("capabilities") or {}, allowed_fields)
+            normalize_capabilities(
+                offering.get("capabilities") or {},
+                allowed_fields,
+            )
         except ValueError as exc:
             conflicts.append(
                 {
@@ -251,7 +332,19 @@ async def _production_promotion_conflicts(
                     "message": str(exc),
                 }
             )
-    return conflicts
+            continue
+    return {
+        "conflicts": _deduplicate_issues(conflicts),
+        "warnings": _deduplicate_issues(warnings),
+    }
+
+
+async def _production_promotion_conflicts(
+    session: AsyncSession,
+    profile: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Compatibility wrapper used by confirm-time guards and older tests."""
+    return (await _production_promotion_assessment(session, profile))["conflicts"]
 
 
 def _parsed_optional_datetime(value: Any) -> datetime | None:
@@ -518,7 +611,8 @@ async def preview_whatsapp_routing_rule_release(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     profile = snapshot.get("profile") or {}
-    conflicts = await _production_promotion_conflicts(session, profile)
+    assessment = await _production_promotion_assessment(session, profile)
+    conflicts = assessment["conflicts"]
     if profile.get("phone_e164") != rule.phone_e164:
         conflicts.append(
             {
@@ -554,6 +648,7 @@ async def preview_whatsapp_routing_rule_release(
             "source_ready": bool(snapshot.get("ready")),
             "checks": snapshot.get("checks") or [],
             "generated_at": snapshot.get("generated_at"),
+            "warnings": assessment["warnings"],
         }
         promotion.conflicts_json = conflicts
         promotion.last_error = None
@@ -623,6 +718,13 @@ async def release_whatsapp_routing_rule(
         promotion.conflicts_json = conflicts
         await session.commit()
         raise HTTPException(status_code=409, detail="Production conflicts changed. Preview again.")
+
+    required_schema_releases = {
+        str(offering.get("catalog_product_id") or ""): str(
+            offering.get("schema_release_sha256") or ""
+        )
+        for offering in profile.get("offerings") or []
+    }
 
     user_data = profile.get("user") or {}
     supplier_data = profile.get("supplier") or {}
@@ -706,6 +808,7 @@ async def release_whatsapp_routing_rule(
                 }
                 for offering in profile.get("offerings") or []
             ],
+            required_schema_releases=required_schema_releases,
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=f"Staging profile cannot be copied: {exc}") from exc

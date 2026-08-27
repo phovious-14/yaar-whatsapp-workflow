@@ -10,7 +10,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.models.product_spec import ProductSpecification, SupplierProductOffering
 from app.models.user import Supplier
 from app.services.fastener_catalog import FASTENER_PRODUCTS_BY_ID, product_names_from_ids
-from app.services.product_specifications import get_template
+from app.services.product_specifications import get_template, schema_release_sha256
 
 
 MAX_CAPABILITY_VALUES = 100
@@ -144,6 +144,8 @@ async def replace_supplier_offerings(
     session: AsyncSession,
     supplier: Supplier,
     items: list[dict[str, Any]],
+    *,
+    required_schema_releases: dict[str, str] | None = None,
 ) -> list[SupplierProductOffering]:
     product_ids = [str(item.get("catalog_product_id") or "") for item in items]
     if any(not product_id for product_id in product_ids):
@@ -161,6 +163,14 @@ async def replace_supplier_offerings(
         row = rows_by_product[item["catalog_product_id"]]
         template = templates.get(row.product_key)
         if template:
+            current_schema_sha256 = schema_release_sha256(template)
+            required_schema_sha256 = (required_schema_releases or {}).get(
+                row.catalog_product_id
+            )
+            if required_schema_sha256 and required_schema_sha256 != current_schema_sha256:
+                raise ValueError(
+                    f"Production schema is not the tested release for {row.product_name}"
+                )
             allowed_fields = {
                 field.key
                 for field in template.fields
@@ -171,6 +181,7 @@ async def replace_supplier_offerings(
                 allowed_fields,
                 row.capabilities_json,
             )
+            row.schema_release_sha256 = current_schema_sha256
         row.notes = str(item.get("notes") or "").strip()[:2000] or None
         row.is_active = bool(item.get("is_active", True))
         flag_modified(row, "capabilities_json")
@@ -235,6 +246,12 @@ async def supplier_offering_details(
                 "product_key": row.product_key,
                 "product_specification_id": row.product_specification_id,
                 "schema_version": row.schema_version or (template.schema_version if template else None),
+                "schema_release_sha256": row.schema_release_sha256,
+                "schema_ready": bool(
+                    template
+                    and row.schema_release_sha256
+                    and row.schema_release_sha256 == schema_release_sha256(template)
+                ),
                 "schema_status": specification.status if specification else "missing",
                 "capabilities": row.capabilities_json or {},
                 "is_active": row.is_active,
@@ -281,6 +298,7 @@ async def matching_offerings_for_suppliers(
                 "product_name": row.product_name,
                 "capabilities": row.capabilities_json or {},
                 "schema_version": row.schema_version,
+                "schema_release_sha256": row.schema_release_sha256,
             }
         )
     return dict(grouped)
