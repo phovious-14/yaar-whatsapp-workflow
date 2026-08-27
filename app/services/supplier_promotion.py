@@ -11,19 +11,20 @@ import structlog
 from fastapi.concurrency import run_in_threadpool
 from google.auth.transport.requests import Request
 from google.oauth2.id_token import fetch_id_token
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.phone import phone_lookup_values
 from app.models.inquiry import Inquiry
-from app.models.message_log import MessageLog
+from app.models.message_log import MessageDirection, MessageLog
 from app.models.outbox import OutboundMessageOutbox, OutboxStatus
 from app.models.product_spec import SupplierProductOffering
 from app.models.supplier_delivery import InquirySupplierRoute
 from app.models.supplier_place import SupplierPlace
 from app.models.user import Supplier, User, UserRole
 from app.services.inquiry_policy import TERMINAL_INQUIRY_STATUSES
+from app.services.product_specifications import get_template, schema_release_sha256
 from app.services.supplier_places import primary_supplier_place, supplier_place_dict
 
 
@@ -84,6 +85,16 @@ async def build_staging_supplier_snapshot(
             )
         ).scalars()
     )
+    schema_snapshots: dict[tuple[str, int | None], dict[str, Any] | None] = {}
+    for offering in offerings:
+        schema_key = (offering.product_key, offering.schema_version)
+        if schema_key not in schema_snapshots:
+            template = await get_template(
+                session,
+                offering.product_key,
+                offering.schema_version,
+            )
+            schema_snapshots[schema_key] = template.snapshot() if template else None
     active_work = int(
         (
             await session.execute(
@@ -110,14 +121,21 @@ async def build_staging_supplier_snapshot(
         ).scalar_one()
         or 0
     )
-    pending_messages = int(
+    failed_inbound_messages = int(
         (
             await session.execute(
                 select(func.count(MessageLog.id)).where(
                     MessageLog.phone.in_(
                         phone_lookup_values(phone_e164, settings.default_country_code)
                     ),
+                    MessageLog.direction == MessageDirection.inbound,
+                    or_(
+                        MessageLog.source_environment == "staging",
+                        MessageLog.source_environment.is_(None),
+                    ),
                     MessageLog.processed.is_(False),
+                    MessageLog.error_message.is_not(None),
+                    MessageLog.created_at >= supplier.created_at,
                 )
             )
         ).scalar_one()
@@ -138,7 +156,12 @@ async def build_staging_supplier_snapshot(
         _check("catalog", "Catalog is configured", bool(offerings), "Select at least one active product offering"),
         _check("active_work", "No active staging work", active_work == 0, f"{active_work} active routed request(s) remain"),
         _check("pending_outbox", "No pending outbound messages", pending_outbox == 0, f"{pending_outbox} outbound message(s) remain"),
-        _check("pending_messages", "No unprocessed inbound messages", pending_messages == 0, f"{pending_messages} inbound message(s) remain"),
+        _check(
+            "failed_messages",
+            "No unresolved inbound failures",
+            failed_inbound_messages == 0,
+            f"{failed_inbound_messages} failed inbound message(s) need review",
+        ),
     ]
     profile = {
         "source_supplier_id": supplier.id,
@@ -173,6 +196,14 @@ async def build_staging_supplier_snapshot(
                 "product_key": row.product_key,
                 "product_name": row.product_name,
                 "schema_version": row.schema_version,
+                "schema_snapshot": schema_snapshots.get((row.product_key, row.schema_version)),
+                "schema_release_sha256": (
+                    schema_release_sha256(
+                        schema_snapshots[(row.product_key, row.schema_version)]
+                    )
+                    if schema_snapshots.get((row.product_key, row.schema_version))
+                    else None
+                ),
                 "capabilities": row.capabilities_json or {},
                 "is_active": row.is_active,
                 "notes": row.notes,

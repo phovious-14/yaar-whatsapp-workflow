@@ -88,6 +88,31 @@ class ProductSpecificationResource(UUIDMixin, TimestampMixin, Base):
     uploaded_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
 
 
+class ProductSchemaRelease(UUIDMixin, TimestampMixin, Base):
+    __tablename__ = "product_schema_releases"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_environment",
+            "product_key",
+            "source_schema_sha256",
+            name="uq_product_schema_release_source",
+        ),
+    )
+
+    source_environment: Mapped[str] = mapped_column(String(24), default="staging")
+    product_key: Mapped[str] = mapped_column(String(120), index=True)
+    source_version: Mapped[int] = mapped_column(Integer)
+    source_schema_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    source_snapshot_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    production_specification_id: Mapped[str] = mapped_column(
+        ForeignKey("product_specifications.id", ondelete="RESTRICT"), index=True
+    )
+    production_version: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(24), default="applied", index=True)
+    released_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    released_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class SupplierProductOffering(UUIDMixin, TimestampMixin, Base):
     __tablename__ = "supplier_product_offerings"
     __table_args__ = (
@@ -104,6 +129,7 @@ class SupplierProductOffering(UUIDMixin, TimestampMixin, Base):
     product_key: Mapped[str] = mapped_column(String(120), index=True)
     product_name: Mapped[str] = mapped_column(String(180))
     schema_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    schema_release_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     capabilities_json: Mapped[dict] = mapped_column(JSONB, default=dict)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)

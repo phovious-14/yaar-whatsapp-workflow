@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -10,6 +11,7 @@ from app.core.database import get_session
 from app.core.gcp_auth import (
     verify_production_promotion_oidc_token,
     verify_staging_directory_oidc_token,
+    verify_staging_runtime_oidc_token,
 )
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.services.supplier_promotion import (
@@ -24,6 +26,13 @@ router = APIRouter()
 class CompleteSupplierPromotionPayload(BaseModel):
     production_supplier_id: str
     promotion_id: str
+
+
+class ProductSchemaReleasePayload(BaseModel):
+    source_environment: str
+    source_version: int
+    source_schema_sha256: str
+    schema_snapshot: dict[str, Any]
 
 
 @router.get(
@@ -102,3 +111,53 @@ async def complete_supplier_promotion(
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post(
+    "/product-schema-releases/preview",
+    dependencies=[Depends(verify_staging_runtime_oidc_token)],
+)
+async def preview_product_schema_release(
+    data: ProductSchemaReleasePayload,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    if settings.app_env not in {"local", "production"}:
+        raise HTTPException(status_code=404, detail="Schema releases are applied in production only")
+    from app.services.product_schema_releases import assess_production_schema_release
+
+    try:
+        return await assess_production_schema_release(session, data.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post(
+    "/product-schema-releases/apply",
+    dependencies=[Depends(verify_staging_runtime_oidc_token)],
+)
+async def apply_product_schema_release(
+    data: ProductSchemaReleasePayload,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    if settings.app_env not in {"local", "production"}:
+        raise HTTPException(status_code=404, detail="Schema releases are applied in production only")
+    from app.services.product_schema_releases import apply_production_schema_release
+
+    try:
+        release, assessment = await apply_production_schema_release(
+            session,
+            data.model_dump(),
+            released_by="staging-admin",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return {
+        "status": "already_released" if assessment["state"] == "current" else "released",
+        "release_id": release.id,
+        "product_key": release.product_key,
+        "source_version": release.source_version,
+        "source_schema_sha256": release.source_schema_sha256,
+        "production_version": release.production_version,
+        "assessment": assessment,
+    }

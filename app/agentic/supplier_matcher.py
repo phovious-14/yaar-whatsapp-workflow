@@ -22,6 +22,7 @@ class SupplierOfferingCandidate(BaseModel):
     product_name: str
     capabilities: dict[str, list[str]] = Field(default_factory=dict)
     schema_version: int | None = None
+    schema_release_sha256: str | None = None
 
 
 class SupplierCandidate(BaseModel):

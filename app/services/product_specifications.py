@@ -30,6 +30,37 @@ ALLOWED_CONDITION_OPERATORS = {"equals", "not_equals", "in", "not_in", "present"
 MAX_RESOURCE_BYTES = 5 * 1024 * 1024
 
 
+def canonical_schema_snapshot(value: ProductTemplate | dict[str, Any]) -> dict[str, Any]:
+    """Return the environment-independent payload used as a release identity."""
+    template = value if isinstance(value, ProductTemplate) else ProductTemplate.from_snapshot(value)
+    if not template or template.category_key != "fasteners":
+        raise ValueError("Product schema snapshot is missing or invalid")
+    fields = validate_schema([field.model_dump(mode="json") for field in template.fields])
+    return {
+        "category_key": template.category_key,
+        "product_key": template.product_key,
+        "label": template.label,
+        "aliases": list(template.aliases),
+        "required_fields": [
+            field["key"]
+            for field in fields
+            if field["is_active"] and field["requirement_level"] in {"required", "conditional"}
+        ],
+        "optional_fields": [
+            field["key"]
+            for field in fields
+            if field["is_active"] and field["requirement_level"] == "optional"
+        ],
+        "fields": fields,
+    }
+
+
+def schema_release_sha256(value: ProductTemplate | dict[str, Any]) -> str:
+    payload = canonical_schema_snapshot(value)
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def normalize_field(raw: dict[str, Any], order: int) -> dict[str, Any]:
     key = str(raw.get("key") or raw.get("field_key") or "").strip().lower().replace(" ", "_")
     if not FIELD_KEY_PATTERN.fullmatch(key):

@@ -87,6 +87,7 @@ async def test_matching_offerings_keep_catalog_products_separate() -> None:
             "product_name": "Hex bolts",
             "capabilities": {"diameter": ["M6"]},
             "schema_version": 2,
+            "schema_release_sha256": None,
         },
         {
             "catalog_product_id": "carriage-bolts",
@@ -94,6 +95,7 @@ async def test_matching_offerings_keep_catalog_products_separate() -> None:
             "product_name": "Carriage bolts",
             "capabilities": {"diameter": ["M8"]},
             "schema_version": 2,
+            "schema_release_sha256": None,
         },
     ]
 

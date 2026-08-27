@@ -230,3 +230,22 @@ async def test_referenced_product_cannot_be_permanently_deleted(monkeypatch) -> 
     with pytest.raises(ValueError, match="can only remain archived"):
         await product_specifications.delete_unused_specification(session, spec.id)
     session.delete.assert_not_awaited()
+
+
+def test_schema_release_checksum_ignores_environment_local_version() -> None:
+    template = ProductTemplate(
+        category_key="fasteners",
+        product_key="washers",
+        label="Washers",
+        required_fields=["size", "quantity"],
+        fields=[
+            SpecField(key="size", label="Size", question="What size?"),
+            SpecField(key="quantity", label="Quantity", question="How many?", input_type="number"),
+        ],
+    )
+    staging = template.model_copy(update={"schema_version": 7, "schema_status": "published"})
+    production = template.model_copy(update={"schema_version": 3, "schema_status": "published"})
+
+    assert product_specifications.schema_release_sha256(staging) == (
+        product_specifications.schema_release_sha256(production)
+    )

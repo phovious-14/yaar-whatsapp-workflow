@@ -57,11 +57,11 @@ async def verify_gcp_oidc_token(
         raise HTTPException(status_code=403, detail="Invalid GCP OIDC Token")
 
 
-async def verify_staging_directory_oidc_token(
+async def verify_staging_runtime_oidc_token(
     request: Request,
     authorization: str | None = Header(None),
 ) -> None:
-    """Allow only the staging runtime to read production tester identities."""
+    """Allow only the configured staging runtime to call production internals."""
     if settings.app_env == "local":
         return
     if settings.app_env != "production":
@@ -92,6 +92,10 @@ async def verify_staging_directory_oidc_token(
     except Exception as exc:
         logger.warning("staging_directory_oidc_verification_failed", error=str(exc))
         raise HTTPException(status_code=403, detail="Invalid staging directory token") from exc
+
+
+# Compatibility name for the existing tester-directory endpoint.
+verify_staging_directory_oidc_token = verify_staging_runtime_oidc_token
 
 
 async def verify_production_promotion_oidc_token(

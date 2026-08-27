@@ -8,6 +8,7 @@ from app.models.product_spec import (
     ProductSpecificationField,
     ProductSpecificationResource,
     ProductSpecificationVersion,
+    ProductSchemaRelease,
     SupplierProductOffering,
 )
 from app.models.quote import Quote
@@ -45,6 +46,7 @@ __all__ = [
     "ProductSpecificationField",
     "ProductSpecificationResource",
     "ProductSpecificationVersion",
+    "ProductSchemaRelease",
     "SupplierProductOffering",
     "Quote",
     "Supplier",

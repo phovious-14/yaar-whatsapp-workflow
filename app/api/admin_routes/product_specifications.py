@@ -36,6 +36,10 @@ class PreviewSpecificationPayload(BaseModel):
     answers: dict[str, Any] = Field(default_factory=dict)
 
 
+class PushSpecificationToProductionPayload(BaseModel):
+    confirm_tested: bool = False
+
+
 @router.get("/admin/api/product-specifications/import-template")
 async def download_product_specification_import_template(
     authenticated: bool = Depends(check_admin_auth),
@@ -353,6 +357,76 @@ async def publish_product_specification(
     )
     await session.commit()
     return {"status": "success", "template": template.model_dump(mode="json")}
+
+
+@router.post("/admin/api/product-specifications/{spec_id}/production/preview")
+async def preview_product_specification_production_release(
+    spec_id: str,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.models.product_spec import ProductSpecification
+    from app.services.product_schema_releases import (
+        ProductSchemaReleaseUnavailable,
+        preview_schema_release_in_production,
+    )
+    from app.services.product_specifications import get_template
+
+    spec = await session.get(ProductSpecification, spec_id)
+    if not spec or not spec.published_version or spec.status == "archived":
+        raise HTTPException(status_code=409, detail="Publish this schema in staging before release")
+    template = await get_template(session, spec.product_key, spec.published_version)
+    if not template:
+        raise HTTPException(status_code=404, detail="Published staging schema was not found")
+    try:
+        return await preview_schema_release_in_production(template)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ProductSchemaReleaseUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/admin/api/product-specifications/{spec_id}/production/push")
+async def push_product_specification_to_production(
+    spec_id: str,
+    data: PushSpecificationToProductionPayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.models.product_spec import ProductSpecification
+    from app.services.product_schema_releases import (
+        ProductSchemaReleaseUnavailable,
+        push_schema_release_to_production,
+    )
+    from app.services.product_specifications import get_template
+
+    if not data.confirm_tested:
+        raise HTTPException(status_code=422, detail="Confirm that mobile and WhatsApp flow tests passed")
+    spec = await session.get(ProductSpecification, spec_id)
+    if not spec or not spec.published_version or spec.status == "archived":
+        raise HTTPException(status_code=409, detail="Publish this schema in staging before release")
+    template = await get_template(session, spec.product_key, spec.published_version)
+    if not template:
+        raise HTTPException(status_code=404, detail="Published staging schema was not found")
+    try:
+        result = await push_schema_release_to_production(template)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ProductSchemaReleaseUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    _audit_admin(
+        session,
+        "product_schema_pushed_to_production",
+        "product_specification",
+        spec.id,
+        {
+            "staging_version": template.schema_version,
+            "production_version": result.get("production_version"),
+            "schema_sha256": result.get("source_schema_sha256"),
+        },
+    )
+    await session.commit()
+    return result
 
 
 @router.post("/admin/api/product-specifications/{spec_id}/archive")

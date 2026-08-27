@@ -62,7 +62,7 @@ async def _message_already_processed(session: AsyncSession, message: dict) -> bo
 
 
 async def _log_inbound_message(session: AsyncSession, message: dict) -> None:
-    """Persist inbound message for audit trail."""
+    """Persist a successfully processed inbound message for audit trail."""
     session.add(
         MessageLog(
             direction=MessageDirection.inbound,
@@ -73,6 +73,7 @@ async def _log_inbound_message(session: AsyncSession, message: dict) -> None:
             message_type=message.get("message_type") or "unknown",
             body_text=message.get("body_text"),
             payload_json=message.get("raw") or {},
+            processed=True,
         )
     )
 

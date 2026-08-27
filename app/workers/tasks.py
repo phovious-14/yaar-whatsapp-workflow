@@ -423,9 +423,11 @@ async def _log_inbound_message(session, message: dict) -> None:
             provider_message_id=message.get("provider_message_id"),
             provider_status=MessageProviderStatus.received,
             from_phone=normalize_phone(message.get("from_phone"), settings.default_country_code),
+            source_environment=message.get("routing_environment") or settings.app_env,
             message_type=message.get("message_type") or "unknown",
             body_text=message.get("body_text"),
             payload_json=message.get("raw") or {},
+            processed=True,
         )
     )
 
