@@ -628,13 +628,18 @@ sequenceDiagram
     Prod->>DB: Compare fields and supplier impact
     Prod-->>Admin: Diff, blockers, and warnings
     Admin->>Stage: Confirm mobile + WhatsApp tests passed
-    Stage->>Prod: Push exact schema release
-    Prod->>DB: Publish immutable production version + release audit
+    Stage->>Prod: Create exact production candidate
+    Prod->>DB: Store candidate snapshot + release audit
+    Admin->>Stage: Activate candidate after impact review
+    Stage->>Prod: Activate exact schema release
+    Prod->>DB: Publish immutable live production version
 ```
 
 The checksum is derived from the semantic schema, excluding local version numbers
 and statuses. Production never accepts a tampered snapshot, silently overwrites an
 unpublished production draft, or receives schema changes through supplier release.
+Production candidate schemas are inert until activation; mobile, WhatsApp, and
+matching continue using the current live schema until that activation step.
 
 After the schema release:
 
@@ -662,12 +667,13 @@ There is no seven-day transition period. Release is immediate after confirmation
 If staging cleanup fails, production remains active and the promotion becomes
 `cleanup_pending`; admin can retry cleanup without copying the supplier again.
 
-Schema drift blocks only the affected supplier product. Admin must return to Product
-Specs, push the tested staging schema, and preview the supplier again. Supplier
-capabilities are validated only against that exact schema; no staging/production
-field union or legacy-field merge occurs. Successful historical WhatsApp messages
-do not block release; only unresolved failed inbound messages created during the
-supplier's current staging lifecycle do.
+Schema drift blocks only the affected supplier product. Admin can create the
+production candidate from the supplier release dialog or Product Specs, activate
+that candidate after impact review, and preview the supplier again. Supplier
+capabilities are validated only against the activated live checksum; no
+staging/production field union or legacy-field merge occurs. Successful historical
+WhatsApp messages do not block release; only unresolved failed inbound messages
+created during the supplier's current staging lifecycle do.
 
 An expired test-number rule does not automatically create a production supplier.
 
@@ -1002,7 +1008,8 @@ Do not duplicate literal environment values in feature code. Use
 - `POST /admin/api/product-specifications/{id}/preview`
 - `POST /admin/api/product-specifications/{id}/publish`
 - `POST /admin/api/product-specifications/{id}/production/preview`
-- `POST /admin/api/product-specifications/{id}/production/push`
+- `POST /admin/api/product-specifications/{id}/production/push` creates a production candidate
+- `POST /admin/api/product-specifications/{id}/production/activate` activates the candidate as live
 - `POST /admin/api/product-specifications/{id}/archive`
 - `POST /admin/api/product-specifications/{id}/restore`
 - `DELETE /admin/api/product-specifications/{id}`
@@ -1015,6 +1022,8 @@ Do not duplicate literal environment values in feature code. Use
 - `PATCH /admin/api/settings/whatsapp-routing/numbers/{id}`
 - `DELETE /admin/api/settings/whatsapp-routing/numbers/{id}`
 - `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/preview`
+- `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/schemas`
+- `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/schemas/activate`
 - `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/confirm`
 - `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/cleanup`
 - `POST /admin/api/settings/whatsapp-routing/check`
@@ -1022,7 +1031,8 @@ Do not duplicate literal environment values in feature code. Use
 Cross-environment schema delivery uses OIDC-protected internal endpoints:
 
 - `POST /api/v1/internal/product-schema-releases/preview`
-- `POST /api/v1/internal/product-schema-releases/apply`
+- `POST /api/v1/internal/product-schema-releases/apply` stores a production candidate
+- `POST /api/v1/internal/product-schema-releases/activate` publishes the candidate live
 
 ### Admin credits and email
 

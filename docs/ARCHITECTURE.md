@@ -93,14 +93,16 @@ number to production immediately, and requests staging cleanup.
 
 Product schemas and supplier capabilities have separate release contracts. Admin
 publishes and tests a schema in staging, previews its production diff, and explicitly
-pushes the checksummed schema to production. The checksum excludes environment-local
-version numbers, so semantically identical staging and production schemas compare
-equal even when their local version counters differ.
+pushes the checksummed schema to production as a candidate. Candidate schemas do
+not serve live traffic until an admin activates them. The checksum excludes
+environment-local version numbers, so semantically identical staging and
+production schemas compare equal even when their local version counters differ.
 
 Each staged supplier offering records the checksum of the schema used to configure
 its capabilities. Supplier promotion never creates, merges, or overwrites a product
-schema. Production must already have the exact checksum; otherwise that supplier
-product blocks release with an instruction to push the staging schema first.
+schema. Production live schema must already have the exact checksum; otherwise that
+supplier product blocks release with an instruction to create or activate the
+candidate schema first.
 
 Inbound audit rows are marked processed after the workflow transaction succeeds.
 Release readiness considers unresolved failed inbound rows from the supplier's

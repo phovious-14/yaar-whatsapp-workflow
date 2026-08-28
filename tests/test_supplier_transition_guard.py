@@ -14,6 +14,7 @@ from app.api.routes.admin import (
     release_whatsapp_routing_rule,
 )
 from app.api.routes.internal import list_whatsapp_testers
+from app.models.product_spec import ProductSchemaRelease
 from app.models.user import Supplier, User, UserRole
 from app.models.supplier_promotion import SupplierPromotion
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
@@ -271,7 +272,7 @@ async def test_promotion_blocks_until_staging_schema_is_pushed_to_production() -
         assessment = await _production_promotion_assessment(session, profile)
 
     assert assessment["conflicts"][0]["key"] == "production_schema:hex-bolts"
-    assert "Push the tested Hex bolts schema" in assessment["conflicts"][0]["message"]
+    assert "Create the production candidate for Hex bolts" in assessment["conflicts"][0]["message"]
 
 
 @pytest.mark.asyncio
@@ -314,6 +315,9 @@ async def test_promotion_requires_exact_schema_and_rejects_unknown_capability() 
         assessment = await _production_promotion_assessment(session, profile)
 
     assert assessment["conflicts"][0]["key"] == "schema_drift:hex-bolts"
+    assert source_snapshot["schema_version"]
+    assert "{source_sha256" not in assessment["conflicts"][0]["message"]
+    assert schema_release_sha256(source_snapshot)[:12] in assessment["conflicts"][0]["message"]
 
     production_template = ProductTemplate.from_snapshot(source_snapshot)
     assert production_template is not None
@@ -325,3 +329,113 @@ async def test_promotion_requires_exact_schema_and_rejects_unknown_capability() 
         assessment = await _production_promotion_assessment(session, profile)
 
     assert assessment["conflicts"][0]["key"] == "capabilities:hex-bolts"
+
+
+@pytest.mark.asyncio
+async def test_promotion_blocks_until_candidate_schema_is_activated() -> None:
+    from app.api.admin_routes.whatsapp_routing import _production_promotion_assessment
+
+    production_template = ProductTemplate(
+        category_key="fasteners",
+        product_key="bolts",
+        label="Bolts",
+        required_fields=["diameter", "quantity"],
+        fields=[
+            SpecField(key="diameter", label="Diameter", question="Diameter?"),
+            SpecField(key="quantity", label="Quantity", question="Quantity?"),
+        ],
+    )
+    source_snapshot = _schema_snapshot("diameter", "head_type", "quantity")
+    candidate = ProductSchemaRelease(
+        source_environment="staging",
+        product_key="bolts",
+        source_version=3,
+        source_schema_sha256=schema_release_sha256(source_snapshot),
+        source_snapshot_json=source_snapshot,
+        status="candidate",
+    )
+    user_result = MagicMock()
+    user_result.scalar_one_or_none.return_value = None
+    release_result = MagicMock()
+    release_result.scalar_one_or_none.return_value = candidate
+    session = AsyncMock()
+    session.execute.side_effect = [user_result, release_result]
+    profile = {
+        "phone_e164": "919876543210",
+        "source_supplier_id": "source-1",
+        "supplier": {"metadata": {}},
+        "offerings": [
+            {
+                "catalog_product_id": "hex-bolts",
+                "product_key": "bolts",
+                "schema_snapshot": source_snapshot,
+                "schema_release_sha256": schema_release_sha256(source_snapshot),
+                "capabilities": {"diameter": ["M8"], "head_type": ["Hex Head"]},
+            }
+        ],
+    }
+
+    with patch(
+        "app.api.admin_routes.whatsapp_routing.get_template",
+        AsyncMock(return_value=production_template),
+    ):
+        assessment = await _production_promotion_assessment(session, profile)
+
+    assert assessment["conflicts"][0]["key"] == "production_candidate_activation:hex-bolts"
+    assert "Activate the Hex bolts production candidate" in assessment["conflicts"][0]["message"]
+
+
+def test_supplier_release_schema_payloads_are_deduplicated_by_spec_family() -> None:
+    from app.api.admin_routes.whatsapp_routing import _schema_release_payloads_from_profile
+
+    snapshot = _schema_snapshot("diameter", "head_type", "quantity")
+    profile = {
+        "offerings": [
+            {
+                "catalog_product_id": "hex-bolts",
+                "product_key": "bolts",
+                "schema_snapshot": snapshot,
+                "schema_release_sha256": schema_release_sha256(snapshot),
+            },
+            {
+                "catalog_product_id": "carriage-bolts",
+                "product_key": "bolts",
+                "schema_snapshot": snapshot,
+                "schema_release_sha256": schema_release_sha256(snapshot),
+            },
+        ],
+    }
+
+    payloads, errors = _schema_release_payloads_from_profile(profile)
+
+    assert errors == []
+    assert len(payloads) == 1
+    assert payloads[0]["schema_snapshot"]["product_key"] == "bolts"
+    assert payloads[0]["source_schema_sha256"] == schema_release_sha256(snapshot)
+
+
+def test_supplier_release_schema_payloads_reject_conflicting_family_snapshots() -> None:
+    from app.api.admin_routes.whatsapp_routing import _schema_release_payloads_from_profile
+
+    first_snapshot = _schema_snapshot("diameter", "head_type", "quantity")
+    second_snapshot = _schema_snapshot("diameter", "length", "quantity")
+    profile = {
+        "offerings": [
+            {
+                "catalog_product_id": "hex-bolts",
+                "product_key": "bolts",
+                "schema_snapshot": first_snapshot,
+                "schema_release_sha256": schema_release_sha256(first_snapshot),
+            },
+            {
+                "catalog_product_id": "carriage-bolts",
+                "product_key": "bolts",
+                "schema_snapshot": second_snapshot,
+                "schema_release_sha256": schema_release_sha256(second_snapshot),
+            },
+        ],
+    }
+
+    _payloads, errors = _schema_release_payloads_from_profile(profile)
+
+    assert errors[0]["key"] == "source_schema_conflict:bolts"

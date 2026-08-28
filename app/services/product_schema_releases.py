@@ -73,6 +73,15 @@ async def assess_production_schema_release(
     production_sha = (
         schema_release_sha256(production_template) if production_template else None
     )
+    existing_release = (
+        await session.execute(
+            select(ProductSchemaRelease).where(
+                ProductSchemaRelease.source_environment == "staging",
+                ProductSchemaRelease.product_key == template.product_key,
+                ProductSchemaRelease.source_schema_sha256 == source_sha,
+            )
+        )
+    ).scalar_one_or_none()
     source_fields = _field_map(source_canonical)
     production_fields = _field_map(production_canonical)
     added = sorted(set(source_fields) - set(production_fields))
@@ -142,6 +151,8 @@ async def assess_production_schema_release(
     return {
         "ready": not blockers,
         "state": state,
+        "candidate_status": existing_release.status if existing_release else None,
+        "candidate_id": existing_release.id if existing_release else None,
         "product_key": template.product_key,
         "product_name": template.label,
         "source_version": source_version,
@@ -183,11 +194,82 @@ async def apply_production_schema_release(
         )
     ).scalar_one_or_none()
     if existing_release and assessment["state"] == "current":
+        existing_release.status = "activated"
+        assessment["candidate_status"] = "activated"
+        assessment["candidate_id"] = existing_release.id
+        assessment["production_version"] = existing_release.production_version
+        assessment["production_schema_sha256"] = source_sha
         return existing_release, assessment
 
     template = ProductTemplate.from_snapshot(payload.get("schema_snapshot"))
     if not template:
         raise ValueError("Product schema snapshot is missing or invalid")
+
+    release = existing_release or ProductSchemaRelease(
+        source_environment="staging",
+        product_key=assessment["product_key"],
+        source_schema_sha256=source_sha,
+    )
+    release.source_version = assessment["source_version"]
+    release.source_snapshot_json = payload["schema_snapshot"]
+    if assessment["state"] == "current":
+        production_template = await get_template(session, assessment["product_key"])
+        spec = (
+            await session.execute(
+                select(ProductSpecification).where(
+                    ProductSpecification.product_key == assessment["product_key"]
+                )
+            )
+        ).scalar_one()
+        release.production_specification_id = spec.id
+        release.production_version = production_template.schema_version if production_template else None
+        release.status = "activated"
+        release.activated_by = released_by
+        release.activated_at = datetime.now(UTC)
+    else:
+        release.status = "candidate"
+        release.activated_by = None
+        release.activated_at = None
+    release.released_by = released_by
+    release.released_at = datetime.now(UTC)
+    if not existing_release:
+        session.add(release)
+    await session.flush()
+    assessment["candidate_status"] = release.status
+    assessment["candidate_id"] = release.id
+    assessment["production_version"] = release.production_version
+    if release.status == "activated":
+        assessment["state"] = "current"
+        assessment["production_schema_sha256"] = source_sha
+    return release, assessment
+
+
+async def activate_production_schema_release(
+    session: AsyncSession,
+    payload: dict[str, Any],
+    *,
+    activated_by: str,
+) -> tuple[ProductSchemaRelease, dict[str, Any]]:
+    assessment = await assess_production_schema_release(session, payload)
+    if assessment["blockers"]:
+        raise ValueError(assessment["blockers"][0]["message"])
+    source_sha = assessment["source_schema_sha256"]
+    release = (
+        await session.execute(
+            select(ProductSchemaRelease).where(
+                ProductSchemaRelease.source_environment == "staging",
+                ProductSchemaRelease.product_key == assessment["product_key"],
+                ProductSchemaRelease.source_schema_sha256 == source_sha,
+            )
+        )
+    ).scalar_one_or_none()
+    if not release:
+        raise ValueError("Create the production candidate before activating this schema")
+
+    template = ProductTemplate.from_snapshot(payload.get("schema_snapshot"))
+    if not template:
+        raise ValueError("Product schema snapshot is missing or invalid")
+
     if assessment["state"] != "current":
         canonical = canonical_schema_snapshot(template)
         spec, _version = await save_draft(
@@ -198,14 +280,14 @@ async def apply_production_schema_release(
             aliases=canonical["aliases"],
             fields=canonical["fields"],
             source_summary=(
-                f"Released from staging schema v{assessment['source_version']} "
+                f"Activated from staging schema v{assessment['source_version']} "
                 f"({source_sha[:12]})."
             ),
         )
         production_template = await publish_draft(
             session,
             spec.id,
-            published_by=released_by,
+            published_by=activated_by,
         )
     else:
         production_template = await get_template(session, assessment["product_key"])
@@ -217,23 +299,21 @@ async def apply_production_schema_release(
             )
         ).scalar_one()
     if not production_template:
-        raise ValueError("Production schema could not be published")
+        raise ValueError("Production schema could not be activated")
 
-    release = existing_release or ProductSchemaRelease(
-        source_environment="staging",
-        product_key=assessment["product_key"],
-        source_schema_sha256=source_sha,
-    )
     release.source_version = assessment["source_version"]
     release.source_snapshot_json = payload["schema_snapshot"]
     release.production_specification_id = spec.id
     release.production_version = production_template.schema_version
-    release.status = "applied"
-    release.released_by = released_by
-    release.released_at = datetime.now(UTC)
-    if not existing_release:
-        session.add(release)
+    release.status = "activated"
+    release.activated_by = activated_by
+    release.activated_at = datetime.now(UTC)
     await session.flush()
+    assessment["state"] = "current"
+    assessment["candidate_status"] = "activated"
+    assessment["candidate_id"] = release.id
+    assessment["production_version"] = release.production_version
+    assessment["production_schema_sha256"] = source_sha
     return release, assessment
 
 
@@ -272,3 +352,7 @@ async def preview_schema_release_in_production(template: ProductTemplate) -> dic
 
 async def push_schema_release_to_production(template: ProductTemplate) -> dict[str, Any]:
     return await _production_request("apply", build_schema_release_payload(template))
+
+
+async def activate_schema_release_in_production(template: ProductTemplate) -> dict[str, Any]:
+    return await _production_request("activate", build_schema_release_payload(template))

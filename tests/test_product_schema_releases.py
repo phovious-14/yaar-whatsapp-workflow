@@ -42,7 +42,7 @@ async def test_release_preview_treats_same_semantic_schema_as_current(monkeypatc
     staging = _template(version=8)
     production = _template(version=3)
     session = AsyncMock()
-    session.execute.side_effect = [_result(scalar=None), _result(scalars=[])]
+    session.execute.side_effect = [_result(scalar=None), _result(scalar=None), _result(scalars=[])]
     monkeypatch.setattr(
         product_schema_releases,
         "get_template",
@@ -83,7 +83,7 @@ async def test_release_preview_reports_schema_diff_and_supplier_impact(monkeypat
         is_active=True,
     )
     session = AsyncMock()
-    session.execute.side_effect = [_result(scalar=spec), _result(scalars=[offering])]
+    session.execute.side_effect = [_result(scalar=None), _result(scalar=spec), _result(scalars=[offering])]
     monkeypatch.setattr(
         product_schema_releases,
         "get_template",
@@ -113,7 +113,7 @@ async def test_release_preview_blocks_when_production_has_an_unpublished_draft(m
         draft_version=3,
     )
     session = AsyncMock()
-    session.execute.side_effect = [_result(scalar=spec), _result(scalars=[])]
+    session.execute.side_effect = [_result(scalar=None), _result(scalar=spec), _result(scalars=[])]
     monkeypatch.setattr(
         product_schema_releases,
         "get_template",
@@ -147,7 +147,7 @@ def test_release_rejects_tampered_snapshot() -> None:
 
 
 @pytest.mark.asyncio
-async def test_existing_release_is_reapplied_when_production_drifted(monkeypatch) -> None:
+async def test_existing_release_becomes_candidate_when_production_drifted(monkeypatch) -> None:
     staging = _template(version=8, include_finish=True)
     production = _template(version=5, include_finish=True)
     payload = product_schema_releases.build_schema_release_payload(staging)
@@ -165,7 +165,7 @@ async def test_existing_release_is_reapplied_when_production_drifted(monkeypatch
         source_snapshot_json=payload["schema_snapshot"],
         production_specification_id=specification.id,
         production_version=3,
-        status="applied",
+        status="activated",
     )
     assessment = {
         "ready": True,
@@ -188,6 +188,60 @@ async def test_existing_release_is_reapplied_when_production_drifted(monkeypatch
         "assess_production_schema_release",
         AsyncMock(return_value=assessment),
     )
+    release, returned_assessment = await product_schema_releases.apply_production_schema_release(
+        session,
+        payload,
+        released_by="admin",
+    )
+
+    assert release is existing
+    assert release.status == "candidate"
+    assert release.activated_at is None
+    assert returned_assessment["state"] == "changed"
+
+
+@pytest.mark.asyncio
+async def test_candidate_activation_publishes_live_production_schema(monkeypatch) -> None:
+    staging = _template(version=8, include_finish=True)
+    production = _template(version=5, include_finish=True)
+    payload = product_schema_releases.build_schema_release_payload(staging)
+    specification = ProductSpecification(
+        id="11111111-1111-4111-8111-111111111111",
+        category_key="fasteners",
+        product_key="bolts",
+        product_name="Bolts",
+    )
+    candidate = ProductSchemaRelease(
+        source_environment="staging",
+        product_key="bolts",
+        source_version=8,
+        source_schema_sha256=payload["source_schema_sha256"],
+        source_snapshot_json=payload["schema_snapshot"],
+        status="candidate",
+    )
+    assessment = {
+        "ready": True,
+        "state": "changed",
+        "candidate_status": "candidate",
+        "candidate_id": candidate.id,
+        "product_key": "bolts",
+        "product_name": "Bolts",
+        "source_version": 8,
+        "source_schema_sha256": payload["source_schema_sha256"],
+        "production_version": 4,
+        "production_schema_sha256": "different",
+        "changes": {"added_fields": [], "removed_fields": [], "changed_fields": ["finish"]},
+        "supplier_impact": {"active_offerings": 0, "offerings_needing_review": 0},
+        "blockers": [],
+        "warnings": [],
+    }
+    session = AsyncMock()
+    session.execute.return_value = _result(scalar=candidate)
+    monkeypatch.setattr(
+        product_schema_releases,
+        "assess_production_schema_release",
+        AsyncMock(return_value=assessment),
+    )
     monkeypatch.setattr(
         product_schema_releases,
         "save_draft",
@@ -196,13 +250,15 @@ async def test_existing_release_is_reapplied_when_production_drifted(monkeypatch
     publish = AsyncMock(return_value=production)
     monkeypatch.setattr(product_schema_releases, "publish_draft", publish)
 
-    release, returned_assessment = await product_schema_releases.apply_production_schema_release(
+    release, returned_assessment = await product_schema_releases.activate_production_schema_release(
         session,
         payload,
-        released_by="admin",
+        activated_by="admin",
     )
 
     publish.assert_awaited_once()
-    assert release is existing
+    assert release is candidate
+    assert release.status == "activated"
     assert release.production_version == 5
-    assert returned_assessment["state"] == "changed"
+    assert release.activated_by == "admin"
+    assert returned_assessment["state"] == "current"
