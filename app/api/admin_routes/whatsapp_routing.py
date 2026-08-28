@@ -15,6 +15,7 @@ from app.core.database import get_session
 from app.core.phone import PhoneNormalizationError, normalize_phone, phone_lookup_values
 from app.models.supplier_promotion import SupplierPromotion
 from app.models.user import Supplier, User, UserRole
+from app.models.product_spec import ProductSchemaRelease
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.services.fastener_catalog import FASTENER_PRODUCTS_BY_ID
 from app.services.product_specifications import (
@@ -71,6 +72,11 @@ class CheckWhatsAppRoutingPayload(BaseModel):
 class ReleaseWhatsAppRoutingRulePayload(BaseModel):
     promotion_id: str
     confirm_profile_transfer: bool = False
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class ReleaseRequiredProductSchemasPayload(BaseModel):
+    confirm_tested: bool = False
     notes: str | None = Field(default=None, max_length=1000)
 
 
@@ -207,6 +213,63 @@ def _source_template(offering: dict[str, Any]) -> ProductTemplate | None:
     return template
 
 
+def _schema_release_payloads_from_profile(
+    profile: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    from app.services.product_schema_releases import build_schema_release_payload
+
+    payloads_by_product_key: dict[str, dict[str, Any]] = {}
+    errors: list[dict[str, str]] = []
+    for offering in profile.get("offerings") or []:
+        product_id = str(offering.get("catalog_product_id") or "")
+        definition = FASTENER_PRODUCTS_BY_ID.get(product_id)
+        if not definition or definition.get("specification_key") != offering.get("product_key"):
+            errors.append(
+                {
+                    "key": f"catalog:{product_id or 'missing'}",
+                    "message": f"Catalog product {product_id or 'unknown'} is unavailable",
+                }
+            )
+            continue
+        source_template = _source_template(offering)
+        if not source_template:
+            errors.append(
+                {
+                    "key": f"source_schema:{product_id}",
+                    "message": (
+                        f"{definition['name']} was not configured against a valid published "
+                        "staging schema"
+                    ),
+                }
+            )
+            continue
+        source_sha256 = schema_release_sha256(source_template)
+        declared_sha256 = str(offering.get("schema_release_sha256") or "")
+        if declared_sha256 != source_sha256:
+            errors.append(
+                {
+                    "key": f"source_schema_checksum:{product_id}",
+                    "message": f"Re-save {definition['name']} in staging before release",
+                }
+            )
+            continue
+        payload = build_schema_release_payload(source_template)
+        existing = payloads_by_product_key.get(source_template.product_key)
+        if existing and existing["source_schema_sha256"] != payload["source_schema_sha256"]:
+            errors.append(
+                {
+                    "key": f"source_schema_conflict:{source_template.product_key}",
+                    "message": (
+                        f"{definition['name']} uses a different staged schema than another "
+                        "selected product in the same specification family"
+                    ),
+                }
+            )
+            continue
+        payloads_by_product_key[source_template.product_key] = payload
+    return list(payloads_by_product_key.values()), _deduplicate_issues(errors)
+
+
 async def _production_promotion_assessment(
     session: AsyncSession,
     profile: dict[str, Any],
@@ -283,6 +346,15 @@ async def _production_promotion_assessment(
             )
             continue
         source_sha256 = schema_release_sha256(source_template)
+        schema_candidate = (
+            await session.execute(
+                select(ProductSchemaRelease).where(
+                    ProductSchemaRelease.source_environment == "staging",
+                    ProductSchemaRelease.product_key == str(offering.get("product_key") or ""),
+                    ProductSchemaRelease.source_schema_sha256 == source_sha256,
+                )
+            )
+        ).scalar_one_or_none()
         declared_sha256 = str(offering.get("schema_release_sha256") or "")
         if not declared_sha256 or declared_sha256 != source_sha256:
             conflicts.append(
@@ -293,24 +365,46 @@ async def _production_promotion_assessment(
             )
             continue
         if not template:
+            if schema_candidate and schema_candidate.status == "candidate":
+                conflicts.append(
+                    {
+                        "key": f"production_candidate_activation:{product_id}",
+                        "message": (
+                            f"Activate the {definition['name']} production candidate "
+                            f"({source_sha256[:12]}) before releasing this supplier."
+                        ),
+                    }
+                )
+                continue
             conflicts.append(
                 {
                     "key": f"production_schema:{product_id}",
                     "message": (
-                        f"Push the tested {definition['name']} schema to production before "
-                        "releasing this supplier"
+                        f"Create the production candidate for {definition['name']} before "
+                        "activating this supplier"
                     ),
                 }
             )
             continue
         production_sha256 = schema_release_sha256(template)
         if production_sha256 != source_sha256:
+            if schema_candidate and schema_candidate.status == "candidate":
+                conflicts.append(
+                    {
+                        "key": f"production_candidate_activation:{product_id}",
+                        "message": (
+                            f"Activate the {definition['name']} production candidate "
+                            f"({source_sha256[:12]}) before releasing this supplier."
+                        ),
+                    }
+                )
+                continue
             conflicts.append(
                 {
                     "key": f"schema_drift:{product_id}",
                     "message": (
                         f"Production has a different {definition['name']} schema. Push staging "
-                        "schema {source_sha256[:12]} first."
+                        f"schema {source_sha256[:12]} first."
                     ),
                 }
             )
@@ -666,6 +760,222 @@ async def preview_whatsapp_routing_rule_release(
     )
     await session.commit()
     return _promotion_preview_dict(promotion)
+
+
+@router.post("/admin/api/settings/whatsapp-routing/numbers/{rule_id}/release/schemas")
+async def push_whatsapp_routing_rule_release_schemas(
+    rule_id: str,
+    data: ReleaseRequiredProductSchemasPayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.services.product_schema_releases import apply_production_schema_release
+
+    _require_production_routing_environment()
+    if not data.confirm_tested:
+        raise HTTPException(
+            status_code=422,
+            detail="Confirm this supplier's staged mobile and WhatsApp tests before pushing schemas",
+        )
+    rule = await session.get(WhatsAppRoutingRule, rule_id)
+    if not rule or rule.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Routing number not found")
+    if rule.released_at or rule.target_environment == "production":
+        raise HTTPException(status_code=409, detail="This supplier is already in production")
+
+    try:
+        snapshot = await load_staging_supplier_snapshot(rule.phone_e164)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SupplierPromotionUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    profile = snapshot.get("profile") or {}
+    if profile.get("phone_e164") != rule.phone_e164:
+        raise HTTPException(
+            status_code=409,
+            detail="The staging supplier phone does not match this routing number",
+        )
+    payloads, payload_errors = _schema_release_payloads_from_profile(profile)
+    if payload_errors:
+        raise HTTPException(status_code=409, detail=payload_errors[0]["message"])
+    if not payloads:
+        raise HTTPException(status_code=409, detail="No staged supplier product schemas were found")
+
+    releases: list[dict[str, Any]] = []
+    for payload in payloads:
+        try:
+            release, assessment = await apply_production_schema_release(
+                session,
+                payload,
+                released_by=settings.admin_username,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        releases.append(
+            {
+                "release_id": release.id,
+                "product_key": release.product_key,
+                "product_name": assessment["product_name"],
+                "source_version": release.source_version,
+                "production_version": release.production_version,
+                "source_schema_sha256": release.source_schema_sha256,
+                "status": "already_activated" if release.status == "activated" else "candidate",
+            }
+        )
+
+    assessment = await _production_promotion_assessment(session, profile)
+    source_revision = str(snapshot.get("source_revision") or "")
+    promotion = None
+    if source_revision:
+        promotion = (
+            await session.execute(
+                select(SupplierPromotion).where(
+                    SupplierPromotion.routing_rule_id == rule.id,
+                    SupplierPromotion.source_revision == source_revision,
+                )
+            )
+        ).scalar_one_or_none()
+        if promotion and promotion.status != "completed":
+            promotion.snapshot_json = profile
+            promotion.status = (
+                "ready"
+                if snapshot.get("ready") and not assessment["conflicts"]
+                else "blocked"
+            )
+            promotion.conflicts_json = assessment["conflicts"]
+            readiness = promotion.readiness_json or {}
+            readiness["warnings"] = assessment["warnings"]
+            promotion.readiness_json = readiness
+
+    audit_admin(
+        session,
+        "supplier_release_schemas_pushed",
+        "whatsapp_routing_rule",
+        rule.id,
+        {
+            "phone_e164": rule.phone_e164,
+            "release_count": len(releases),
+            "source_revision": source_revision,
+            "notes": data.notes,
+        },
+    )
+    await session.commit()
+    return {
+        "status": "success",
+        "release_count": len(releases),
+        "releases": releases,
+        "remaining_conflicts": assessment["conflicts"],
+        "promotion": _promotion_preview_dict(promotion) if promotion else None,
+    }
+
+
+@router.post("/admin/api/settings/whatsapp-routing/numbers/{rule_id}/release/schemas/activate")
+async def activate_whatsapp_routing_rule_release_schemas(
+    rule_id: str,
+    data: ReleaseRequiredProductSchemasPayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    from app.services.product_schema_releases import activate_production_schema_release
+
+    _require_production_routing_environment()
+    if not data.confirm_tested:
+        raise HTTPException(
+            status_code=422,
+            detail="Confirm this supplier's staged mobile and WhatsApp tests before activating schemas",
+        )
+    rule = await session.get(WhatsAppRoutingRule, rule_id)
+    if not rule or rule.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Routing number not found")
+    if rule.released_at or rule.target_environment == "production":
+        raise HTTPException(status_code=409, detail="This supplier is already in production")
+
+    try:
+        snapshot = await load_staging_supplier_snapshot(rule.phone_e164)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SupplierPromotionUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    profile = snapshot.get("profile") or {}
+    if profile.get("phone_e164") != rule.phone_e164:
+        raise HTTPException(
+            status_code=409,
+            detail="The staging supplier phone does not match this routing number",
+        )
+    payloads, payload_errors = _schema_release_payloads_from_profile(profile)
+    if payload_errors:
+        raise HTTPException(status_code=409, detail=payload_errors[0]["message"])
+    if not payloads:
+        raise HTTPException(status_code=409, detail="No staged supplier product schemas were found")
+
+    releases: list[dict[str, Any]] = []
+    for payload in payloads:
+        try:
+            release, assessment = await activate_production_schema_release(
+                session,
+                payload,
+                activated_by=settings.admin_username,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        releases.append(
+            {
+                "release_id": release.id,
+                "product_key": release.product_key,
+                "product_name": assessment["product_name"],
+                "source_version": release.source_version,
+                "production_version": release.production_version,
+                "source_schema_sha256": release.source_schema_sha256,
+                "status": "activated",
+            }
+        )
+
+    assessment = await _production_promotion_assessment(session, profile)
+    source_revision = str(snapshot.get("source_revision") or "")
+    promotion = None
+    if source_revision:
+        promotion = (
+            await session.execute(
+                select(SupplierPromotion).where(
+                    SupplierPromotion.routing_rule_id == rule.id,
+                    SupplierPromotion.source_revision == source_revision,
+                )
+            )
+        ).scalar_one_or_none()
+        if promotion and promotion.status != "completed":
+            promotion.snapshot_json = profile
+            promotion.status = (
+                "ready"
+                if snapshot.get("ready") and not assessment["conflicts"]
+                else "blocked"
+            )
+            promotion.conflicts_json = assessment["conflicts"]
+            readiness = promotion.readiness_json or {}
+            readiness["warnings"] = assessment["warnings"]
+            promotion.readiness_json = readiness
+
+    audit_admin(
+        session,
+        "supplier_release_schemas_activated",
+        "whatsapp_routing_rule",
+        rule.id,
+        {
+            "phone_e164": rule.phone_e164,
+            "release_count": len(releases),
+            "source_revision": source_revision,
+            "notes": data.notes,
+        },
+    )
+    await session.commit()
+    return {
+        "status": "success",
+        "release_count": len(releases),
+        "releases": releases,
+        "remaining_conflicts": assessment["conflicts"],
+        "promotion": _promotion_preview_dict(promotion) if promotion else None,
+    }
 
 
 @router.post("/admin/api/settings/whatsapp-routing/numbers/{rule_id}/release/confirm")

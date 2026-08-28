@@ -104,13 +104,15 @@ class ProductSchemaRelease(UUIDMixin, TimestampMixin, Base):
     source_version: Mapped[int] = mapped_column(Integer)
     source_schema_sha256: Mapped[str] = mapped_column(String(64), index=True)
     source_snapshot_json: Mapped[dict] = mapped_column(JSONB, default=dict)
-    production_specification_id: Mapped[str] = mapped_column(
-        ForeignKey("product_specifications.id", ondelete="RESTRICT"), index=True
+    production_specification_id: Mapped[str | None] = mapped_column(
+        ForeignKey("product_specifications.id", ondelete="RESTRICT"), nullable=True, index=True
     )
-    production_version: Mapped[int] = mapped_column(Integer)
-    status: Mapped[str] = mapped_column(String(24), default="applied", index=True)
+    production_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="candidate", index=True)
     released_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
     released_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    activated_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class SupplierProductOffering(UUIDMixin, TimestampMixin, Base):

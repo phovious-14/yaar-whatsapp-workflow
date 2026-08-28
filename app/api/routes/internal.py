@@ -153,7 +153,39 @@ async def apply_product_schema_release(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.commit()
     return {
-        "status": "already_released" if assessment["state"] == "current" else "released",
+        "status": "already_activated" if release.status == "activated" else "candidate",
+        "release_id": release.id,
+        "product_key": release.product_key,
+        "source_version": release.source_version,
+        "source_schema_sha256": release.source_schema_sha256,
+        "production_version": release.production_version,
+        "assessment": assessment,
+    }
+
+
+@router.post(
+    "/product-schema-releases/activate",
+    dependencies=[Depends(verify_staging_runtime_oidc_token)],
+)
+async def activate_product_schema_release(
+    data: ProductSchemaReleasePayload,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    if settings.app_env not in {"local", "production"}:
+        raise HTTPException(status_code=404, detail="Schema releases are activated in production only")
+    from app.services.product_schema_releases import activate_production_schema_release
+
+    try:
+        release, assessment = await activate_production_schema_release(
+            session,
+            data.model_dump(),
+            activated_by="staging-admin",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return {
+        "status": "activated",
         "release_id": release.id,
         "product_key": release.product_key,
         "source_version": release.source_version,
