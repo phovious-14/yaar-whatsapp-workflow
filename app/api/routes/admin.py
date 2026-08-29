@@ -1339,7 +1339,7 @@ async def get_supplier_onboarding_options(
             }
             for specification in specification_rows
     }
-    options = public_onboarding_options(specifications)
+    options = public_onboarding_options(specifications, selectable_only=True)
     directory = await load_production_testers()
     return {
         **options,
@@ -1436,6 +1436,18 @@ async def _assert_product_schemas_ready(
     session: AsyncSession,
     product_ids: list[str],
 ) -> None:
+    await _assert_catalog_product_ids_selectable(
+        session,
+        product_ids,
+        "Publish the product specification before activating this supplier: ",
+    )
+
+
+async def _assert_catalog_product_ids_selectable(
+    session: AsyncSession,
+    product_ids: list[str],
+    detail_prefix: str = "Only products with published product specifications can be selected: ",
+) -> None:
     from app.models.product_spec import ProductSpecification
 
     product_keys = set(product_keys_from_ids(product_ids))
@@ -1455,11 +1467,10 @@ async def _assert_product_schemas_ready(
     if missing:
         raise HTTPException(
             status_code=422,
-            detail=(
-                "Publish the product specification before activating this supplier: "
-                + ", ".join(missing)
-            ),
+            detail=detail_prefix + ", ".join(missing),
         )
+
+
 @router.post("/admin/api/suppliers/create")
 async def create_supplier(
     data: CreateSupplierPayload,
@@ -1575,6 +1586,8 @@ async def create_supplier(
     if supplier:
         raise HTTPException(status_code=409, detail="Supplier profile already exists for this phone number")
 
+    if selected_product_ids and not should_activate:
+        await _assert_catalog_product_ids_selectable(session, selected_product_ids)
     if should_activate:
         await _assert_product_schemas_ready(session, selected_product_ids)
 
@@ -1934,8 +1947,11 @@ async def update_supplier(
         if not _clean_gps((supplier.metadata_json or {}).get("gps")):
             raise HTTPException(status_code=422, detail="Pin the supplier's shop location on the map before activation")
         _require_supplier_catalog(supplier, "activation")
-    if supplier.is_active and product_ids_update is not None:
-        await _assert_product_schemas_ready(session, product_ids_update)
+    if product_ids_update is not None:
+        if supplier.is_active:
+            await _assert_product_schemas_ready(session, product_ids_update)
+        else:
+            await _assert_catalog_product_ids_selectable(session, product_ids_update)
         
     from sqlalchemy.orm.attributes import flag_modified
     flag_modified(supplier, "categories")

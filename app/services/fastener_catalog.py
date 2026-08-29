@@ -230,36 +230,41 @@ def catalog_selection_from_values(values: list[str]) -> dict[str, list[str]]:
 
 def public_onboarding_options(
     specifications_by_key: dict[str, dict] | None = None,
+    *,
+    selectable_only: bool = False,
 ) -> dict:
     specifications_by_key = specifications_by_key or {}
+    product_groups: list[dict] = []
+    for group in FASTENER_PRODUCT_GROUPS:
+        products = []
+        for product in group["products"]:
+            product_key = product.get("specification_key", group["specification_key"])
+            specification = specifications_by_key.get(product_key, {})
+            schema_status = specification.get("status", "missing")
+            schema_ready = schema_status == "published"
+            if selectable_only and not schema_ready:
+                continue
+            products.append(
+                {
+                    "id": product["id"],
+                    "name": product["name"],
+                    "aliases": list(product["aliases"]),
+                    "product_key": product_key,
+                    "product_specification_id": specification.get("id"),
+                    "schema_status": schema_status,
+                    "schema_ready": schema_ready,
+                    "supplier_fields": specification.get("supplier_fields", []),
+                }
+            )
+        if products or not selectable_only:
+            product_groups.append(
+                {
+                    "id": group["id"],
+                    "label": group["label"],
+                    "products": products,
+                }
+            )
     return {
         "business_types": list(BUSINESS_TYPES),
-        "product_groups": [
-            {
-                "id": group["id"],
-                "label": group["label"],
-                "products": [
-                    {
-                        "id": product["id"],
-                        "name": product["name"],
-                        "aliases": list(product["aliases"]),
-                        "product_key": product.get("specification_key", group["specification_key"]),
-                        "product_specification_id": specifications_by_key.get(
-                            product.get("specification_key", group["specification_key"]), {}
-                        ).get("id"),
-                        "schema_status": specifications_by_key.get(
-                            product.get("specification_key", group["specification_key"]), {}
-                        ).get("status", "missing"),
-                        "schema_ready": specifications_by_key.get(
-                            product.get("specification_key", group["specification_key"]), {}
-                        ).get("status") == "published",
-                        "supplier_fields": specifications_by_key.get(
-                            product.get("specification_key", group["specification_key"]), {}
-                        ).get("supplier_fields", []),
-                    }
-                    for product in group["products"]
-                ],
-            }
-            for group in FASTENER_PRODUCT_GROUPS
-        ],
+        "product_groups": product_groups,
     }
