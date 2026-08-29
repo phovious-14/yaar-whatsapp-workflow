@@ -31,6 +31,7 @@ from app.services.supplier_product_offerings import (
 from app.services.supplier_promotion import (
     SupplierPromotionUnavailable,
     acknowledge_staging_supplier_promotion,
+    load_staging_identity_directory,
     load_staging_supplier_snapshot,
 )
 from app.services.whatsapp_routing_registry import whatsapp_routing_registry
@@ -148,6 +149,37 @@ def _routing_rule_dict(rule: WhatsAppRoutingRule) -> dict:
     }
 
 
+def _product_release_dict(
+    offering: dict[str, Any],
+    conflicts: list[dict[str, str]],
+) -> dict[str, Any]:
+    product_id = str(offering.get("catalog_product_id") or "")
+    related = [
+        item
+        for item in conflicts
+        if str(item.get("key") or "").endswith(f":{product_id}")
+    ]
+    categories = {str(item.get("key") or "").split(":", 1)[0] for item in related}
+    if "production_candidate_activation" in categories:
+        state = "needs_activation"
+    elif categories & {"production_schema", "schema_drift"}:
+        state = "needs_candidate"
+    elif related:
+        state = "invalid"
+    else:
+        state = "ready"
+    return {
+        "catalog_product_id": offering.get("catalog_product_id"),
+        "product_key": offering.get("product_key"),
+        "product_name": offering.get("product_name"),
+        "schema_version": offering.get("schema_version"),
+        "schema_release_sha256": offering.get("schema_release_sha256"),
+        "state": state,
+        "messages": [str(item.get("message") or "") for item in related],
+        "ready": state == "ready",
+    }
+
+
 def _promotion_preview_dict(promotion: SupplierPromotion) -> dict[str, Any]:
     profile = promotion.snapshot_json or {}
     supplier = profile.get("supplier") or {}
@@ -177,18 +209,19 @@ def _promotion_preview_dict(promotion: SupplierPromotion) -> dict[str, Any]:
             ),
             "products": [offering.get("product_name") for offering in offerings],
             "product_releases": [
-                {
-                    "catalog_product_id": offering.get("catalog_product_id"),
-                    "product_name": offering.get("product_name"),
-                    "schema_version": offering.get("schema_version"),
-                    "schema_release_sha256": offering.get("schema_release_sha256"),
-                    "ready": not any(
-                        key.endswith(f":{offering.get('catalog_product_id')}")
-                        for key in conflict_keys
-                    ),
-                }
+                _product_release_dict(offering, conflicts)
                 for offering in offerings
             ],
+        },
+        "schema_actions": {
+            "needs_candidate": any(
+                key.startswith("production_schema:") or key.startswith("schema_drift:")
+                for key in conflict_keys
+            ),
+            "needs_activation": any(
+                key.startswith("production_candidate_activation:")
+                for key in conflict_keys
+            ),
         },
     }
 
@@ -543,10 +576,33 @@ async def get_whatsapp_routing_rules(
             )
         ).scalars()
     )
+    identity_directory_available = True
+    try:
+        identities = await load_staging_identity_directory(
+            [rule.phone_e164 for rule in rules if rule.target_environment == "staging"]
+        )
+    except SupplierPromotionUnavailable:
+        identities = {}
+        identity_directory_available = False
     items = [
         {
             **_routing_rule_dict(rule),
             "staging_cleanup_pending": rule.id in pending_cleanup_rule_ids,
+            "staging_identity": identities.get(rule.phone_e164) or {
+                "type": "unavailable" if not identity_directory_available else "unregistered",
+                "user_role": None,
+                "display_name": None,
+                "buyer_id": None,
+                "supplier_id": None,
+                "supplier_shop_name": None,
+                "supplier_active": None,
+                "can_preview_supplier_release": False,
+                "supplier_release_block_reason": (
+                    "Staging identity lookup is temporarily unavailable"
+                    if not identity_directory_available
+                    else "No staging supplier profile is onboarded for this test number"
+                ),
+            },
         }
         for rule in rules
     ]
@@ -554,6 +610,7 @@ async def get_whatsapp_routing_rules(
         "source_environment": "production",
         "target_environment": "staging",
         "staging_webhook_configured": bool(settings.staging_webhook_url),
+        "identity_directory_available": identity_directory_available,
         "cache_ttl_seconds": whatsapp_routing_registry.ttl_seconds,
         "active_count": sum(1 for item in items if item["effective"]),
         "quarantined_count": sum(1 for item in items if item["routing_state"] == "quarantined"),

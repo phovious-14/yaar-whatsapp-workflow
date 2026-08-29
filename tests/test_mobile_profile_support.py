@@ -22,7 +22,7 @@ from app.models.support_message import SupportMessage, SupportMessageSender
 from app.models.user import Supplier, User, UserRole
 
 
-def test_mobile_profile_hides_credit_balance_when_admin_disables_credits() -> None:
+def test_mobile_profile_omits_legacy_credit_fields() -> None:
     user = User(id="user-1", phone="+919999999999", name="Supplier", role=UserRole.supplier)
     supplier = Supplier(
         id="supplier-1",
@@ -31,13 +31,12 @@ def test_mobile_profile_hides_credit_balance_when_admin_disables_credits() -> No
         categories=["Fasteners"],
         products=[],
         metadata_json={"verification_status": "approved"},
-        credit_balance=25,
     )
 
-    profile = _profile_dict(user, None, supplier, credit_system_enabled=False)
+    profile = _profile_dict(user, None, supplier)
 
-    assert profile["credit_system_enabled"] is False
-    assert profile["wallet_balance"] is None
+    assert "credit_system_enabled" not in profile
+    assert "wallet_balance" not in profile
 
 
 def test_supplier_cannot_mutate_admin_managed_mobile_profile() -> None:

@@ -23,7 +23,6 @@ from app.models.outbox import OutboundMessageOutbox
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
 from app.models.support_request import SupportRequest, SupportRequestStatus
 from app.models.support_message import SupportMessage, SupportMessageSender
-from app.models.system_setting import SystemSetting
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.core.config import settings
 from app.core.database import get_session
@@ -556,8 +555,6 @@ def _profile_dict(
     user: User,
     buyer: Buyer | None,
     supplier: Supplier | None,
-    *,
-    credit_system_enabled: bool = True,
 ) -> dict:
     metadata = dict((supplier or buyer).metadata_json or {}) if (supplier or buyer) else {}
     return {
@@ -571,8 +568,6 @@ def _profile_dict(
         "business_address": supplier.location if supplier else buyer.location if buyer else None,
         "service_radius_km": metadata.get("service_radius_km", 50),
         "catalog": supplier.categories or supplier.products or [] if supplier else [],
-        "wallet_balance": supplier.credit_balance if supplier and credit_system_enabled else None,
-        "credit_system_enabled": credit_system_enabled,
         "reputation": supplier.response_score if supplier else 0,
         "is_verified_shop": (
             (supplier.metadata_json or {}).get("verification_status") == "approved"
@@ -625,11 +620,6 @@ def _remove_resolved_location_fields(fields: list[str], gps: dict[str, float] | 
     return [field for field in fields if field.strip().lower() not in location_fields]
 
 
-async def _is_credit_system_enabled(session: AsyncSession) -> bool:
-    setting = await session.get(SystemSetting, "credit_system_enabled")
-    return setting is None or str(setting.value).lower() == "true"
-
-
 @router.get("/me")
 async def get_mobile_profile(
     actor: MobileActor = Depends(_actor_from_headers),
@@ -638,14 +628,12 @@ async def get_mobile_profile(
     user = await _get_or_create_mobile_user(session, actor)
     buyer = await _ensure_buyer(session, user, actor) if actor.role in {"buyer", "both"} else None
     supplier = await _ensure_supplier(session, user, actor) if actor.role in {"supplier", "both"} else None
-    credit_system_enabled = await _is_credit_system_enabled(session)
     await session.commit()
     return {
         "profile": _profile_dict(
             user,
             buyer,
             supplier,
-            credit_system_enabled=credit_system_enabled,
         )
     }
 
@@ -723,14 +711,12 @@ async def update_mobile_profile(
             metadata["expo_push_token_updated_at"] = datetime.now(UTC).isoformat()
         profile.metadata_json = metadata
 
-    credit_system_enabled = await _is_credit_system_enabled(session)
     await session.commit()
     return {
         "profile": _profile_dict(
             user,
             buyer,
             supplier,
-            credit_system_enabled=credit_system_enabled,
         )
     }
 

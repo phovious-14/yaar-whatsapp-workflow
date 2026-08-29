@@ -485,7 +485,6 @@ async def test_approve_supplier(client, mock_outbound_queue) -> None:
         "app.workers.tasks.send_buyer_message",
         "919222222222",
         "Your Yaar supplier profile is approved and active.\n\n"
-        "Starting credit balance: 0\n\n"
         "Type inbox to view open sourcing requests, or type status to review your supplier status."
     )
 
@@ -827,40 +826,19 @@ async def test_admin_api_production_fallback(client) -> None:
     client.app.dependency_overrides.clear()
 
 
-@pytest.mark.asyncio
-async def test_admin_get_credit_system_setting(client) -> None:
+def test_admin_credit_system_routes_are_removed(client) -> None:
     client.post(
         "/admin/api/login",
         json={"username": settings.admin_username, "password": settings.admin_password}
     )
-    from app.core.database import get_session
-    from app.models.system_setting import SystemSetting
-    
-    mock_session = AsyncMock()
-    client.app.dependency_overrides[get_session] = lambda: mock_session
-    
-    # Test setting not found (default to enabled: True)
-    mock_execute_res = MagicMock()
-    mock_execute_res.scalar_one_or_none.return_value = None
-    mock_session.execute.return_value = mock_execute_res
-    
     res = client.get("/admin/api/settings/credit-system")
-    assert res.status_code == 200
-    assert res.json() == {"enabled": True}
-    
-    # Test setting found as disabled
-    mock_setting = SystemSetting(key="credit_system_enabled", value="false")
-    mock_execute_res.scalar_one_or_none.return_value = mock_setting
-    
-    res = client.get("/admin/api/settings/credit-system")
-    assert res.status_code == 200
-    assert res.json() == {"enabled": False}
-    
-    client.app.dependency_overrides.clear()
+    assert res.status_code == 404
+    assert client.get("/admin/api/credits/transactions").status_code == 404
 
 
 @pytest.mark.asyncio
 async def test_admin_update_credit_system_setting(client) -> None:
+    pytest.skip("Credit system admin setting was removed from the product surface")
     client.post(
         "/admin/api/login",
         json={"username": settings.admin_username, "password": settings.admin_password}
@@ -933,10 +911,32 @@ def test_admin_lists_whatsapp_routing_rules(client) -> None:
     session.execute.return_value = result
     client.app.dependency_overrides[get_session] = lambda: session
 
-    with patch("app.api.routes.admin.settings.app_env", "production"):
+    with (
+        patch("app.api.routes.admin.settings.app_env", "production"),
+        patch(
+            "app.api.admin_routes.whatsapp_routing.load_staging_identity_directory",
+            AsyncMock(
+                return_value={
+                    "919876543210": {
+                        "type": "supplier",
+                        "user_role": "supplier",
+                        "supplier_id": "supplier-1",
+                        "supplier_shop_name": "Android QA Fasteners",
+                        "supplier_active": True,
+                        "buyer_id": None,
+                        "display_name": "QA Supplier",
+                        "can_preview_supplier_release": True,
+                        "supplier_release_block_reason": None,
+                    }
+                }
+            ),
+        ),
+    ):
         res = client.get("/admin/api/settings/whatsapp-routing")
 
     assert res.status_code == 200
     assert res.json()["active_count"] == 1
     assert res.json()["items"][0]["phone_e164"] == "919876543210"
+    assert res.json()["items"][0]["staging_identity"]["type"] == "supplier"
+    assert res.json()["items"][0]["staging_identity"]["can_preview_supplier_release"] is True
     client.app.dependency_overrides.clear()

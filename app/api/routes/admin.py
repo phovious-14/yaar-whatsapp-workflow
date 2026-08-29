@@ -21,13 +21,6 @@ from app.api.admin_routes.shared import (
     sign_data,
     verify_signature,
 )
-from app.api.admin_routes.credits import (
-    get_credit_stats,
-    get_credit_system_setting,
-    get_credit_transactions,
-    router as credit_router,
-    update_credit_system_setting,
-)
 from app.api.admin_routes.product_specifications import (
     GenerateSpecificationFromResourcePayload,
     PreviewSpecificationPayload,
@@ -122,7 +115,6 @@ from app.agentic.supplier_matcher import (
 )
 
 router = APIRouter()
-router.include_router(credit_router)
 router.include_router(product_specification_router)
 router.include_router(whatsapp_routing_router)
 logger = structlog.get_logger(__name__)
@@ -2222,7 +2214,6 @@ async def approve_supplier(
         user.phone,
         (
             "Your Yaar supplier profile is approved and active.\n\n"
-            f"Starting credit balance: {supplier.credit_balance if supplier.credit_balance is not None else 0}\n\n"
             "Type inbox to view open sourcing requests, or type status to review your supplier status."
         )
     )

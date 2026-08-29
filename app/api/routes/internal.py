@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +15,7 @@ from app.core.gcp_auth import (
 )
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.services.supplier_promotion import (
+    build_staging_identity_directory,
     build_staging_supplier_snapshot,
     mark_staging_supplier_promoted,
 )
@@ -33,6 +34,10 @@ class ProductSchemaReleasePayload(BaseModel):
     source_version: int
     source_schema_sha256: str
     schema_snapshot: dict[str, Any]
+
+
+class StagingIdentityLookupPayload(BaseModel):
+    phone_e164s: list[str] = Field(min_length=1, max_length=100)
 
 
 @router.get(
@@ -73,6 +78,26 @@ async def list_whatsapp_testers(
             }
         )
     return {"items": items}
+
+
+@router.post(
+    "/staging-identities/lookup",
+    dependencies=[Depends(verify_production_promotion_oidc_token)],
+)
+async def lookup_staging_identities(
+    data: StagingIdentityLookupPayload,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    if settings.app_env not in {"local", "staging"}:
+        raise HTTPException(status_code=404, detail="Identity lookup is available from staging only")
+    directory = await build_staging_identity_directory(session, data.phone_e164s)
+    return {
+        "items": [
+            {"phone_e164": phone, **directory[phone]}
+            for phone in dict.fromkeys(data.phone_e164s)
+            if phone in directory
+        ]
+    }
 
 
 @router.get(

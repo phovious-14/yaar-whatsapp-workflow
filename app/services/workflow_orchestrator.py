@@ -36,7 +36,6 @@ from app.models.conversation import Conversation
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.quote import Quote
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
-from app.models.credit import SupplierCreditTransaction, CreditTransactionType, SupplierPaymentTransaction, PaymentStatus
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.schemas.interaction import ListRow, OutboundInteraction, ReplyButton
 from app.services.inquiry_reorder import REORDERABLE_INQUIRY_STATUSES, create_reorder_draft
@@ -106,20 +105,6 @@ class WorkflowOrchestrator:
         self.supplier_matcher = supplier_matcher or SupplierMatcher()
         self.quote_parser = quote_parser or SupplierQuoteParserAgent()
         self.quote_summarizer = quote_summarizer or BuyerQuoteSummarizerAgent()
-
-    async def is_credit_system_enabled(self, session: AsyncSession) -> bool:
-        from app.models.system_setting import SystemSetting
-        from sqlalchemy import select
-        try:
-            result = await session.execute(
-                select(SystemSetting).where(SystemSetting.key == "credit_system_enabled")
-            )
-            setting = result.scalar_one_or_none()
-            if setting is not None:
-                return setting.value.lower() == "true"
-        except Exception:
-            logger.exception("credit_system_setting_lookup_failed")
-        return False
 
     async def handle_inbound_message(self, session: AsyncSession, message: dict) -> WorkflowResult:
         # Every inbound WhatsApp event is normalized before business logic sees it.
@@ -234,21 +219,14 @@ class WorkflowOrchestrator:
                 ),
             )
 
-        if body in {"buy_credits", "buy credits", "credits", "purchase credits", "credit_balance"}:
-            if not await self.is_credit_system_enabled(session):
-                return WorkflowResult(
-                    handled=True,
-                    response_text="Credit billing is currently disabled. You can submit quotes and receive inquiries for free."
-                )
-            return await self._show_credit_options(session, user, conversation)
-
-        if body in {"buy_pack_50", "buy_pack_100", "buy_pack_1000"}:
-            if not await self.is_credit_system_enabled(session):
-                return WorkflowResult(
-                    handled=True,
-                    response_text="Credit billing is currently disabled. You can submit quotes and receive inquiries for free."
-                )
-            return await self._process_credit_purchase_selection(session, user, conversation, body)
+        if body in {"buy_credits", "buy credits", "credits", "purchase credits", "credit_balance", "buy_pack_50", "buy_pack_100", "buy_pack_1000"}:
+            return WorkflowResult(
+                handled=True,
+                response_text=(
+                    "Yaar no longer uses supplier credits. You can receive inquiries and submit quotes "
+                    "without topping up a balance."
+                ),
+            )
 
         # Interactive replies should work even if WhatsApp delivers only the row/button ID.
         if body in {"buyer_start", "buy", "buyer", "source", "buy_source", "new_inquiry"}:
@@ -600,8 +578,7 @@ class WorkflowOrchestrator:
             text = (
                 "Supplier status: Approved and active.\n\n"
                 f"Company: {supplier.shop_name}\n"
-                f"Categories: {', '.join(supplier.categories or []) or 'Not set'}\n"
-                f"Credit balance: {supplier.credit_balance if supplier.credit_balance is not None else 0}\n\n"
+                f"Categories: {', '.join(supplier.categories or []) or 'Not set'}\n\n"
                 "Type inbox to view open sourcing requests."
             )
         elif verification == "approved":
@@ -1672,23 +1649,6 @@ class WorkflowOrchestrator:
         supplier_user = await session.get(User, supplier.user_id) if supplier else None
         place = supplier_contact_place(supplier) if supplier else None
         
-        if await self.is_credit_system_enabled(session):
-            order_value = self.calculate_quote_order_value(
-                quote.price,
-                inquiry.structured_json or {},
-                (quote.structured_json or {}).get("price_basis"),
-            )
-            credit_cost = self.calculate_credit_cost(order_value)
-            current_balance = supplier.credit_balance if supplier and supplier.credit_balance is not None else 0
-            if current_balance < credit_cost:
-                return WorkflowResult(
-                    handled=True,
-                    response_text=(
-                        "This supplier no longer has enough Yaar Credits to accept the lead. "
-                        "Please review another quote while Yaar asks the supplier to top up."
-                    ),
-                )
-
         inquiry.status = InquiryStatus.supplier_selected
         metadata["accepted_quote_ids"] = [quote.id]
         metadata["selected_quote_id"] = quote.id
@@ -1706,45 +1666,6 @@ class WorkflowOrchestrator:
         extra_messages = []
 
         if is_confirm:
-            if await self.is_credit_system_enabled(session):
-                # Deduct credits from the selected supplier
-                order_value = self.calculate_quote_order_value(
-                    quote.price,
-                    inquiry.structured_json or {},
-                    (quote.structured_json or {}).get("price_basis"),
-                )
-                credit_cost = self.calculate_credit_cost(order_value)
-
-                # Tag the inquiry in metadata
-                inquiry_meta = inquiry.metadata_json or {}
-                inquiry_meta["credit_cost"] = credit_cost
-                inquiry_meta["credit_tier"] = f"Tier {1 if credit_cost == 1 else (2 if credit_cost == 2 else 3)}"
-                inquiry.metadata_json = inquiry_meta
-                flag_modified(inquiry, "metadata_json")
-
-                quote_struct = dict(quote.structured_json or {})
-                if not quote_struct.get("credits_deducted"):
-                    # Deduct credits
-                    current_bal = supplier.credit_balance if supplier.credit_balance is not None else 0
-                    supplier.credit_balance = current_bal - credit_cost
-
-                    # Mark quote as deducted
-                    quote_struct["credits_deducted"] = True
-                    quote_struct["credit_cost"] = credit_cost
-                    quote.structured_json = quote_struct
-                    flag_modified(quote, "structured_json")
-
-                    # Record transaction
-                    cred_txn = SupplierCreditTransaction(
-                        supplier_id=supplier.id,
-                        transaction_type=CreditTransactionType.deduction,
-                        amount=-credit_cost,
-                        balance_after=supplier.credit_balance,
-                        description=f"Credits deducted for inquiry {self._inquiry_code(inquiry)} confirmation",
-                        metadata_json={"quote_id": quote.id, "inquiry_id": inquiry.id, "order_value": order_value}
-                    )
-                    session.add(cred_txn)
-
             # Send acceptance message to the accepted supplier
             if supplier_user and supplier_user.phone:
                 product = (inquiry.metadata_json or {}).get("product_name") or (inquiry.metadata_json or {}).get("product_key") or "hardware item"
@@ -2147,84 +2068,6 @@ class WorkflowOrchestrator:
                 body=body_text,
                 buttons=[ReplyButton(id=f"confirm_quote_{quote.id}", title="Accept & Share")],
             ),
-        )
-
-    async def _show_credit_options(self, session: AsyncSession, user: User, conversation: Conversation) -> WorkflowResult:
-        supplier = (await session.execute(select(Supplier).where(Supplier.user_id == user.id))).scalar_one_or_none()
-        if not supplier:
-            return WorkflowResult(
-                handled=True,
-                response_text="Yaar Credits are used by suppliers to submit quotes. Please register as a supplier first by typing 'supply'."
-            )
-
-        interaction = OutboundInteraction(
-            body=(
-                "Yaar Credit Balance\n\n"
-                f"Current balance: {supplier.credit_balance} credits\n\n"
-                "Select a PayU package:\n"
-                "50 credits - Rs 500\n"
-                "100 credits - Rs 900\n"
-                "1000 credits - Rs 8,000\n\n"
-                "Any quote draft you started will remain saved."
-            ),
-            buttons=[
-                ReplyButton(id="buy_pack_50", title="50 Credits"),
-                ReplyButton(id="buy_pack_100", title="100 Credits"),
-                ReplyButton(id="buy_pack_1000", title="1000 Credits")
-            ]
-        )
-        return WorkflowResult(
-            handled=True,
-            response_interaction=interaction
-        )
-
-    async def _process_credit_purchase_selection(self, session: AsyncSession, user: User, conversation: Conversation, body: str) -> WorkflowResult:
-        supplier = (await session.execute(select(Supplier).where(Supplier.user_id == user.id))).scalar_one_or_none()
-        if not supplier:
-            return WorkflowResult(
-                handled=True,
-                response_text="No supplier profile found. Please register as a supplier first by typing 'supply'."
-            )
-
-        if body == "buy_pack_50":
-            credits = 50
-            amount = 500.0
-        elif body == "buy_pack_100":
-            credits = 100
-            amount = 900.0
-        elif body == "buy_pack_1000":
-            credits = 1000
-            amount = 8000.0
-        else:
-            return WorkflowResult(handled=True, response_text="Invalid credit package selection.")
-
-        import uuid
-        txnid = f"TXN_{uuid.uuid4().hex[:12].upper()}"
-
-        txn = SupplierPaymentTransaction(
-            supplier_id=supplier.id,
-            txnid=txnid,
-            amount=amount,
-            credits=credits,
-            status=PaymentStatus.pending
-        )
-        session.add(txn)
-        await session.flush()
-
-        base_url = settings.cloud_run_base_url or "http://localhost:8000"
-        checkout_url = f"{base_url.rstrip('/')}{settings.api_v1_prefix}/payu/checkout?txnid={txnid}"
-
-        response_text = (
-            "Complete Credit Purchase\n\n"
-            f"Package: {credits} credits\n"
-            f"Amount: Rs {amount:g}\n\n"
-            "Complete payment securely through PayU:\n"
-            f"{checkout_url}\n\n"
-            "Your balance updates automatically after payment. Your quote draft remains saved."
-        )
-        return WorkflowResult(
-            handled=True,
-            response_text=response_text
         )
 
     async def _update_inquiry_after_supplier_reply(self, session: AsyncSession, inquiry: Inquiry) -> None:
@@ -2767,7 +2610,7 @@ class WorkflowOrchestrator:
             rows = [
                 ListRow(id="supplier_pending", title="Inbox (Pending)", description="See active Yaar inquiries to quote"),
                 ListRow(id="supplier_start", title="Profile Details", description="View your admin-managed profile"),
-                ListRow(id="supplier_status", title="Account Status", description="View approval, activation, and credits"),
+                ListRow(id="supplier_status", title="Account Status", description="View approval and activation"),
                 ListRow(id="main_help", title="Help", description="See options and about Yaar"),
                 ListRow(id="main_feedback", title="Feedback", description="Share problems or suggestions"),
             ]
@@ -3169,14 +3012,6 @@ class WorkflowOrchestrator:
         price_basis: str,
     ) -> WorkflowResult:
         code = self._inquiry_code(inquiry)
-        order_value = self.calculate_quote_order_value(
-            parsed.price,
-            inquiry.structured_json or {},
-            price_basis,
-        )
-        credit_cost = self.calculate_credit_cost(order_value)
-        credits_enabled = await self.is_credit_system_enabled(session)
-        balance = supplier.credit_balance if supplier.credit_balance is not None else 0
         conversation.current_state = f"quote_review_{code}"
         conversation.metadata_json = {
             "quoting_code": code,
@@ -3185,7 +3020,6 @@ class WorkflowOrchestrator:
             "quote_draft": parsed.model_dump(mode="json"),
             "quote_raw_reply": raw_reply,
             "price_basis": price_basis,
-            "credit_cost": credit_cost,
         }
         price_label = "per unit" if price_basis == "unit" else "total order"
         body = (
@@ -3195,25 +3029,15 @@ class WorkflowOrchestrator:
             f"*ETA:* {parsed.eta_text or 'Not provided'}\n"
             f"*Notes:* {parsed.notes or 'None'}"
         )
-        if credits_enabled:
-            body += f"\nCredit cost on buyer acceptance: {credit_cost} (balance: {balance})"
-        rows = []
-        if not credits_enabled or balance >= credit_cost:
-            rows.append(
+        rows = [
                 ListRow(
                     id=f"quote_submit_{code}",
                     title="Submit Quote",
                     description="Send this quote to the buyer",
-                )
-            )
-        else:
-            rows.append(ListRow(id="buy_credits", title="Buy Credits", description="Keep this draft and top up"))
-        rows.extend(
-            [
+                ),
                 ListRow(id=f"quote_edit_{code}", title="Edit Quote", description="Start this quote again"),
                 ListRow(id=f"quote_cancel_{code}", title="Discard Draft", description="Return to supplier inbox"),
             ]
-        )
         return WorkflowResult(
             handled=True,
             response_interaction=OutboundInteraction(
@@ -3250,25 +3074,6 @@ class WorkflowOrchestrator:
 
         parsed = SupplierQuoteParseOutput.model_validate(metadata["quote_draft"])
         price_basis = str(metadata.get("price_basis") or "unit")
-        if await self.is_credit_system_enabled(session):
-            order_value = self.calculate_quote_order_value(
-                parsed.price,
-                inquiry.structured_json or {},
-                price_basis,
-            )
-            required = self.calculate_credit_cost(order_value)
-            balance = supplier.credit_balance if supplier.credit_balance is not None else 0
-            if balance < required:
-                return await self._quote_preview_result(
-                    session,
-                    supplier,
-                    conversation,
-                    inquiry,
-                    route,
-                    parsed,
-                    str(metadata.get("quote_raw_reply") or ""),
-                    price_basis,
-                )
 
         existing = (
             await session.execute(
@@ -3415,14 +3220,6 @@ class WorkflowOrchestrator:
             logger.info("supplier_embedding_synced", supplier_id=supplier.id)
         except Exception as exc:
             logger.exception("supplier_embedding_sync_failed", supplier_id=supplier.id, error=str(exc))
-
-    def calculate_credit_cost(self, order_value: float) -> int:
-        if order_value <= 5000:
-            return 1
-        elif order_value <= 20000:
-            return 2
-        else:
-            return 4
 
     def calculate_quote_order_value(
         self,
