@@ -115,7 +115,9 @@ def test_supplier_onboarding_options(client) -> None:
     )
 
     specification_result = MagicMock()
-    specification_result.mappings.return_value = []
+    specification_result.mappings.return_value = [
+        {"id": "spec-screws", "product_key": "screws", "status": "published"}
+    ]
     mock_session = AsyncMock()
     mock_session.execute.return_value = specification_result
     client.app.dependency_overrides[get_session] = lambda: mock_session
