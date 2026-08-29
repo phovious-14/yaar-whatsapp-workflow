@@ -15,10 +15,11 @@ from app.api.routes.admin import (
 )
 from app.api.routes.internal import list_whatsapp_testers
 from app.models.product_spec import ProductSchemaRelease
-from app.models.user import Supplier, User, UserRole
+from app.models.user import Buyer, Supplier, User, UserRole
 from app.models.supplier_promotion import SupplierPromotion
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.services.production_tester_directory import ProductionTesterDirectory
+from app.services.supplier_promotion import build_staging_identity_directory
 
 
 @pytest.mark.asyncio
@@ -90,6 +91,51 @@ async def test_internal_directory_marks_expired_number_quarantined() -> None:
     assert response["items"][0]["selectable"] is True
     assert response["items"][1]["routing_state"] == "quarantined"
     assert response["items"][1]["selectable"] is False
+
+
+@pytest.mark.asyncio
+async def test_staging_identity_directory_classifies_profiles_not_tester_labels() -> None:
+    supplier_user = User(
+        id="11111111-1111-4111-8111-111111111111",
+        phone="919276818825",
+        name="Supplier Owner",
+        role=UserRole.supplier,
+    )
+    buyer_user = User(
+        id="22222222-2222-4222-8222-222222222222",
+        phone="919974628189",
+        name="Buyer Owner",
+        role=UserRole.buyer,
+    )
+    supplier = Supplier(
+        id="33333333-3333-4333-8333-333333333333",
+        user_id=supplier_user.id,
+        shop_name="ABC Fasteners",
+        is_active=True,
+    )
+    buyer = Buyer(
+        id="44444444-4444-4444-8444-444444444444",
+        user_id=buyer_user.id,
+    )
+    user_result = MagicMock()
+    user_result.scalars.return_value = [supplier_user, buyer_user]
+    buyer_result = MagicMock()
+    buyer_result.scalars.return_value = [buyer]
+    supplier_result = MagicMock()
+    supplier_result.scalars.return_value = [supplier]
+    session = AsyncMock()
+    session.execute.side_effect = [user_result, buyer_result, supplier_result]
+
+    directory = await build_staging_identity_directory(
+        session,
+        ["919276818825", "919974628189", "918154085603"],
+    )
+
+    assert directory["919276818825"]["type"] == "supplier"
+    assert directory["919276818825"]["can_preview_supplier_release"] is True
+    assert directory["919974628189"]["type"] == "buyer"
+    assert directory["919974628189"]["can_preview_supplier_release"] is False
+    assert directory["918154085603"]["type"] == "unregistered"
 
 
 @pytest.mark.asyncio
@@ -439,3 +485,34 @@ def test_supplier_release_schema_payloads_reject_conflicting_family_snapshots() 
     _payloads, errors = _schema_release_payloads_from_profile(profile)
 
     assert errors[0]["key"] == "source_schema_conflict:bolts"
+
+
+def test_supplier_product_release_reports_actionable_schema_state() -> None:
+    from app.api.admin_routes.whatsapp_routing import _product_release_dict
+
+    offering = {
+        "catalog_product_id": "hex-bolts",
+        "product_key": "bolts",
+        "product_name": "Hex bolts",
+        "schema_version": 3,
+        "schema_release_sha256": "abc123",
+    }
+
+    needs_candidate = _product_release_dict(
+        offering,
+        [{"key": "schema_drift:hex-bolts", "message": "Create candidate"}],
+    )
+    needs_activation = _product_release_dict(
+        offering,
+        [
+            {
+                "key": "production_candidate_activation:hex-bolts",
+                "message": "Activate candidate",
+            }
+        ],
+    )
+
+    assert needs_candidate["state"] == "needs_candidate"
+    assert needs_candidate["ready"] is False
+    assert needs_activation["state"] == "needs_activation"
+    assert needs_activation["messages"] == ["Activate candidate"]

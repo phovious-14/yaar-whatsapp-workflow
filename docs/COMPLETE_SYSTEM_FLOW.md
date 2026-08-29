@@ -934,6 +934,7 @@ Do not duplicate literal environment values in feature code. Use
 ### Internal environment APIs
 
 - `GET /api/v1/internal/whatsapp-testers`
+- `POST /api/v1/internal/staging-identities/lookup`
 - `GET /api/v1/internal/supplier-promotion-snapshots/{phone}`
 - `POST /api/v1/internal/supplier-promotion-snapshots/{supplier_id}/promoted`
 
@@ -1015,6 +1016,12 @@ Do not duplicate literal environment values in feature code. Use
 - `DELETE /admin/api/product-specifications/{id}`
 
 ### Admin test routing and supplier promotion
+
+The production routing registry is a transport allowlist, not a supplier
+directory. Production resolves every active test number against staging in one
+batch lookup and labels it `supplier`, `buyer`, `both`, `registered`, or
+`unregistered`. Only a number with a real staging supplier profile can open the
+supplier-release flow. Tester labels never grant supplier status.
 
 - `GET /admin/api/settings/whatsapp-routing`
 - `POST /admin/api/settings/whatsapp-routing/numbers`

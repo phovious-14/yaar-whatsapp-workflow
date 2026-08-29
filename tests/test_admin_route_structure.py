@@ -31,9 +31,7 @@ def test_extracted_admin_domains_keep_their_public_paths() -> None:
         route.path: route.endpoint.__module__
         for route in _registered_api_routes(router)
     }
-    assert endpoint_modules["/admin/api/settings/credit-system"] == (
-        "app.api.admin_routes.credits"
-    )
+    assert "/admin/api/settings/credit-system" not in endpoint_modules
     assert endpoint_modules["/admin/api/product-specifications"] == (
         "app.api.admin_routes.product_specifications"
     )

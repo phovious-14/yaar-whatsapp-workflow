@@ -22,7 +22,7 @@ from app.models.outbox import OutboundMessageOutbox, OutboxStatus
 from app.models.product_spec import SupplierProductOffering
 from app.models.supplier_delivery import InquirySupplierRoute
 from app.models.supplier_place import SupplierPlace
-from app.models.user import Supplier, User, UserRole
+from app.models.user import Buyer, Supplier, User, UserRole
 from app.services.inquiry_policy import TERMINAL_INQUIRY_STATUSES
 from app.services.product_specifications import get_template, schema_release_sha256
 from app.services.supplier_places import primary_supplier_place, supplier_place_dict
@@ -50,6 +50,81 @@ class SupplierPromotionUnavailable(RuntimeError):
 
 def _check(key: str, label: str, ok: bool, detail: str) -> dict[str, Any]:
     return {"key": key, "label": label, "ok": ok, "detail": detail}
+
+
+async def build_staging_identity_directory(
+    session: AsyncSession,
+    phone_e164s: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Classify routed numbers from staging profiles, never from tester labels."""
+    phones = list(dict.fromkeys(str(phone).strip() for phone in phone_e164s if str(phone).strip()))
+    lookup_to_phone = {
+        lookup: phone
+        for phone in phones
+        for lookup in phone_lookup_values(phone, settings.default_country_code)
+    }
+    users = list(
+        (
+            await session.execute(
+                select(User).where(User.phone.in_(set(lookup_to_phone)))
+            )
+        ).scalars()
+    ) if lookup_to_phone else []
+    user_ids = [user.id for user in users]
+    buyers = list(
+        (
+            await session.execute(select(Buyer).where(Buyer.user_id.in_(user_ids)))
+        ).scalars()
+    ) if user_ids else []
+    suppliers = list(
+        (
+            await session.execute(select(Supplier).where(Supplier.user_id.in_(user_ids)))
+        ).scalars()
+    ) if user_ids else []
+    buyers_by_user = {buyer.user_id: buyer for buyer in buyers}
+    suppliers_by_user = {supplier.user_id: supplier for supplier in suppliers}
+    users_by_phone = {
+        lookup_to_phone[user.phone]: user
+        for user in users
+        if user.phone in lookup_to_phone
+    }
+
+    directory: dict[str, dict[str, Any]] = {}
+    for phone in phones:
+        user = users_by_phone.get(phone)
+        buyer = buyers_by_user.get(user.id) if user else None
+        supplier = suppliers_by_user.get(user.id) if user else None
+        if buyer and supplier:
+            identity_type = "both"
+        elif supplier:
+            identity_type = "supplier"
+        elif buyer:
+            identity_type = "buyer"
+        elif user:
+            identity_type = "registered"
+        else:
+            identity_type = "unregistered"
+        can_preview_supplier_release = bool(
+            user
+            and supplier
+            and user.role in {UserRole.supplier, UserRole.both}
+        )
+        directory[phone] = {
+            "type": identity_type,
+            "user_role": str(user.role) if user else None,
+            "display_name": user.name if user else None,
+            "buyer_id": buyer.id if buyer else None,
+            "supplier_id": supplier.id if supplier else None,
+            "supplier_shop_name": supplier.shop_name if supplier else None,
+            "supplier_active": supplier.is_active if supplier else None,
+            "can_preview_supplier_release": can_preview_supplier_release,
+            "supplier_release_block_reason": (
+                None
+                if can_preview_supplier_release
+                else "No staging supplier profile is onboarded for this test number"
+            ),
+        }
+    return directory
 
 
 async def build_staging_supplier_snapshot(
@@ -260,6 +335,26 @@ async def _staging_request(method: str, path: str, payload: dict | None = None) 
 
 async def load_staging_supplier_snapshot(phone_e164: str) -> dict[str, Any]:
     return await _staging_request("GET", f"/supplier-promotion-snapshots/{phone_e164}")
+
+
+async def load_staging_identity_directory(
+    phone_e164s: list[str],
+) -> dict[str, dict[str, Any]]:
+    if not phone_e164s:
+        return {}
+    response = await _staging_request(
+        "POST",
+        "/staging-identities/lookup",
+        {"phone_e164s": list(dict.fromkeys(phone_e164s))},
+    )
+    items = response.get("items")
+    if not isinstance(items, list):
+        raise SupplierPromotionUnavailable("Staging returned an invalid identity directory")
+    return {
+        str(item["phone_e164"]): item
+        for item in items
+        if isinstance(item, dict) and item.get("phone_e164")
+    }
 
 
 async def acknowledge_staging_supplier_promotion(
