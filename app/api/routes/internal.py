@@ -15,8 +15,10 @@ from app.core.gcp_auth import (
 )
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.services.supplier_promotion import (
+    build_staging_buyer_snapshot,
     build_staging_identity_directory,
     build_staging_supplier_snapshot,
+    mark_staging_buyer_promoted,
     mark_staging_supplier_promoted,
 )
 
@@ -27,6 +29,10 @@ router = APIRouter()
 class CompleteSupplierPromotionPayload(BaseModel):
     production_supplier_id: str
     promotion_id: str
+
+
+class CompleteBuyerPromotionPayload(BaseModel):
+    production_buyer_id: str
 
 
 class ProductSchemaReleasePayload(BaseModel):
@@ -98,6 +104,43 @@ async def lookup_staging_identities(
             if phone in directory
         ]
     }
+
+
+@router.get(
+    "/buyer-promotion-snapshots/{phone_e164}",
+    dependencies=[Depends(verify_production_promotion_oidc_token)],
+)
+async def get_buyer_promotion_snapshot(
+    phone_e164: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    if settings.app_env not in {"local", "staging"}:
+        raise HTTPException(status_code=404, detail="Promotion snapshots are available from staging only")
+    try:
+        return await build_staging_buyer_snapshot(session, phone_e164)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post(
+    "/buyer-promotion-snapshots/{source_buyer_id}/promoted",
+    dependencies=[Depends(verify_production_promotion_oidc_token)],
+)
+async def complete_buyer_promotion(
+    source_buyer_id: str,
+    data: CompleteBuyerPromotionPayload,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    if settings.app_env not in {"local", "staging"}:
+        raise HTTPException(status_code=404, detail="Promotion snapshots are available from staging only")
+    try:
+        return await mark_staging_buyer_promoted(
+            session,
+            source_buyer_id,
+            data.production_buyer_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get(

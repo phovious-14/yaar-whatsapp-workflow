@@ -1015,13 +1015,28 @@ Do not duplicate literal environment values in feature code. Use
 - `POST /admin/api/product-specifications/{id}/restore`
 - `DELETE /admin/api/product-specifications/{id}`
 
-### Admin test routing and supplier promotion
+### Admin test routing and identity promotion
 
 The production routing registry is a transport allowlist, not a supplier
 directory. Production resolves every active test number against staging in one
 batch lookup and labels it `supplier`, `buyer`, `both`, `registered`, or
 `unregistered`. Only a number with a real staging supplier profile can open the
 supplier-release flow. Tester labels never grant supplier status.
+
+Production actions are based on the staging identity, not the routing label:
+
+- A supplier uses the supplier promotion flow. The tested supplier profile,
+  service place, product offerings, and capabilities are copied only after all
+  schema and active-work checks pass.
+- A buyer uses the buyer promotion flow. Only phone, buyer role, name, language,
+  consent record, business, industry, and saved location are copied. Inquiries,
+  quotes, messages, workflow state, and notification tokens stay in staging.
+- A registered identity without a buyer/supplier profile, or an unregistered test
+  number, uses **End test**. This changes routing to production but creates no
+  production user; the normal production onboarding flow runs on the next message
+  or login.
+- A mixed buyer/supplier identity is blocked for manual role resolution.
+- Expiry and quarantine never promote an identity automatically.
 
 - `GET /admin/api/settings/whatsapp-routing`
 - `POST /admin/api/settings/whatsapp-routing/numbers`
@@ -1033,6 +1048,9 @@ supplier-release flow. Tester labels never grant supplier status.
 - `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/schemas/activate`
 - `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/confirm`
 - `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/cleanup`
+- `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/buyer/preview`
+- `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/buyer/confirm`
+- `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/identity`
 - `POST /admin/api/settings/whatsapp-routing/check`
 
 Cross-environment schema delivery uses OIDC-protected internal endpoints:
@@ -1040,6 +1058,8 @@ Cross-environment schema delivery uses OIDC-protected internal endpoints:
 - `POST /api/v1/internal/product-schema-releases/preview`
 - `POST /api/v1/internal/product-schema-releases/apply` stores a production candidate
 - `POST /api/v1/internal/product-schema-releases/activate` publishes the candidate live
+- `GET /api/v1/internal/buyer-promotion-snapshots/{phone}` reads a revisioned buyer profile
+- `POST /api/v1/internal/buyer-promotion-snapshots/{buyer_id}/promoted` retires the staging buyer after production commits
 
 ### Admin credits and email
 
