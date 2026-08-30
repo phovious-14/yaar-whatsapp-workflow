@@ -8,10 +8,14 @@ from app.agentic.spec_templates import ProductTemplate, SpecField
 from app.services.product_specifications import schema_release_sha256
 from app.api.routes import admin as admin_routes
 from app.api.routes.admin import (
+    ReleaseBuyerRoutingRulePayload,
+    ReleaseTestIdentityPayload,
     ReleaseWhatsAppRoutingRulePayload,
     _assert_staging_tester_identity,
     _assert_supplier_phone_can_activate,
+    release_whatsapp_buyer,
     release_whatsapp_routing_rule,
+    release_whatsapp_test_identity,
 )
 from app.api.routes.internal import list_whatsapp_testers
 from app.models.product_spec import ProductSchemaRelease
@@ -19,7 +23,10 @@ from app.models.user import Buyer, Supplier, User, UserRole
 from app.models.supplier_promotion import SupplierPromotion
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.services.production_tester_directory import ProductionTesterDirectory
-from app.services.supplier_promotion import build_staging_identity_directory
+from app.services.supplier_promotion import (
+    build_staging_buyer_snapshot,
+    build_staging_identity_directory,
+)
 
 
 @pytest.mark.asyncio
@@ -100,12 +107,14 @@ async def test_staging_identity_directory_classifies_profiles_not_tester_labels(
         phone="919276818825",
         name="Supplier Owner",
         role=UserRole.supplier,
+        is_active=True,
     )
     buyer_user = User(
         id="22222222-2222-4222-8222-222222222222",
         phone="919974628189",
         name="Buyer Owner",
         role=UserRole.buyer,
+        is_active=True,
     )
     supplier = Supplier(
         id="33333333-3333-4333-8333-333333333333",
@@ -135,7 +144,189 @@ async def test_staging_identity_directory_classifies_profiles_not_tester_labels(
     assert directory["919276818825"]["can_preview_supplier_release"] is True
     assert directory["919974628189"]["type"] == "buyer"
     assert directory["919974628189"]["can_preview_supplier_release"] is False
+    assert directory["919974628189"]["can_preview_buyer_release"] is True
+    assert directory["919974628189"]["can_release_test_identity"] is False
     assert directory["918154085603"]["type"] == "unregistered"
+    assert directory["918154085603"]["can_release_test_identity"] is True
+
+
+@pytest.mark.asyncio
+async def test_staging_buyer_snapshot_excludes_transaction_history() -> None:
+    created_at = datetime.now(UTC) - timedelta(days=2)
+    user = User(
+        id="11111111-1111-4111-8111-111111111111",
+        phone="919974628189",
+        name="Buyer Owner",
+        role=UserRole.buyer,
+        language="hi",
+        is_active=True,
+        privacy_consent_at=created_at,
+        privacy_policy_version="2026-08",
+        privacy_consent_source="mobile",
+    )
+    buyer = Buyer(
+        id="22222222-2222-4222-8222-222222222222",
+        user_id=user.id,
+        business_name="Buyer Works",
+        location="Ahmedabad",
+        industry_type="fabrication",
+        created_at=created_at,
+    )
+    user_result = MagicMock()
+    user_result.scalar_one_or_none.return_value = user
+    buyer_result = MagicMock()
+    buyer_result.scalar_one_or_none.return_value = buyer
+    empty_count = MagicMock()
+    empty_count.scalar_one.return_value = 0
+    session = AsyncMock()
+    session.execute.side_effect = [
+        user_result,
+        buyer_result,
+        empty_count,
+        empty_count,
+        empty_count,
+    ]
+
+    snapshot = await build_staging_buyer_snapshot(session, user.phone)
+
+    assert snapshot["ready"] is True
+    assert snapshot["profile"]["buyer"] == {
+        "business_name": "Buyer Works",
+        "location": "Ahmedabad",
+        "industry_type": "fabrication",
+    }
+    assert "inquiries" not in snapshot["profile"]
+    assert "quotes" not in snapshot["profile"]
+    assert "messages" not in snapshot["profile"]
+
+
+@pytest.mark.asyncio
+async def test_buyer_release_copies_minimal_profile_and_routes_to_production() -> None:
+    rule = WhatsAppRoutingRule(
+        id="33333333-3333-4333-8333-333333333333",
+        country_code="91",
+        national_number="9974628189",
+        phone_e164="919974628189",
+        target_environment="staging",
+        label="QA Buyer",
+        enabled=True,
+    )
+    consent_at = datetime.now(UTC) - timedelta(days=1)
+    profile = {
+        "source_user_id": "11111111-1111-4111-8111-111111111111",
+        "source_buyer_id": "22222222-2222-4222-8222-222222222222",
+        "phone_e164": rule.phone_e164,
+        "user": {
+            "name": "Buyer Owner",
+            "language": "hi",
+            "privacy_consent_at": consent_at.isoformat(),
+            "privacy_policy_version": "2026-08",
+            "privacy_consent_source": "mobile",
+        },
+        "buyer": {
+            "business_name": "Buyer Works",
+            "location": "Ahmedabad",
+            "industry_type": "fabrication",
+        },
+    }
+    snapshot = {
+        "source_revision": "a" * 64,
+        "ready": True,
+        "checks": [],
+        "profile": profile,
+    }
+    user_result = MagicMock()
+    user_result.scalar_one_or_none.return_value = None
+    buyer_result = MagicMock()
+    buyer_result.scalar_one_or_none.return_value = None
+    session = AsyncMock()
+    session.execute.side_effect = [user_result, buyer_result]
+    added: list[object] = []
+
+    def add_record(record: object) -> None:
+        if isinstance(record, User) and not record.id:
+            record.id = "44444444-4444-4444-8444-444444444444"
+        if isinstance(record, Buyer) and not record.id:
+            record.id = "55555555-5555-4555-8555-555555555555"
+        added.append(record)
+
+    session.add = MagicMock(side_effect=add_record)
+    session.get.return_value = rule
+
+    with (
+        patch("app.api.admin_routes.whatsapp_routing.settings.app_env", "production"),
+        patch(
+            "app.api.admin_routes.whatsapp_routing.load_staging_buyer_snapshot",
+            AsyncMock(return_value=snapshot),
+        ),
+        patch(
+            "app.api.admin_routes.whatsapp_routing._production_buyer_conflicts",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "app.api.admin_routes.whatsapp_routing.acknowledge_staging_buyer_promotion",
+            AsyncMock(return_value=True),
+        ),
+    ):
+        response = await release_whatsapp_buyer(
+            rule.id,
+            ReleaseBuyerRoutingRulePayload(
+                source_revision="a" * 64,
+                confirm_profile_transfer=True,
+                notes="Buyer QA complete",
+            ),
+            session,
+            True,
+        )
+
+    user = next(record for record in added if isinstance(record, User))
+    buyer = next(record for record in added if isinstance(record, Buyer))
+    assert response["status"] == "released"
+    assert response["staging_acknowledged"] is True
+    assert rule.target_environment == "production"
+    assert user.role == UserRole.buyer
+    assert user.privacy_consent_at == consent_at
+    assert buyer.business_name == "Buyer Works"
+    assert buyer.metadata_json["source_staging_buyer_id"] == profile["source_buyer_id"]
+    assert "inquiries" not in buyer.metadata_json
+    session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_tester_only_release_does_not_create_a_production_identity() -> None:
+    rule = WhatsAppRoutingRule(
+        id="66666666-6666-4666-8666-666666666666",
+        country_code="91",
+        national_number="8154085603",
+        phone_e164="918154085603",
+        target_environment="staging",
+        label="Android QA",
+        enabled=True,
+    )
+    session = AsyncMock()
+    session.get.return_value = rule
+    added: list[object] = []
+    session.add = MagicMock(side_effect=added.append)
+
+    with (
+        patch("app.api.admin_routes.whatsapp_routing.settings.app_env", "production"),
+        patch(
+            "app.api.admin_routes.whatsapp_routing.load_staging_identity_directory",
+            AsyncMock(return_value={rule.phone_e164: {"type": "unregistered"}}),
+        ),
+    ):
+        response = await release_whatsapp_test_identity(
+            rule.id,
+            ReleaseTestIdentityPayload(confirm_release=True),
+            session,
+            True,
+        )
+
+    assert response["status"] == "released"
+    assert rule.target_environment == "production"
+    assert not any(isinstance(record, (User, Buyer, Supplier)) for record in added)
+    session.execute.assert_not_called()
+    session.commit.assert_awaited_once()
 
 
 @pytest.mark.asyncio

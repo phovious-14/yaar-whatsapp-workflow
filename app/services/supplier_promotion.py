@@ -108,10 +108,21 @@ async def build_staging_identity_directory(
             user
             and supplier
             and user.role in {UserRole.supplier, UserRole.both}
+            and user.is_active
         )
+        can_preview_buyer_release = bool(
+            user
+            and buyer
+            and not supplier
+            and user.role == UserRole.buyer
+            and user.is_active
+        )
+        can_release_test_identity = identity_type in {"registered", "unregistered"}
         directory[phone] = {
             "type": identity_type,
+            "user_id": user.id if user else None,
             "user_role": str(user.role) if user else None,
+            "user_active": user.is_active if user else None,
             "display_name": user.name if user else None,
             "buyer_id": buyer.id if buyer else None,
             "supplier_id": supplier.id if supplier else None,
@@ -123,8 +134,136 @@ async def build_staging_identity_directory(
                 if can_preview_supplier_release
                 else "No staging supplier profile is onboarded for this test number"
             ),
+            "can_preview_buyer_release": can_preview_buyer_release,
+            "buyer_release_block_reason": (
+                None
+                if can_preview_buyer_release
+                else "No active buyer-only profile is available for this test number"
+            ),
+            "can_release_test_identity": can_release_test_identity,
         }
     return directory
+
+
+async def build_staging_buyer_snapshot(
+    session: AsyncSession,
+    phone_e164: str,
+) -> dict[str, Any]:
+    user = (
+        await session.execute(
+            select(User).where(
+                User.phone.in_(phone_lookup_values(phone_e164, settings.default_country_code))
+            )
+        )
+    ).scalar_one_or_none()
+    buyer = None
+    if user:
+        buyer = (
+            await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+        ).scalar_one_or_none()
+    if not user or not buyer or user.role != UserRole.buyer:
+        raise LookupError("No buyer-only staging profile exists for this test number")
+
+    active_inquiries = int(
+        (
+            await session.execute(
+                select(func.count(Inquiry.id)).where(
+                    Inquiry.buyer_id == buyer.id,
+                    Inquiry.status.not_in(TERMINAL_INQUIRY_STATUSES),
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    pending_outbox = int(
+        (
+            await session.execute(
+                select(func.count(OutboundMessageOutbox.id)).where(
+                    OutboundMessageOutbox.to_phone.in_(
+                        phone_lookup_values(phone_e164, settings.default_country_code)
+                    ),
+                    OutboundMessageOutbox.status == OutboxStatus.pending,
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    failed_inbound_messages = int(
+        (
+            await session.execute(
+                select(func.count(MessageLog.id)).where(
+                    MessageLog.phone.in_(
+                        phone_lookup_values(phone_e164, settings.default_country_code)
+                    ),
+                    MessageLog.direction == MessageDirection.inbound,
+                    or_(
+                        MessageLog.source_environment == "staging",
+                        MessageLog.source_environment.is_(None),
+                    ),
+                    MessageLog.processed.is_(False),
+                    MessageLog.error_message.is_not(None),
+                    MessageLog.created_at >= buyer.created_at,
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    checks = [
+        _check(
+            "buyer_active",
+            "Buyer identity is active",
+            user.is_active,
+            "Reactivate the staging buyer before release",
+        ),
+        _check(
+            "active_inquiries",
+            "No active staging requests",
+            active_inquiries == 0,
+            f"{active_inquiries} active buyer request(s) remain in staging",
+        ),
+        _check(
+            "pending_outbox",
+            "No pending outbound messages",
+            pending_outbox == 0,
+            f"{pending_outbox} outbound message(s) remain",
+        ),
+        _check(
+            "failed_messages",
+            "No unresolved inbound failures",
+            failed_inbound_messages == 0,
+            f"{failed_inbound_messages} failed inbound message(s) need review",
+        ),
+    ]
+    profile = {
+        "source_user_id": user.id,
+        "source_buyer_id": buyer.id,
+        "phone_e164": phone_e164,
+        "user": {
+            "name": user.name,
+            "language": user.language,
+            "privacy_consent_at": (
+                user.privacy_consent_at.isoformat() if user.privacy_consent_at else None
+            ),
+            "privacy_policy_version": user.privacy_policy_version,
+            "privacy_consent_source": user.privacy_consent_source,
+        },
+        "buyer": {
+            "business_name": buyer.business_name,
+            "location": buyer.location,
+            "industry_type": buyer.industry_type,
+        },
+    }
+    revision = hashlib.sha256(
+        json.dumps(profile, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
+    return {
+        "source_environment": "staging",
+        "generated_at": datetime.now(UTC).isoformat(),
+        "source_revision": revision,
+        "ready": all(check["ok"] for check in checks),
+        "checks": checks,
+        "profile": profile,
+    }
 
 
 async def build_staging_supplier_snapshot(
@@ -337,6 +476,10 @@ async def load_staging_supplier_snapshot(phone_e164: str) -> dict[str, Any]:
     return await _staging_request("GET", f"/supplier-promotion-snapshots/{phone_e164}")
 
 
+async def load_staging_buyer_snapshot(phone_e164: str) -> dict[str, Any]:
+    return await _staging_request("GET", f"/buyer-promotion-snapshots/{phone_e164}")
+
+
 async def load_staging_identity_directory(
     phone_e164s: list[str],
 ) -> dict[str, dict[str, Any]]:
@@ -382,6 +525,27 @@ async def acknowledge_staging_supplier_promotion(
         return False
 
 
+async def acknowledge_staging_buyer_promotion(
+    source_buyer_id: str,
+    production_buyer_id: str,
+) -> bool:
+    try:
+        await _staging_request(
+            "POST",
+            f"/buyer-promotion-snapshots/{source_buyer_id}/promoted",
+            {"production_buyer_id": production_buyer_id},
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "staging_buyer_promotion_ack_failed",
+            source_buyer_id=source_buyer_id,
+            production_buyer_id=production_buyer_id,
+            error=str(exc),
+        )
+        return False
+
+
 async def mark_staging_supplier_promoted(
     session: AsyncSession,
     source_supplier_id: str,
@@ -407,3 +571,25 @@ async def mark_staging_supplier_promoted(
         place.is_active = False
     await session.commit()
     return {"status": "promoted", "source_supplier_id": supplier.id}
+
+
+async def mark_staging_buyer_promoted(
+    session: AsyncSession,
+    source_buyer_id: str,
+    production_buyer_id: str,
+) -> dict[str, Any]:
+    buyer = await session.get(Buyer, source_buyer_id)
+    if not buyer:
+        raise LookupError("Staging buyer was not found")
+    user = await session.get(User, buyer.user_id)
+    if not user or user.role != UserRole.buyer:
+        raise LookupError("Staging identity is no longer a buyer-only account")
+    user.is_active = False
+    buyer.metadata_json = {
+        **(buyer.metadata_json or {}),
+        "promotion_status": "promoted",
+        "promoted_to_production_at": datetime.now(UTC).isoformat(),
+        "production_buyer_id": production_buyer_id,
+    }
+    await session.commit()
+    return {"status": "promoted", "source_buyer_id": buyer.id}

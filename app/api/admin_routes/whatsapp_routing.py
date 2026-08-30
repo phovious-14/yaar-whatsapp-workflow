@@ -14,7 +14,7 @@ from app.core.config import settings
 from app.core.database import get_session
 from app.core.phone import PhoneNormalizationError, normalize_phone, phone_lookup_values
 from app.models.supplier_promotion import SupplierPromotion
-from app.models.user import Supplier, User, UserRole
+from app.models.user import Buyer, Supplier, User, UserRole
 from app.models.product_spec import ProductSchemaRelease
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.services.fastener_catalog import FASTENER_PRODUCTS_BY_ID
@@ -30,7 +30,9 @@ from app.services.supplier_product_offerings import (
 )
 from app.services.supplier_promotion import (
     SupplierPromotionUnavailable,
+    acknowledge_staging_buyer_promotion,
     acknowledge_staging_supplier_promotion,
+    load_staging_buyer_snapshot,
     load_staging_identity_directory,
     load_staging_supplier_snapshot,
 )
@@ -78,6 +80,17 @@ class ReleaseWhatsAppRoutingRulePayload(BaseModel):
 
 class ReleaseRequiredProductSchemasPayload(BaseModel):
     confirm_tested: bool = False
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class ReleaseBuyerRoutingRulePayload(BaseModel):
+    source_revision: str = Field(min_length=64, max_length=64)
+    confirm_profile_transfer: bool = False
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class ReleaseTestIdentityPayload(BaseModel):
+    confirm_release: bool = False
     notes: str | None = Field(default=None, max_length=1000)
 
 
@@ -177,6 +190,88 @@ def _product_release_dict(
         "state": state,
         "messages": [str(item.get("message") or "") for item in related],
         "ready": state == "ready",
+    }
+
+
+def _mark_routing_rule_released(
+    rule: WhatsAppRoutingRule,
+    *,
+    now: datetime,
+    notes: str | None,
+) -> None:
+    rule.target_environment = "production"
+    rule.enabled = False
+    rule.released_at = now
+    rule.released_by = settings.admin_username
+    rule.release_notes = notes.strip() if notes else None
+    rule.status_forward_until = None
+    rule.updated_by = settings.admin_username
+
+
+async def _production_buyer_conflicts(
+    session: AsyncSession,
+    phone_e164: str,
+) -> list[dict[str, str]]:
+    user = (
+        await session.execute(
+            select(User).where(
+                User.phone.in_(phone_lookup_values(phone_e164, settings.default_country_code))
+            )
+        )
+    ).scalar_one_or_none()
+    if not user:
+        return []
+    supplier = (
+        await session.execute(select(Supplier).where(Supplier.user_id == user.id))
+    ).scalar_one_or_none()
+    conflicts: list[dict[str, str]] = []
+    if user.role not in {UserRole.unknown, UserRole.buyer}:
+        conflicts.append(
+            {
+                "key": "production_role",
+                "message": f"Production phone already belongs to a {user.role} account",
+            }
+        )
+    if supplier:
+        conflicts.append(
+            {
+                "key": "production_supplier",
+                "message": "Production phone already has a supplier profile",
+            }
+        )
+    return conflicts
+
+
+def _buyer_promotion_preview_dict(
+    snapshot: dict[str, Any],
+    conflicts: list[dict[str, str]],
+) -> dict[str, Any]:
+    profile = snapshot.get("profile") or {}
+    buyer = profile.get("buyer") or {}
+    user = profile.get("user") or {}
+    return {
+        "source_revision": snapshot.get("source_revision"),
+        "ready": bool(snapshot.get("ready")) and not conflicts,
+        "checks": snapshot.get("checks") or [],
+        "conflicts": conflicts,
+        "profile": {
+            "phone_e164": profile.get("phone_e164"),
+            "display_name": user.get("name"),
+            "business_name": buyer.get("business_name"),
+            "location": buyer.get("location"),
+            "industry_type": buyer.get("industry_type"),
+            "consent_recorded": bool(user.get("privacy_consent_at")),
+        },
+        "transfer_scope": [
+            "Phone identity and buyer role",
+            "Consent and preferred language",
+            "Business, industry, and saved buyer location",
+        ],
+        "excluded_scope": [
+            "Staging inquiries and quotes",
+            "Message and workflow history",
+            "Test notification tokens",
+        ],
     }
 
 
@@ -579,7 +674,7 @@ async def get_whatsapp_routing_rules(
     identity_directory_available = True
     try:
         identities = await load_staging_identity_directory(
-            [rule.phone_e164 for rule in rules if rule.target_environment == "staging"]
+            [rule.phone_e164 for rule in rules]
         )
     except SupplierPromotionUnavailable:
         identities = {}
@@ -590,7 +685,9 @@ async def get_whatsapp_routing_rules(
             "staging_cleanup_pending": rule.id in pending_cleanup_rule_ids,
             "staging_identity": identities.get(rule.phone_e164) or {
                 "type": "unavailable" if not identity_directory_available else "unregistered",
+                "user_id": None,
                 "user_role": None,
+                "user_active": None,
                 "display_name": None,
                 "buyer_id": None,
                 "supplier_id": None,
@@ -602,6 +699,13 @@ async def get_whatsapp_routing_rules(
                     if not identity_directory_available
                     else "No staging supplier profile is onboarded for this test number"
                 ),
+                "can_preview_buyer_release": False,
+                "buyer_release_block_reason": (
+                    "Staging identity lookup is temporarily unavailable"
+                    if not identity_directory_available
+                    else "No active buyer-only profile is available for this test number"
+                ),
+                "can_release_test_identity": identity_directory_available,
             },
         }
         for rule in rules
@@ -739,6 +843,180 @@ async def delete_whatsapp_routing_rule(
     await session.commit()
     whatsapp_routing_registry.invalidate()
     return {"status": "quarantined", "id": rule.id}
+
+
+@router.post("/admin/api/settings/whatsapp-routing/numbers/{rule_id}/release/buyer/preview")
+async def preview_whatsapp_buyer_release(
+    rule_id: str,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    _require_production_routing_environment()
+    rule = await session.get(WhatsAppRoutingRule, rule_id)
+    if not rule or rule.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Routing number not found")
+    if rule.released_at or rule.target_environment == "production":
+        raise HTTPException(status_code=409, detail="This identity is already in production")
+    try:
+        snapshot = await load_staging_buyer_snapshot(rule.phone_e164)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SupplierPromotionUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    conflicts = await _production_buyer_conflicts(session, rule.phone_e164)
+    return _buyer_promotion_preview_dict(snapshot, conflicts)
+
+
+@router.post("/admin/api/settings/whatsapp-routing/numbers/{rule_id}/release/buyer/confirm")
+async def release_whatsapp_buyer(
+    rule_id: str,
+    data: ReleaseBuyerRoutingRulePayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    _require_production_routing_environment()
+    if not data.confirm_profile_transfer:
+        raise HTTPException(status_code=422, detail="Confirm the buyer profile transfer")
+    rule = await session.get(WhatsAppRoutingRule, rule_id)
+    if not rule or rule.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Routing number not found")
+    if rule.released_at or rule.target_environment == "production":
+        return {"status": "already_released", "rule": _routing_rule_dict(rule)}
+
+    try:
+        snapshot = await load_staging_buyer_snapshot(rule.phone_e164)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SupplierPromotionUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if snapshot.get("source_revision") != data.source_revision or not snapshot.get("ready"):
+        raise HTTPException(
+            status_code=409,
+            detail="The staging buyer changed or has active work. Preview the release again.",
+        )
+    conflicts = await _production_buyer_conflicts(session, rule.phone_e164)
+    if conflicts:
+        raise HTTPException(status_code=409, detail=conflicts[0]["message"])
+
+    profile = snapshot.get("profile") or {}
+    user_data = profile.get("user") or {}
+    buyer_data = profile.get("buyer") or {}
+    user = (
+        await session.execute(
+            select(User).where(
+                User.phone.in_(phone_lookup_values(rule.phone_e164, settings.default_country_code))
+            )
+        )
+    ).scalar_one_or_none()
+    if not user:
+        user = User(phone=rule.phone_e164, role=UserRole.buyer)
+        session.add(user)
+    user.phone = rule.phone_e164
+    user.name = user.name or user_data.get("name")
+    user.language = user.language or user_data.get("language") or settings.default_buyer_language
+    user.role = UserRole.buyer
+    user.is_active = True
+    user.privacy_consent_at = user.privacy_consent_at or _parsed_optional_datetime(
+        user_data.get("privacy_consent_at")
+    )
+    user.privacy_policy_version = (
+        user.privacy_policy_version or user_data.get("privacy_policy_version")
+    )
+    user.privacy_consent_source = (
+        user.privacy_consent_source or user_data.get("privacy_consent_source")
+    )
+    await session.flush()
+
+    buyer = (
+        await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+    ).scalar_one_or_none()
+    if not buyer:
+        buyer = Buyer(user_id=user.id, metadata_json={})
+        session.add(buyer)
+    buyer.business_name = buyer.business_name or buyer_data.get("business_name")
+    buyer.location = buyer.location or buyer_data.get("location")
+    buyer.industry_type = buyer.industry_type or buyer_data.get("industry_type")
+    now = datetime.now(UTC)
+    buyer.metadata_json = {
+        **(buyer.metadata_json or {}),
+        "onboarding_source": "staging_promotion",
+        "source_staging_user_id": profile.get("source_user_id"),
+        "source_staging_buyer_id": profile.get("source_buyer_id"),
+        "source_revision": snapshot.get("source_revision"),
+        "promoted_from_staging_at": now.isoformat(),
+    }
+    await session.flush()
+
+    before = _routing_rule_dict(rule)
+    _mark_routing_rule_released(rule, now=now, notes=data.notes)
+    audit_admin(
+        session,
+        "whatsapp_buyer_released_to_production",
+        "whatsapp_routing_rule",
+        rule.id,
+        {
+            "before": before,
+            "after": _routing_rule_dict(rule),
+            "buyer_id": buyer.id,
+            "source_buyer_id": profile.get("source_buyer_id"),
+            "source_revision": snapshot.get("source_revision"),
+        },
+    )
+    await session.commit()
+    whatsapp_routing_registry.invalidate()
+    staging_acknowledged = await acknowledge_staging_buyer_promotion(
+        str(profile.get("source_buyer_id") or ""),
+        buyer.id,
+    )
+    return {
+        "status": "released",
+        "rule": _routing_rule_dict(rule),
+        "buyer_id": buyer.id,
+        "staging_acknowledged": staging_acknowledged,
+    }
+
+
+@router.post("/admin/api/settings/whatsapp-routing/numbers/{rule_id}/release/identity")
+async def release_whatsapp_test_identity(
+    rule_id: str,
+    data: ReleaseTestIdentityPayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    _require_production_routing_environment()
+    if not data.confirm_release:
+        raise HTTPException(status_code=422, detail="Confirm ending the staging test route")
+    rule = await session.get(WhatsAppRoutingRule, rule_id)
+    if not rule or rule.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Routing number not found")
+    if rule.released_at or rule.target_environment == "production":
+        return {"status": "already_released", "rule": _routing_rule_dict(rule)}
+    try:
+        identity = (await load_staging_identity_directory([rule.phone_e164])).get(rule.phone_e164)
+    except SupplierPromotionUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if not identity or identity.get("type") not in {"registered", "unregistered"}:
+        raise HTTPException(
+            status_code=409,
+            detail="Use the buyer or supplier promotion action for this staging identity",
+        )
+    now = datetime.now(UTC)
+    before = _routing_rule_dict(rule)
+    _mark_routing_rule_released(rule, now=now, notes=data.notes)
+    audit_admin(
+        session,
+        "whatsapp_test_identity_released_to_production",
+        "whatsapp_routing_rule",
+        rule.id,
+        {
+            "before": before,
+            "after": _routing_rule_dict(rule),
+            "staging_identity_type": identity.get("type"),
+        },
+    )
+    await session.commit()
+    whatsapp_routing_registry.invalidate()
+    return {"status": "released", "rule": _routing_rule_dict(rule)}
 
 
 @router.post("/admin/api/settings/whatsapp-routing/numbers/{rule_id}/release/preview")
@@ -1181,13 +1459,7 @@ async def release_whatsapp_routing_rule(
         raise HTTPException(status_code=409, detail=f"Staging profile cannot be copied: {exc}") from exc
 
     before = _routing_rule_dict(rule)
-    rule.target_environment = "production"
-    rule.enabled = False
-    rule.released_at = now
-    rule.released_by = settings.admin_username
-    rule.release_notes = data.notes.strip() if data.notes else None
-    rule.status_forward_until = None
-    rule.updated_by = settings.admin_username
+    _mark_routing_rule_released(rule, now=now, notes=data.notes)
     promotion.status = "completed"
     promotion.production_supplier_id = supplier.id
     promotion.notes = data.notes.strip() if data.notes else None
