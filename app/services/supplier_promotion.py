@@ -266,6 +266,51 @@ async def build_staging_buyer_snapshot(
     }
 
 
+async def build_staging_rollback_snapshot(
+    session: AsyncSession,
+    phone_e164: str,
+) -> dict[str, Any]:
+    """Describe the staging identity that a released test route can return to."""
+    directory = await build_staging_identity_directory(session, [phone_e164])
+    identity = directory.get(phone_e164) or {"type": "unregistered"}
+    identity_type = str(identity.get("type") or "unregistered")
+    supported = identity_type in {"supplier", "buyer", "registered", "unregistered"}
+    source_id = (
+        identity.get("supplier_id")
+        if identity_type == "supplier"
+        else identity.get("buyer_id")
+        if identity_type == "buyer"
+        else identity.get("user_id")
+    )
+    checks = [
+        _check(
+            "identity_supported",
+            "Staging identity can be restored",
+            supported,
+            "Resolve the mixed or invalid staging role before rollback",
+        )
+    ]
+    profile = {
+        "phone_e164": phone_e164,
+        "identity_type": identity_type,
+        "source_identity_id": source_id,
+        "display_name": identity.get("display_name"),
+        "supplier_shop_name": identity.get("supplier_shop_name"),
+        "currently_active": bool(identity.get("user_active")),
+    }
+    revision = hashlib.sha256(
+        json.dumps(profile, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
+    return {
+        "source_environment": "staging",
+        "generated_at": datetime.now(UTC).isoformat(),
+        "source_revision": revision,
+        "ready": all(check["ok"] for check in checks),
+        "checks": checks,
+        "profile": profile,
+    }
+
+
 async def build_staging_supplier_snapshot(
     session: AsyncSession,
     phone_e164: str,
@@ -480,6 +525,10 @@ async def load_staging_buyer_snapshot(phone_e164: str) -> dict[str, Any]:
     return await _staging_request("GET", f"/buyer-promotion-snapshots/{phone_e164}")
 
 
+async def load_staging_rollback_snapshot(phone_e164: str) -> dict[str, Any]:
+    return await _staging_request("GET", f"/test-identity-rollbacks/{phone_e164}")
+
+
 async def load_staging_identity_directory(
     phone_e164s: list[str],
 ) -> dict[str, dict[str, Any]]:
@@ -546,6 +595,32 @@ async def acknowledge_staging_buyer_promotion(
         return False
 
 
+async def reactivate_staging_test_identity(
+    phone_e164: str,
+    *,
+    expected_identity_type: str,
+    expected_source_identity_id: str | None,
+) -> bool:
+    try:
+        await _staging_request(
+            "POST",
+            f"/test-identity-rollbacks/{phone_e164}",
+            {
+                "expected_identity_type": expected_identity_type,
+                "expected_source_identity_id": expected_source_identity_id,
+            },
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "staging_test_identity_reactivation_failed",
+            phone_e164=phone_e164,
+            identity_type=expected_identity_type,
+            error=str(exc),
+        )
+        return False
+
+
 async def mark_staging_supplier_promoted(
     session: AsyncSession,
     source_supplier_id: str,
@@ -593,3 +668,67 @@ async def mark_staging_buyer_promoted(
     }
     await session.commit()
     return {"status": "promoted", "source_buyer_id": buyer.id}
+
+
+async def restore_staging_test_identity(
+    session: AsyncSession,
+    phone_e164: str,
+    *,
+    expected_identity_type: str,
+    expected_source_identity_id: str | None,
+) -> dict[str, Any]:
+    snapshot = await build_staging_rollback_snapshot(session, phone_e164)
+    profile = snapshot["profile"]
+    if not snapshot["ready"]:
+        raise LookupError("The staging identity cannot be restored safely")
+    if profile["identity_type"] != expected_identity_type:
+        raise LookupError("The staging identity changed. Preview rollback again")
+    if profile.get("source_identity_id") != expected_source_identity_id:
+        raise LookupError("The staging profile changed. Preview rollback again")
+
+    now = datetime.now(UTC)
+    identity_type = profile["identity_type"]
+    source_id = profile.get("source_identity_id")
+    if identity_type == "supplier":
+        supplier = await session.get(Supplier, source_id)
+        if not supplier:
+            raise LookupError("Staging supplier was not found")
+        user = await session.get(User, supplier.user_id)
+        if not user or user.role not in {UserRole.supplier, UserRole.both}:
+            raise LookupError("Staging supplier ownership changed")
+        supplier.is_active = True
+        user.is_active = True
+        supplier.metadata_json = {
+            **(supplier.metadata_json or {}),
+            "onboarding_status": "active",
+            "promotion_status": "rolled_back_to_staging",
+            "rolled_back_from_production_at": now.isoformat(),
+        }
+        place = await primary_supplier_place(session, supplier.id)
+        if place:
+            place.is_active = True
+    elif identity_type == "buyer":
+        buyer = await session.get(Buyer, source_id)
+        if not buyer:
+            raise LookupError("Staging buyer was not found")
+        user = await session.get(User, buyer.user_id)
+        if not user or user.role != UserRole.buyer:
+            raise LookupError("Staging buyer ownership changed")
+        user.is_active = True
+        buyer.metadata_json = {
+            **(buyer.metadata_json or {}),
+            "promotion_status": "rolled_back_to_staging",
+            "rolled_back_from_production_at": now.isoformat(),
+        }
+    elif identity_type == "registered":
+        user = await session.get(User, source_id)
+        if not user:
+            raise LookupError("Staging user was not found")
+        user.is_active = True
+
+    await session.commit()
+    return {
+        "status": "restored",
+        "identity_type": identity_type,
+        "source_identity_id": source_id,
+    }
