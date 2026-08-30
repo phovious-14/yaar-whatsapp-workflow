@@ -1037,6 +1037,12 @@ Production actions are based on the staging identity, not the routing label:
   or login.
 - A mixed buyer/supplier identity is blocked for manual role resolution.
 - Expiry and quarantine never promote an identity automatically.
+- A released test can be returned to staging through an explicit rollback preview
+  and confirmation. The route receives a new 30-day staging window. Promoted
+  suppliers or buyers are paused in production and reactivated in staging only
+  when no active production requests or pending messages remain. Production
+  records and audit history are retained. Tester-only rollback changes routing
+  without modifying production profile data.
 
 - `GET /admin/api/settings/whatsapp-routing`
 - `POST /admin/api/settings/whatsapp-routing/numbers`
@@ -1051,6 +1057,8 @@ Production actions are based on the staging identity, not the routing label:
 - `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/buyer/preview`
 - `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/buyer/confirm`
 - `POST /admin/api/settings/whatsapp-routing/numbers/{id}/release/identity`
+- `POST /admin/api/settings/whatsapp-routing/numbers/{id}/rollback/preview`
+- `POST /admin/api/settings/whatsapp-routing/numbers/{id}/rollback/confirm`
 - `POST /admin/api/settings/whatsapp-routing/check`
 
 Cross-environment schema delivery uses OIDC-protected internal endpoints:
@@ -1060,6 +1068,8 @@ Cross-environment schema delivery uses OIDC-protected internal endpoints:
 - `POST /api/v1/internal/product-schema-releases/activate` publishes the candidate live
 - `GET /api/v1/internal/buyer-promotion-snapshots/{phone}` reads a revisioned buyer profile
 - `POST /api/v1/internal/buyer-promotion-snapshots/{buyer_id}/promoted` retires the staging buyer after production commits
+- `GET /api/v1/internal/test-identity-rollbacks/{phone}` previews the staging identity to restore
+- `POST /api/v1/internal/test-identity-rollbacks/{phone}` reactivates the revision-checked staging identity
 
 ### Admin credits and email
 

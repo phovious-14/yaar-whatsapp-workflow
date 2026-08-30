@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agentic.spec_templates import ProductTemplate
@@ -15,6 +15,9 @@ from app.core.database import get_session
 from app.core.phone import PhoneNormalizationError, normalize_phone, phone_lookup_values
 from app.models.supplier_promotion import SupplierPromotion
 from app.models.user import Buyer, Supplier, User, UserRole
+from app.models.inquiry import Inquiry
+from app.models.outbox import OutboundMessageOutbox, OutboxStatus
+from app.models.supplier_delivery import InquirySupplierRoute
 from app.models.product_spec import ProductSchemaRelease
 from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.services.fastener_catalog import FASTENER_PRODUCTS_BY_ID
@@ -34,8 +37,11 @@ from app.services.supplier_promotion import (
     acknowledge_staging_supplier_promotion,
     load_staging_buyer_snapshot,
     load_staging_identity_directory,
+    load_staging_rollback_snapshot,
     load_staging_supplier_snapshot,
+    reactivate_staging_test_identity,
 )
+from app.services.inquiry_policy import TERMINAL_INQUIRY_STATUSES
 from app.services.whatsapp_routing_registry import whatsapp_routing_registry
 
 
@@ -92,6 +98,17 @@ class ReleaseBuyerRoutingRulePayload(BaseModel):
 class ReleaseTestIdentityPayload(BaseModel):
     confirm_release: bool = False
     notes: str | None = Field(default=None, max_length=1000)
+
+
+class RollbackTestRoutingRulePayload(BaseModel):
+    source_revision: str = Field(min_length=64, max_length=64)
+    confirm_rollback: bool = False
+    expires_in_days: int = Field(default=30, ge=1, le=90)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+def _rollback_check(key: str, label: str, ok: bool, detail: str) -> dict[str, Any]:
+    return {"key": key, "label": label, "ok": ok, "detail": detail}
 
 
 def _require_production_routing_environment() -> None:
@@ -208,6 +225,22 @@ def _mark_routing_rule_released(
     rule.updated_by = settings.admin_username
 
 
+def _mark_routing_rule_returned_to_staging(
+    rule: WhatsAppRoutingRule,
+    *,
+    now: datetime,
+    expires_in_days: int,
+) -> None:
+    rule.target_environment = "staging"
+    rule.enabled = True
+    rule.expires_at = now + timedelta(days=expires_in_days)
+    rule.released_at = None
+    rule.released_by = None
+    rule.release_notes = None
+    rule.status_forward_until = None
+    rule.updated_by = settings.admin_username
+
+
 async def _production_buyer_conflicts(
     session: AsyncSession,
     phone_e164: str,
@@ -272,6 +305,175 @@ def _buyer_promotion_preview_dict(
             "Message and workflow history",
             "Test notification tokens",
         ],
+    }
+
+
+async def _production_rollback_assessment(
+    session: AsyncSession,
+    rule: WhatsAppRoutingRule,
+    staging_snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    profile = staging_snapshot.get("profile") or {}
+    identity_type = str(profile.get("identity_type") or "unregistered")
+    source_identity_id = profile.get("source_identity_id")
+    checks = list(staging_snapshot.get("checks") or [])
+    user = (
+        await session.execute(
+            select(User).where(
+                User.phone.in_(phone_lookup_values(rule.phone_e164, settings.default_country_code))
+            )
+        )
+    ).scalar_one_or_none()
+    buyer = None
+    supplier = None
+    mode = "route_only"
+    if user:
+        buyer = (
+            await session.execute(select(Buyer).where(Buyer.user_id == user.id))
+        ).scalar_one_or_none()
+        supplier = (
+            await session.execute(select(Supplier).where(Supplier.user_id == user.id))
+        ).scalar_one_or_none()
+
+    if identity_type == "supplier":
+        mode = "promoted_supplier"
+        transferred = bool(
+            user
+            and supplier
+            and user.role in {UserRole.supplier, UserRole.both}
+            and str((supplier.metadata_json or {}).get("source_staging_supplier_id") or "")
+            == str(source_identity_id or "")
+        )
+        checks.append(
+            _rollback_check(
+                "production_supplier",
+                "Production supplier matches the staging source",
+                transferred,
+                "The production supplier link changed; resolve it before rollback",
+            )
+        )
+        active_work = 0
+        if supplier:
+            active_work = int(
+                (
+                    await session.execute(
+                        select(func.count(InquirySupplierRoute.id))
+                        .join(Inquiry, Inquiry.id == InquirySupplierRoute.inquiry_id)
+                        .where(
+                            InquirySupplierRoute.supplier_id == supplier.id,
+                            Inquiry.status.not_in(TERMINAL_INQUIRY_STATUSES),
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+        checks.append(
+            _rollback_check(
+                "production_work",
+                "No active production supplier work",
+                active_work == 0,
+                f"{active_work} active production request(s) still involve this supplier",
+            )
+        )
+    elif identity_type == "buyer":
+        mode = "promoted_buyer"
+        transferred = bool(
+            user
+            and buyer
+            and user.role == UserRole.buyer
+            and str((buyer.metadata_json or {}).get("source_staging_buyer_id") or "")
+            == str(source_identity_id or "")
+        )
+        checks.append(
+            _rollback_check(
+                "production_buyer",
+                "Production buyer matches the staging source",
+                transferred,
+                "The production buyer link changed; resolve it before rollback",
+            )
+        )
+        active_work = 0
+        if buyer:
+            active_work = int(
+                (
+                    await session.execute(
+                        select(func.count(Inquiry.id)).where(
+                            Inquiry.buyer_id == buyer.id,
+                            Inquiry.status.not_in(TERMINAL_INQUIRY_STATUSES),
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+        checks.append(
+            _rollback_check(
+                "production_work",
+                "No active production buyer requests",
+                active_work == 0,
+                f"{active_work} active production request(s) still belong to this buyer",
+            )
+        )
+
+    if mode != "route_only":
+        pending_outbox = int(
+            (
+                await session.execute(
+                    select(func.count(OutboundMessageOutbox.id)).where(
+                        OutboundMessageOutbox.to_phone.in_(
+                            phone_lookup_values(rule.phone_e164, settings.default_country_code)
+                        ),
+                        OutboundMessageOutbox.status == OutboxStatus.pending,
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        checks.append(
+            _rollback_check(
+                "production_outbox",
+                "No pending production messages",
+                pending_outbox == 0,
+                f"{pending_outbox} production message(s) are waiting to send",
+            )
+        )
+
+    ready = bool(staging_snapshot.get("ready")) and all(check.get("ok") for check in checks)
+    return {
+        "source_revision": staging_snapshot.get("source_revision"),
+        "ready": ready,
+        "mode": mode,
+        "checks": checks,
+        "profile": profile,
+        "consequences": (
+            [
+                "WhatsApp test traffic returns to staging for 30 days",
+                "The promoted production supplier is paused, not deleted",
+                "Production inquiries, quotes, and audit history are preserved",
+            ]
+            if mode == "promoted_supplier"
+            else [
+                "WhatsApp test traffic returns to staging for 30 days",
+                "The promoted production buyer login is paused, not deleted",
+                "Production inquiries, quotes, and audit history are preserved",
+            ]
+            if mode == "promoted_buyer"
+            else [
+                "WhatsApp test traffic returns to staging for 30 days",
+                "No production user or profile data is changed",
+                "A future production release remains explicit",
+            ]
+        ),
+        "_user": user,
+        "_buyer": buyer,
+        "_supplier": supplier,
+    }
+
+
+def _rollback_preview_dict(assessment: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in assessment.items()
+        if not key.startswith("_")
     }
 
 
@@ -1017,6 +1219,141 @@ async def release_whatsapp_test_identity(
     await session.commit()
     whatsapp_routing_registry.invalidate()
     return {"status": "released", "rule": _routing_rule_dict(rule)}
+
+
+@router.post("/admin/api/settings/whatsapp-routing/numbers/{rule_id}/rollback/preview")
+async def preview_whatsapp_test_rollback(
+    rule_id: str,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    _require_production_routing_environment()
+    rule = await session.get(WhatsAppRoutingRule, rule_id)
+    if not rule or rule.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Routing number not found")
+    if rule.target_environment != "production" or not rule.released_at:
+        raise HTTPException(status_code=409, detail="Only a released production test route can be rolled back")
+    try:
+        staging_snapshot = await load_staging_rollback_snapshot(rule.phone_e164)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SupplierPromotionUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    assessment = await _production_rollback_assessment(session, rule, staging_snapshot)
+    return _rollback_preview_dict(assessment)
+
+
+@router.post("/admin/api/settings/whatsapp-routing/numbers/{rule_id}/rollback/confirm")
+async def rollback_whatsapp_test_to_staging(
+    rule_id: str,
+    data: RollbackTestRoutingRulePayload,
+    session: AsyncSession = Depends(get_session),
+    authenticated: bool = Depends(check_admin_auth),
+):
+    _require_production_routing_environment()
+    if not data.confirm_rollback:
+        raise HTTPException(status_code=422, detail="Confirm returning this test identity to staging")
+    rule = await session.get(WhatsAppRoutingRule, rule_id)
+    if not rule or rule.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Routing number not found")
+    if rule.target_environment != "production" or not rule.released_at:
+        return {"status": "already_in_staging", "rule": _routing_rule_dict(rule)}
+
+    try:
+        staging_snapshot = await load_staging_rollback_snapshot(rule.phone_e164)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SupplierPromotionUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if staging_snapshot.get("source_revision") != data.source_revision:
+        raise HTTPException(status_code=409, detail="The staging identity changed. Preview rollback again")
+    assessment = await _production_rollback_assessment(session, rule, staging_snapshot)
+    if not assessment["ready"]:
+        failed = next(
+            (check for check in assessment["checks"] if not check.get("ok")),
+            None,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail=(failed or {}).get("detail") or "Rollback checks did not pass",
+        )
+
+    profile = assessment["profile"]
+    staging_restored = await reactivate_staging_test_identity(
+        rule.phone_e164,
+        expected_identity_type=profile["identity_type"],
+        expected_source_identity_id=profile.get("source_identity_id"),
+    )
+    if not staging_restored:
+        raise HTTPException(
+            status_code=503,
+            detail="Staging could not reactivate this identity. Production remains unchanged",
+        )
+
+    now = datetime.now(UTC)
+    mode = assessment["mode"]
+    user = assessment.get("_user")
+    buyer = assessment.get("_buyer")
+    supplier = assessment.get("_supplier")
+    if mode == "promoted_supplier" and supplier and user:
+        supplier.is_active = False
+        user.is_active = False
+        supplier.metadata_json = {
+            **(supplier.metadata_json or {}),
+            "promotion_status": "rolled_back_to_staging",
+            "rolled_back_to_staging_at": now.isoformat(),
+        }
+        promotion = (
+            await session.execute(
+                select(SupplierPromotion)
+                .where(SupplierPromotion.routing_rule_id == rule.id)
+                .order_by(SupplierPromotion.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if promotion:
+            promotion.status = "rolled_back"
+            promotion.last_error = None
+    elif mode == "promoted_buyer" and buyer and user:
+        user.is_active = False
+        buyer.metadata_json = {
+            **(buyer.metadata_json or {}),
+            "promotion_status": "rolled_back_to_staging",
+            "rolled_back_to_staging_at": now.isoformat(),
+        }
+
+    before = _routing_rule_dict(rule)
+    previous_release = {
+        "released_at": rule.released_at.isoformat() if rule.released_at else None,
+        "released_by": rule.released_by,
+        "release_notes": rule.release_notes,
+    }
+    _mark_routing_rule_returned_to_staging(
+        rule,
+        now=now,
+        expires_in_days=data.expires_in_days,
+    )
+    audit_admin(
+        session,
+        "whatsapp_test_identity_rolled_back_to_staging",
+        "whatsapp_routing_rule",
+        rule.id,
+        {
+            "before": before,
+            "after": _routing_rule_dict(rule),
+            "mode": mode,
+            "source_revision": data.source_revision,
+            "previous_release": previous_release,
+            "notes": data.notes.strip() if data.notes else None,
+        },
+    )
+    await session.commit()
+    whatsapp_routing_registry.invalidate()
+    return {
+        "status": "rolled_back",
+        "mode": mode,
+        "rule": _routing_rule_dict(rule),
+    }
 
 
 @router.post("/admin/api/settings/whatsapp-routing/numbers/{rule_id}/release/preview")

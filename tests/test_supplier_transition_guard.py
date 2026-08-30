@@ -10,12 +10,14 @@ from app.api.routes import admin as admin_routes
 from app.api.routes.admin import (
     ReleaseBuyerRoutingRulePayload,
     ReleaseTestIdentityPayload,
+    RollbackTestRoutingRulePayload,
     ReleaseWhatsAppRoutingRulePayload,
     _assert_staging_tester_identity,
     _assert_supplier_phone_can_activate,
     release_whatsapp_buyer,
     release_whatsapp_routing_rule,
     release_whatsapp_test_identity,
+    rollback_whatsapp_test_to_staging,
 )
 from app.api.routes.internal import list_whatsapp_testers
 from app.models.product_spec import ProductSchemaRelease
@@ -26,6 +28,7 @@ from app.services.production_tester_directory import ProductionTesterDirectory
 from app.services.supplier_promotion import (
     build_staging_buyer_snapshot,
     build_staging_identity_directory,
+    restore_staging_test_identity,
 )
 
 
@@ -326,6 +329,285 @@ async def test_tester_only_release_does_not_create_a_production_identity() -> No
     assert rule.target_environment == "production"
     assert not any(isinstance(record, (User, Buyer, Supplier)) for record in added)
     session.execute.assert_not_called()
+    session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_rollback_promoted_buyer_pauses_production_and_restores_staging_route() -> None:
+    released_at = datetime.now(UTC) - timedelta(hours=2)
+    rule = WhatsAppRoutingRule(
+        id="77777777-7777-4777-8777-777777777777",
+        country_code="91",
+        national_number="9974628189",
+        phone_e164="919974628189",
+        target_environment="production",
+        label="QA Buyer",
+        enabled=False,
+        released_at=released_at,
+        released_by="admin",
+    )
+    user = User(
+        id="88888888-8888-4888-8888-888888888888",
+        phone=rule.phone_e164,
+        role=UserRole.buyer,
+        is_active=True,
+    )
+    buyer = Buyer(
+        id="99999999-9999-4999-8999-999999999999",
+        user_id=user.id,
+        metadata_json={"source_staging_buyer_id": "source-buyer"},
+    )
+    snapshot = {
+        "source_revision": "b" * 64,
+        "ready": True,
+        "checks": [{"key": "identity_supported", "label": "Supported", "ok": True, "detail": ""}],
+        "profile": {
+            "phone_e164": rule.phone_e164,
+            "identity_type": "buyer",
+            "source_identity_id": "source-buyer",
+        },
+    }
+    assessment = {
+        "source_revision": "b" * 64,
+        "ready": True,
+        "mode": "promoted_buyer",
+        "checks": snapshot["checks"],
+        "profile": snapshot["profile"],
+        "consequences": [],
+        "_user": user,
+        "_buyer": buyer,
+        "_supplier": None,
+    }
+    session = AsyncMock()
+    session.get.return_value = rule
+    session.add = MagicMock()
+
+    with (
+        patch("app.api.admin_routes.whatsapp_routing.settings.app_env", "production"),
+        patch(
+            "app.api.admin_routes.whatsapp_routing.load_staging_rollback_snapshot",
+            AsyncMock(return_value=snapshot),
+        ),
+        patch(
+            "app.api.admin_routes.whatsapp_routing._production_rollback_assessment",
+            AsyncMock(return_value=assessment),
+        ),
+        patch(
+            "app.api.admin_routes.whatsapp_routing.reactivate_staging_test_identity",
+            AsyncMock(return_value=True),
+        ) as restore_staging,
+    ):
+        response = await rollback_whatsapp_test_to_staging(
+            rule.id,
+            RollbackTestRoutingRulePayload(
+                source_revision="b" * 64,
+                confirm_rollback=True,
+                expires_in_days=30,
+                notes="More buyer testing required",
+            ),
+            session,
+            True,
+        )
+
+    assert response["status"] == "rolled_back"
+    assert response["mode"] == "promoted_buyer"
+    assert rule.target_environment == "staging"
+    assert rule.enabled is True
+    assert rule.released_at is None
+    assert rule.expires_at > datetime.now(UTC) + timedelta(days=29)
+    assert user.is_active is False
+    assert buyer.metadata_json["promotion_status"] == "rolled_back_to_staging"
+    restore_staging.assert_awaited_once_with(
+        rule.phone_e164,
+        expected_identity_type="buyer",
+        expected_source_identity_id="source-buyer",
+    )
+    session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_rollback_stops_before_staging_reactivation_when_production_work_exists() -> None:
+    rule = WhatsAppRoutingRule(
+        id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        country_code="91",
+        national_number="9276818825",
+        phone_e164="919276818825",
+        target_environment="production",
+        enabled=False,
+        released_at=datetime.now(UTC),
+    )
+    snapshot = {
+        "source_revision": "c" * 64,
+        "ready": True,
+        "profile": {
+            "phone_e164": rule.phone_e164,
+            "identity_type": "supplier",
+            "source_identity_id": "source-supplier",
+        },
+    }
+    blocked = {
+        "source_revision": "c" * 64,
+        "ready": False,
+        "mode": "promoted_supplier",
+        "checks": [
+            {
+                "key": "production_work",
+                "label": "No active production supplier work",
+                "ok": False,
+                "detail": "1 active production request(s) still involve this supplier",
+            }
+        ],
+        "profile": snapshot["profile"],
+        "_user": None,
+        "_buyer": None,
+        "_supplier": None,
+    }
+    session = AsyncMock()
+    session.get.return_value = rule
+
+    with (
+        patch("app.api.admin_routes.whatsapp_routing.settings.app_env", "production"),
+        patch(
+            "app.api.admin_routes.whatsapp_routing.load_staging_rollback_snapshot",
+            AsyncMock(return_value=snapshot),
+        ),
+        patch(
+            "app.api.admin_routes.whatsapp_routing._production_rollback_assessment",
+            AsyncMock(return_value=blocked),
+        ),
+        patch(
+            "app.api.admin_routes.whatsapp_routing.reactivate_staging_test_identity",
+            AsyncMock(),
+        ) as restore_staging,
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await rollback_whatsapp_test_to_staging(
+                rule.id,
+                RollbackTestRoutingRulePayload(
+                    source_revision="c" * 64,
+                    confirm_rollback=True,
+                ),
+                session,
+                True,
+            )
+
+    assert exc.value.status_code == 409
+    assert "active production request" in exc.value.detail
+    assert rule.target_environment == "production"
+    restore_staging.assert_not_awaited()
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rollback_assessment_detects_live_supplier_work() -> None:
+    from app.api.admin_routes.whatsapp_routing import _production_rollback_assessment
+
+    rule = WhatsAppRoutingRule(
+        id="dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        country_code="91",
+        national_number="9276818825",
+        phone_e164="919276818825",
+        target_environment="production",
+        enabled=False,
+        released_at=datetime.now(UTC),
+    )
+    user = User(
+        id="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        phone=rule.phone_e164,
+        role=UserRole.supplier,
+        is_active=True,
+    )
+    supplier = Supplier(
+        id="ffffffff-ffff-4fff-8fff-ffffffffffff",
+        user_id=user.id,
+        shop_name="ABC Fasteners",
+        is_active=True,
+        metadata_json={"source_staging_supplier_id": "source-supplier"},
+    )
+    user_result = MagicMock()
+    user_result.scalar_one_or_none.return_value = user
+    buyer_result = MagicMock()
+    buyer_result.scalar_one_or_none.return_value = None
+    supplier_result = MagicMock()
+    supplier_result.scalar_one_or_none.return_value = supplier
+    active_count = MagicMock()
+    active_count.scalar_one.return_value = 1
+    empty_count = MagicMock()
+    empty_count.scalar_one.return_value = 0
+    session = AsyncMock()
+    session.execute.side_effect = [
+        user_result,
+        buyer_result,
+        supplier_result,
+        active_count,
+        empty_count,
+    ]
+    snapshot = {
+        "source_revision": "d" * 64,
+        "ready": True,
+        "checks": [{"key": "identity_supported", "label": "Supported", "ok": True, "detail": ""}],
+        "profile": {
+            "phone_e164": rule.phone_e164,
+            "identity_type": "supplier",
+            "source_identity_id": "source-supplier",
+        },
+    }
+
+    assessment = await _production_rollback_assessment(session, rule, snapshot)
+
+    assert assessment["ready"] is False
+    work_check = next(check for check in assessment["checks"] if check["key"] == "production_work")
+    assert work_check["ok"] is False
+    assert "1 active production request" in work_check["detail"]
+
+
+@pytest.mark.asyncio
+async def test_staging_supplier_is_reactivated_by_rollback() -> None:
+    user = User(
+        id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        phone="919276818825",
+        role=UserRole.supplier,
+        is_active=False,
+    )
+    supplier = Supplier(
+        id="cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        user_id=user.id,
+        shop_name="ABC Fasteners",
+        is_active=False,
+        metadata_json={"onboarding_status": "promoted"},
+    )
+    user_result = MagicMock()
+    user_result.scalars.return_value = [user]
+    buyer_result = MagicMock()
+    buyer_result.scalars.return_value = []
+    supplier_result = MagicMock()
+    supplier_result.scalars.return_value = [supplier]
+    session = AsyncMock()
+    session.execute.side_effect = [user_result, buyer_result, supplier_result]
+
+    async def get_record(model, record_id):
+        if model is Supplier and record_id == supplier.id:
+            return supplier
+        if model is User and record_id == user.id:
+            return user
+        return None
+
+    session.get.side_effect = get_record
+    with patch(
+        "app.services.supplier_promotion.primary_supplier_place",
+        AsyncMock(return_value=None),
+    ):
+        response = await restore_staging_test_identity(
+            session,
+            user.phone,
+            expected_identity_type="supplier",
+            expected_source_identity_id=supplier.id,
+        )
+
+    assert response["status"] == "restored"
+    assert user.is_active is True
+    assert supplier.is_active is True
+    assert supplier.metadata_json["promotion_status"] == "rolled_back_to_staging"
     session.commit.assert_awaited_once()
 
 

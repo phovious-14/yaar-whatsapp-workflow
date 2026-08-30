@@ -17,9 +17,11 @@ from app.models.whatsapp_routing_rule import WhatsAppRoutingRule
 from app.services.supplier_promotion import (
     build_staging_buyer_snapshot,
     build_staging_identity_directory,
+    build_staging_rollback_snapshot,
     build_staging_supplier_snapshot,
     mark_staging_buyer_promoted,
     mark_staging_supplier_promoted,
+    restore_staging_test_identity,
 )
 
 
@@ -33,6 +35,11 @@ class CompleteSupplierPromotionPayload(BaseModel):
 
 class CompleteBuyerPromotionPayload(BaseModel):
     production_buyer_id: str
+
+
+class RestoreStagingTestIdentityPayload(BaseModel):
+    expected_identity_type: str
+    expected_source_identity_id: str | None = None
 
 
 class ProductSchemaReleasePayload(BaseModel):
@@ -141,6 +148,41 @@ async def complete_buyer_promotion(
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get(
+    "/test-identity-rollbacks/{phone_e164}",
+    dependencies=[Depends(verify_production_promotion_oidc_token)],
+)
+async def preview_test_identity_rollback(
+    phone_e164: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    if settings.app_env not in {"local", "staging"}:
+        raise HTTPException(status_code=404, detail="Rollback previews are available from staging only")
+    return await build_staging_rollback_snapshot(session, phone_e164)
+
+
+@router.post(
+    "/test-identity-rollbacks/{phone_e164}",
+    dependencies=[Depends(verify_production_promotion_oidc_token)],
+)
+async def restore_test_identity_to_staging(
+    phone_e164: str,
+    data: RestoreStagingTestIdentityPayload,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    if settings.app_env not in {"local", "staging"}:
+        raise HTTPException(status_code=404, detail="Rollback is available from staging only")
+    try:
+        return await restore_staging_test_identity(
+            session,
+            phone_e164,
+            expected_identity_type=data.expected_identity_type,
+            expected_source_identity_id=data.expected_source_identity_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get(
