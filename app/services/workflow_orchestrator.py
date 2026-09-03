@@ -1144,6 +1144,8 @@ class WorkflowOrchestrator:
                     "catalog_product_id": match.catalog_product_id,
                     "offering_schema_version": match.offering_schema_version,
                     "matched_fields": match.matched_fields,
+                    "matched_variant_id": match.matched_variant_id,
+                    "matched_attributes": match.matched_attributes,
                     "followup_generation": followup_generation,
                 },
             )
