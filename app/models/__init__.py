@@ -9,6 +9,7 @@ from app.models.product_spec import (
     ProductSpecificationResource,
     ProductSpecificationVersion,
     ProductSchemaRelease,
+    SupplierCapabilityVariant,
     SupplierProductOffering,
 )
 from app.models.quote import Quote
@@ -47,6 +48,7 @@ __all__ = [
     "ProductSpecificationResource",
     "ProductSpecificationVersion",
     "ProductSchemaRelease",
+    "SupplierCapabilityVariant",
     "SupplierProductOffering",
     "Quote",
     "Supplier",

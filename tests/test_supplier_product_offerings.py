@@ -73,10 +73,12 @@ async def test_matching_offerings_keep_catalog_products_separate() -> None:
             is_active=True,
         ),
     ]
-    result = MagicMock()
-    result.scalars.return_value = rows
+    offering_result = MagicMock()
+    offering_result.scalars.return_value = rows
+    variant_result = MagicMock()
+    variant_result.scalars.return_value = []
     session = AsyncMock()
-    session.execute.return_value = result
+    session.execute.side_effect = [offering_result, variant_result]
 
     offerings = await matching_offerings_for_suppliers(session, ["supplier-1"])
 
@@ -88,6 +90,7 @@ async def test_matching_offerings_keep_catalog_products_separate() -> None:
             "capabilities": {"diameter": ["M6"]},
             "schema_version": 2,
             "schema_release_sha256": None,
+            "variants": [],
         },
         {
             "catalog_product_id": "carriage-bolts",
@@ -96,6 +99,7 @@ async def test_matching_offerings_keep_catalog_products_separate() -> None:
             "capabilities": {"diameter": ["M8"]},
             "schema_version": 2,
             "schema_release_sha256": None,
+            "variants": [],
         },
     ]
 

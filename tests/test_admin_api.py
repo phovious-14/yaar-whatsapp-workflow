@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.core.config import settings
+from app.contracts.admin_supplier_editor import ADMIN_SUPPLIER_EDITOR_CONTRACT_VERSION
 from app.main import create_app
 from app.api.routes.admin import router as admin_router
 from app.models.inquiry import Inquiry, InquiryStatus
@@ -61,8 +62,9 @@ def test_admin_supplier_editor_contract_is_authenticated_and_versioned(client) -
 
     assert response.status_code == 200
     assert response.json()["name"] == "admin_supplier_editor"
-    assert response.json()["version"] == 1
+    assert response.json()["version"] == ADMIN_SUPPLIER_EDITOR_CONTRACT_VERSION
     assert "atomic_supplier_profile_save" in response.json()["features"]
+    assert "supplier_capability_variants" in response.json()["features"]
 
 def test_admin_login_success(client) -> None:
     # Test checking auth before logging in

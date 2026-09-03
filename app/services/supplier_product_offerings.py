@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.models.product_spec import ProductSpecification, SupplierProductOffering
+from app.models.product_spec import ProductSpecification, SupplierCapabilityVariant, SupplierProductOffering
 from app.models.user import Supplier
 from app.services.fastener_catalog import FASTENER_PRODUCTS_BY_ID, product_names_from_ids
 from app.services.product_specifications import get_template, schema_release_sha256
@@ -231,6 +231,35 @@ async def supplier_offering_details(
                 )
 
     specifications = await _specifications_by_key(session, {row.product_key for row in rows})
+    variants_by_offering: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if rows:
+        variant_rows = list(
+            (
+                await session.execute(
+                    select(SupplierCapabilityVariant).where(
+                        SupplierCapabilityVariant.supplier_product_offering_id.in_(
+                            [row.id for row in rows if row.id]
+                        ),
+                        SupplierCapabilityVariant.is_active.is_(True),
+                    )
+                )
+            ).scalars()
+        )
+        for variant in variant_rows:
+            variants_by_offering[variant.supplier_product_offering_id].append(
+                {
+                    "id": variant.id,
+                    "canonical_key": variant.canonical_key,
+                    "attributes": variant.attributes_json or {},
+                    "availability_status": variant.availability_status,
+                    "stock_quantity": float(variant.stock_quantity) if variant.stock_quantity is not None else None,
+                    "stock_unit": variant.stock_unit,
+                    "schema_version": variant.schema_version,
+                    "schema_release_sha256": variant.schema_release_sha256,
+                    "is_active": variant.is_active,
+                    "notes": variant.notes,
+                }
+            )
     templates: dict[str, Any] = {}
     output: list[dict[str, Any]] = []
     for row in rows:
@@ -254,6 +283,7 @@ async def supplier_offering_details(
                 ),
                 "schema_status": specification.status if specification else "missing",
                 "capabilities": row.capabilities_json or {},
+                "variants": variants_by_offering.get(row.id, []),
                 "is_active": row.is_active,
                 "notes": row.notes,
                 "fields": [
@@ -289,6 +319,28 @@ async def matching_offerings_for_suppliers(
             )
         ).scalars()
     )
+    variants_by_offering: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if rows:
+        variant_rows = list(
+            (
+                await session.execute(
+                    select(SupplierCapabilityVariant).where(
+                        SupplierCapabilityVariant.supplier_product_offering_id.in_([row.id for row in rows]),
+                        SupplierCapabilityVariant.is_active.is_(True),
+                    )
+                )
+            ).scalars()
+        )
+        for variant in variant_rows:
+            variants_by_offering[variant.supplier_product_offering_id].append(
+                {
+                    "id": variant.id,
+                    "canonical_key": variant.canonical_key,
+                    "attributes": variant.attributes_json or {},
+                    "availability_status": variant.availability_status,
+                    "is_active": variant.is_active,
+                }
+            )
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         grouped[row.supplier_id].append(
@@ -299,6 +351,7 @@ async def matching_offerings_for_suppliers(
                 "capabilities": row.capabilities_json or {},
                 "schema_version": row.schema_version,
                 "schema_release_sha256": row.schema_release_sha256,
+                "variants": variants_by_offering.get(row.id, []),
             }
         )
     return dict(grouped)

@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock
 
 from app.agentic.supplier_matcher import (
     SupplierCandidate,
+    SupplierCapabilityVariantCandidate,
     SupplierMatcher,
     SupplierMatchInput,
     SupplierOfferingCandidate,
@@ -306,6 +307,87 @@ def test_generic_bolt_request_matches_one_complete_offering() -> None:
     )
 
     assert result.matches[0].catalog_product_id == "carriage-bolts"
+
+
+def test_exact_supplier_variants_do_not_create_cross_combination() -> None:
+    matcher = SupplierMatcher()
+    supplier = SupplierCandidate(
+        supplier_id="variant-stockist",
+        shop_name="Variant Stockist",
+        categories=["fasteners"],
+        product_keys=["bolts"],
+        offerings=[
+            SupplierOfferingCandidate(
+                catalog_product_id="hex-bolts",
+                product_key="bolts",
+                product_name="Hex bolts",
+                variants=[
+                    SupplierCapabilityVariantCandidate(
+                        id="hex-m3",
+                        attributes={"head_type": ["Hex"], "diameter": ["M3"]},
+                    ),
+                    SupplierCapabilityVariantCandidate(
+                        id="round-m8",
+                        attributes={"head_type": ["Round"], "diameter": ["M8"]},
+                    ),
+                ],
+            )
+        ],
+        requires_verified_offering=True,
+    )
+
+    result = matcher.find_matches(
+        SupplierMatchInput(
+            product_category="fasteners",
+            product_key="bolts",
+            catalog_product_id="hex-bolts",
+            structured_json={"head_type": "Hex", "diameter": "M8"},
+        ),
+        [supplier],
+    )
+
+    assert result.matches == []
+
+
+def test_exact_supplier_variant_reports_the_atomic_match() -> None:
+    matcher = SupplierMatcher()
+    supplier = SupplierCandidate(
+        supplier_id="variant-stockist",
+        shop_name="Variant Stockist",
+        categories=["fasteners"],
+        product_keys=["bolts"],
+        offerings=[
+            SupplierOfferingCandidate(
+                catalog_product_id="hex-bolts",
+                product_key="bolts",
+                product_name="Hex bolts",
+                variants=[
+                    SupplierCapabilityVariantCandidate(
+                        id="hex-m3",
+                        attributes={"head_type": ["Hex"], "diameter": ["M3"]},
+                    ),
+                    SupplierCapabilityVariantCandidate(
+                        id="round-m8",
+                        attributes={"head_type": ["Round"], "diameter": ["M8"]},
+                    ),
+                ],
+            )
+        ],
+        requires_verified_offering=True,
+    )
+
+    result = matcher.find_matches(
+        SupplierMatchInput(
+            product_category="fasteners",
+            product_key="bolts",
+            catalog_product_id="hex-bolts",
+            structured_json={"head_type": "Round", "diameter": "M8"},
+        ),
+        [supplier],
+    )
+
+    assert result.matches[0].matched_variant_id == "round-m8"
+    assert result.matches[0].matched_attributes == {"head_type": ["Round"], "diameter": ["M8"]}
 
 
 def test_matcher_never_builds_capability_from_multiple_offerings() -> None:

@@ -21,8 +21,20 @@ class SupplierOfferingCandidate(BaseModel):
     product_key: str
     product_name: str
     capabilities: dict[str, list[str]] = Field(default_factory=dict)
+    variants: list["SupplierCapabilityVariantCandidate"] = Field(default_factory=list)
     schema_version: int | None = None
     schema_release_sha256: str | None = None
+
+
+class SupplierCapabilityVariantCandidate(BaseModel):
+    id: str
+    canonical_key: str | None = None
+    attributes: dict[str, list[str]] = Field(default_factory=dict)
+    availability_status: str = "in_stock"
+    is_active: bool = True
+
+
+SupplierOfferingCandidate.model_rebuild()
 
 
 class SupplierCandidate(BaseModel):
@@ -67,6 +79,8 @@ class SupplierMatch(BaseModel):
     catalog_product_id: str | None = None
     offering_schema_version: int | None = None
     matched_fields: list[str] = Field(default_factory=list)
+    matched_variant_id: str | None = None
+    matched_attributes: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class SupplierMatchResult(BaseModel):
@@ -116,7 +130,7 @@ class SupplierMatcher:
         capability_result = self._capability_result(request, supplier)
         if capability_result is None:
             return None
-        capability_score, matched_catalog_product_id, offering_schema_version, matched_fields = capability_result
+        capability_score, matched_catalog_product_id, offering_schema_version, matched_fields, matched_variant_id, matched_attributes = capability_result
         if capability_score:
             score += min(0.18, capability_score * 0.04)
             reasons.append("requested specifications supported")
@@ -157,13 +171,15 @@ class SupplierMatcher:
             catalog_product_id=matched_catalog_product_id,
             offering_schema_version=offering_schema_version,
             matched_fields=matched_fields,
+            matched_variant_id=matched_variant_id,
+            matched_attributes=matched_attributes,
         )
 
     def _capability_result(
         self,
         request: SupplierMatchInput,
         supplier: SupplierCandidate,
-    ) -> tuple[float, str | None, int | None, list[str]] | None:
+    ) -> tuple[float, str | None, int | None, list[str], str | None, dict[str, list[str]]] | None:
         if supplier.offerings:
             applicable = [
                 offering
@@ -176,19 +192,41 @@ class SupplierMatcher:
             ]
             if not applicable:
                 return None
-            matches: list[tuple[float, str, int | None, list[str]]] = []
+            matches: list[tuple[float, str, int | None, list[str], str | None, dict[str, list[str]]]] = []
             for offering in applicable:
+                if offering.variants:
+                    for variant in offering.variants:
+                        if not variant.is_active or variant.availability_status == "out_of_stock":
+                            continue
+                        capability_match = self._offering_capability_score(
+                            request.structured_json,
+                            variant.attributes,
+                            request.capability_fields,
+                        )
+                        if capability_match is None:
+                            continue
+                        score, matched_fields = capability_match
+                        matches.append(
+                            (
+                                score,
+                                offering.catalog_product_id,
+                                offering.schema_version,
+                                matched_fields,
+                                variant.id,
+                                variant.attributes,
+                            )
+                        )
+                    continue
                 capability_match = self._offering_capability_score(
                     request.structured_json,
                     offering.capabilities,
                     request.capability_fields,
                 )
-                if capability_match is None:
-                    continue
-                score, matched_fields = capability_match
-                matches.append(
-                    (score, offering.catalog_product_id, offering.schema_version, matched_fields)
-                )
+                if capability_match is not None:
+                    score, matched_fields = capability_match
+                    matches.append(
+                        (score, offering.catalog_product_id, offering.schema_version, matched_fields, None, {})
+                    )
             return max(matches, default=None, key=lambda item: item[0])
 
         if supplier.requires_verified_offering and request.product_key:
@@ -196,7 +234,7 @@ class SupplierMatcher:
         legacy_score = self._capability_score(request, supplier)
         if legacy_score is None:
             return None
-        return legacy_score, None, None, []
+        return legacy_score, None, None, [], None, {}
 
     def _offering_capability_score(
         self,
