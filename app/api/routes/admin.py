@@ -86,6 +86,7 @@ from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.quote import Quote
 from app.models.message_log import MessageLog, MessageDirection
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
+from app.models.product_spec import SupplierCapabilityVariant, SupplierProductOffering
 from app.models.support_request import SupportRequest, SupportRequestStatus
 from app.models.support_message import SupportMessage, SupportMessageSender
 from app.models.credit import SupplierCreditTransaction, SupplierPaymentTransaction
@@ -595,6 +596,13 @@ async def get_inquiry_detail(
             "last_error": r.last_error,
             "delivery_status": (r.metadata_json or {}).get("delivery_status"),
             "delivery_attempts": (r.metadata_json or {}).get("delivery_attempts", 0),
+            "score": (r.metadata_json or {}).get("score"),
+            "reasons": (r.metadata_json or {}).get("reasons", []),
+            "catalog_product_id": (r.metadata_json or {}).get("catalog_product_id"),
+            "offering_schema_version": (r.metadata_json or {}).get("offering_schema_version"),
+            "matched_fields": (r.metadata_json or {}).get("matched_fields", []),
+            "matched_variant_id": (r.metadata_json or {}).get("matched_variant_id"),
+            "matched_attributes": (r.metadata_json or {}).get("matched_attributes", {}),
         }
         for r, s, u in routes_result
     ]
@@ -909,6 +917,8 @@ async def route_suppliers(
                 "catalog_product_id": matched.catalog_product_id,
                 "offering_schema_version": matched.offering_schema_version,
                 "matched_fields": matched.matched_fields,
+                "matched_variant_id": matched.matched_variant_id,
+                "matched_attributes": matched.matched_attributes,
                 "followup_generation": followup_generation,
             }
             route_record = existing_route
@@ -926,6 +936,8 @@ async def route_suppliers(
                     "catalog_product_id": matched.catalog_product_id,
                     "offering_schema_version": matched.offering_schema_version,
                     "matched_fields": matched.matched_fields,
+                    "matched_variant_id": matched.matched_variant_id,
+                    "matched_attributes": matched.matched_attributes,
                     "followup_generation": followup_generation,
                 }
             )
@@ -1267,19 +1279,70 @@ async def get_supplier_network(
             .order_by(Supplier.shop_name.asc())
         )
     ).all()
+    offering_rows = (
+        await session.execute(
+            select(SupplierProductOffering).where(SupplierProductOffering.is_active.is_(True))
+        )
+    ).scalars().all()
+    offerings_by_supplier: dict[str, list[SupplierProductOffering]] = defaultdict(list)
+    for offering in offering_rows:
+        offerings_by_supplier[offering.supplier_id].append(offering)
+
+    variant_rows = (
+        await session.execute(
+            select(
+                SupplierCapabilityVariant.supplier_product_offering_id,
+                SupplierCapabilityVariant.availability_status,
+                func.count(SupplierCapabilityVariant.id),
+            )
+            .where(SupplierCapabilityVariant.is_active.is_(True))
+            .group_by(
+                SupplierCapabilityVariant.supplier_product_offering_id,
+                SupplierCapabilityVariant.availability_status,
+            )
+        )
+    ).all()
+    variant_counts: dict[str, dict[str, int]] = defaultdict(dict)
+    for offering_id, availability_status, count in variant_rows:
+        variant_counts[offering_id][availability_status] = int(count)
+
     suppliers = []
     for supplier, stored_place in rows:
         place = supplier_place_dict(stored_place, supplier)
         if not place:
             continue
         metadata = supplier.metadata_json or {}
+        products = [
+            {
+                "id": offering.catalog_product_id,
+                "name": offering.product_name,
+                "product_key": offering.product_key,
+                "variant_count": sum(variant_counts.get(offering.id, {}).values()),
+                "in_stock_variant_count": variant_counts.get(offering.id, {}).get("in_stock", 0),
+            }
+            for offering in offerings_by_supplier.get(supplier.id, [])
+        ]
+        if not products:
+            legacy_ids = metadata.get("product_ids") or []
+            legacy_names = metadata.get("products") or supplier.products or []
+            products = [
+                {
+                    "id": product_id,
+                    "name": legacy_names[index] if index < len(legacy_names) else product_id,
+                    "product_key": "",
+                    "variant_count": 0,
+                    "in_stock_variant_count": 0,
+                }
+                for index, product_id in enumerate(legacy_ids)
+            ]
         suppliers.append(
             {
                 "id": supplier.id,
                 "shop_name": supplier.shop_name,
                 "is_active": supplier.is_active,
                 "verification_status": metadata.get("verification_status") or "pending",
-                "product_count": len(metadata.get("product_ids") or supplier.products or []),
+                "product_count": len(products),
+                "products": products,
                 "delivery_available": supplier.delivery_available,
                 "response_score": supplier.response_score,
                 "place": place,
