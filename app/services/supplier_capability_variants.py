@@ -81,7 +81,7 @@ def validate_variant_attributes(
         field = fields_by_key.get(key)
         if not field:
             raise ValueError(f"Unknown supplier capability field: {key}")
-        if field.options and not field.allow_custom:
+        if field.options:
             approved = {option.casefold() for option in field.options}
             invalid = [value for value in values if value.casefold() not in approved]
             if invalid:

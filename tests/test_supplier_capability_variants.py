@@ -71,3 +71,14 @@ def test_variant_rejects_multiple_values_in_one_exact_row() -> None:
             {"head_type": ["Hex", "Round"], "diameter": "M3"},
             {"head_type", "diameter"},
         )
+
+
+def test_variant_rejects_custom_value_when_global_schema_has_options() -> None:
+    template = _template()
+    template.fields[0].allow_custom = True
+    attributes = normalize_variant_attributes(
+        {"head_type": "Oval", "diameter": "M3"},
+        {"head_type", "diameter"},
+    )
+    with pytest.raises(ValueError, match="approved values"):
+        validate_variant_attributes(attributes, template)
