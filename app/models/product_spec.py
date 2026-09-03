@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -133,5 +133,42 @@ class SupplierProductOffering(UUIDMixin, TimestampMixin, Base):
     schema_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     schema_release_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     capabilities_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class SupplierCapabilityVariant(UUIDMixin, TimestampMixin, Base):
+    """One exact supplier-stock combination for a catalog product."""
+
+    __tablename__ = "supplier_capability_variants"
+    __table_args__ = (
+        UniqueConstraint(
+            "supplier_product_offering_id",
+            "canonical_key",
+            name="uq_supplier_capability_variant_key",
+        ),
+        Index("ix_supplier_capability_variant_product_active", "product_key", "is_active"),
+        Index("ix_supplier_capability_variant_supplier_active", "supplier_id", "is_active"),
+    )
+
+    supplier_id: Mapped[str] = mapped_column(
+        ForeignKey("suppliers.id", ondelete="CASCADE"), index=True
+    )
+    supplier_product_offering_id: Mapped[str] = mapped_column(
+        ForeignKey("supplier_product_offerings.id", ondelete="CASCADE"), index=True
+    )
+    product_specification_id: Mapped[str | None] = mapped_column(
+        ForeignKey("product_specifications.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    product_key: Mapped[str] = mapped_column(String(120), index=True)
+    schema_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    schema_release_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    canonical_key: Mapped[str] = mapped_column(String(1000))
+    attributes_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    availability_status: Mapped[str] = mapped_column(String(32), default="in_stock", index=True)
+    stock_quantity: Mapped[float | None] = mapped_column(Numeric(18, 3), nullable=True)
+    stock_unit: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    stock_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source: Mapped[str] = mapped_column(String(80), default="admin")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)

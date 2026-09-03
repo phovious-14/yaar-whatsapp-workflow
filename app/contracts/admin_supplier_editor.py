@@ -6,13 +6,14 @@ from typing import Any
 
 
 ADMIN_SUPPLIER_EDITOR_CONTRACT_NAME = "admin_supplier_editor"
-ADMIN_SUPPLIER_EDITOR_CONTRACT_VERSION = 1
+ADMIN_SUPPLIER_EDITOR_CONTRACT_VERSION = 2
 ADMIN_SUPPLIER_EDITOR_CONTRACT_FEATURES = (
     "catalog_product_ids",
     "supplier_product_capabilities",
     "supplier_draft_resume",
     "product_specification_versions",
     "atomic_supplier_profile_save",
+    "supplier_capability_variants",
 )
 
 

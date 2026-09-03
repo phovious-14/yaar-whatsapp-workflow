@@ -31,6 +31,11 @@ from app.services.supplier_product_offerings import (
     normalize_capabilities,
     replace_supplier_offerings,
 )
+from app.services.supplier_capability_variants import (
+    normalize_variant_attributes,
+    validate_variant_attributes,
+    replace_supplier_capability_variants,
+)
 from app.services.supplier_promotion import (
     SupplierPromotionUnavailable,
     acknowledge_staging_buyer_promotion,
@@ -501,7 +506,8 @@ def _promotion_preview_dict(promotion: SupplierPromotion) -> dict[str, Any]:
             "service_radius_km": place.get("service_radius_km"),
             "product_count": len(offerings),
             "capability_count": sum(
-                len((offering.get("capabilities") or {}).keys())
+                len(offering.get("variants") or [])
+                or len((offering.get("capabilities") or {}).keys())
                 for offering in offerings
             ),
             "products": [offering.get("product_name") for offering in offerings],
@@ -745,10 +751,19 @@ async def _production_promotion_assessment(
             if field.is_active and field.key != "quantity"
         }
         try:
-            normalize_capabilities(
-                offering.get("capabilities") or {},
-                allowed_fields,
-            )
+            variants = offering.get("variants") or []
+            if variants:
+                for variant in variants:
+                    attributes = normalize_variant_attributes(
+                        variant.get("attributes") or {},
+                        allowed_fields,
+                    )
+                    validate_variant_attributes(attributes, template)
+            else:
+                normalize_capabilities(
+                    offering.get("capabilities") or {},
+                    allowed_fields,
+                )
         except ValueError as exc:
             conflicts.append(
                 {
@@ -1792,6 +1807,15 @@ async def release_whatsapp_routing_rule(
             ],
             required_schema_releases=required_schema_releases,
         )
+        for offering in profile.get("offerings") or []:
+            if offering.get("variants"):
+                await replace_supplier_capability_variants(
+                    session,
+                    supplier.id,
+                    str(offering["catalog_product_id"]),
+                    offering.get("variants") or [],
+                    schema_release_sha256_value=str(offering.get("schema_release_sha256") or ""),
+                )
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=f"Staging profile cannot be copied: {exc}") from exc
 

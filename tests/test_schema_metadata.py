@@ -21,6 +21,7 @@ def test_agentic_schema_tables_are_clean() -> None:
         "product_specification_versions",
         "product_specifications",
         "quotes",
+        "supplier_capability_variants",
         "supplier_credit_transactions",
         "supplier_payment_transactions",
         "supplier_places",

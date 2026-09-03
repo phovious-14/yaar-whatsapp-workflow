@@ -19,7 +19,7 @@ from app.core.phone import phone_lookup_values
 from app.models.inquiry import Inquiry
 from app.models.message_log import MessageDirection, MessageLog
 from app.models.outbox import OutboundMessageOutbox, OutboxStatus
-from app.models.product_spec import SupplierProductOffering
+from app.models.product_spec import SupplierCapabilityVariant, SupplierProductOffering
 from app.models.supplier_delivery import InquirySupplierRoute
 from app.models.supplier_place import SupplierPlace
 from app.models.user import Buyer, Supplier, User, UserRole
@@ -354,6 +354,32 @@ async def build_staging_supplier_snapshot(
                 offering.schema_version,
             )
             schema_snapshots[schema_key] = template.snapshot() if template else None
+    variants_by_offering: dict[str, list[dict[str, Any]]] = {}
+    if offerings:
+        variant_rows = list(
+            (
+                await session.execute(
+                    select(SupplierCapabilityVariant).where(
+                        SupplierCapabilityVariant.supplier_product_offering_id.in_([row.id for row in offerings]),
+                        SupplierCapabilityVariant.is_active.is_(True),
+                    )
+                )
+            ).scalars()
+        )
+        for variant in variant_rows:
+            variants_by_offering.setdefault(variant.supplier_product_offering_id, []).append(
+                {
+                    "id": variant.id,
+                    "canonical_key": variant.canonical_key,
+                    "attributes": variant.attributes_json or {},
+                    "availability_status": variant.availability_status,
+                    "stock_quantity": float(variant.stock_quantity) if variant.stock_quantity is not None else None,
+                    "stock_unit": variant.stock_unit,
+                    "source": variant.source,
+                    "is_active": variant.is_active,
+                    "notes": variant.notes,
+                }
+            )
     active_work = int(
         (
             await session.execute(
@@ -464,6 +490,7 @@ async def build_staging_supplier_snapshot(
                     else None
                 ),
                 "capabilities": row.capabilities_json or {},
+                "variants": variants_by_offering.get(row.id, []),
                 "is_active": row.is_active,
                 "notes": row.notes,
             }

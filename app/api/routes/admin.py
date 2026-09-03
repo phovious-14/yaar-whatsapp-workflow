@@ -42,6 +42,9 @@ from app.api.admin_routes.product_specifications import (
     update_product_specification_draft,
     upload_product_specification_resource,
 )
+from app.api.admin_routes.supplier_capability_variants import (
+    router as supplier_capability_variants_router,
+)
 from app.api.admin_routes.whatsapp_routing import (
     BulkWhatsAppRoutingRulesPayload,
     CheckWhatsAppRoutingPayload,
@@ -108,6 +111,7 @@ from app.services.supplier_product_offerings import (
     supplier_offering_details,
     sync_supplier_offerings,
 )
+from app.services.supplier_capability_variants import replace_supplier_capability_variants
 from app.services.supplier_places import (
     primary_supplier_place,
     resolve_google_maps_place,
@@ -125,6 +129,7 @@ from app.agentic.supplier_matcher import (
 router = APIRouter()
 router.include_router(product_specification_router)
 router.include_router(whatsapp_routing_router)
+router.include_router(supplier_capability_variants_router)
 logger = structlog.get_logger(__name__)
 _login_attempts: dict[str, deque[float]] = defaultdict(deque)
 _login_attempts_lock = asyncio.Lock()
@@ -241,6 +246,7 @@ class CreateSupplierPayload(BaseModel):
     products: list[str] = Field(default_factory=list, max_length=200)
     product_ids: list[str] = Field(default_factory=list, max_length=100)
     product_capabilities: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    product_variants: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     custom_products: list[str] = Field(default_factory=list, max_length=25)
     materials: list[str] = Field(default_factory=list, max_length=100)
     minimum_order_qty: int | None = Field(default=None, ge=1, le=999_999_999)
@@ -1521,6 +1527,12 @@ async def create_supplier(
             status_code=422,
             detail="Product capabilities must belong to a selected catalog product",
         )
+    unknown_variant_products = set(data.product_variants) - set(selected_product_ids)
+    if unknown_variant_products:
+        raise HTTPException(
+            status_code=422,
+            detail="Product capability variants must belong to a selected catalog product",
+        )
     business_type_ids = {item["id"] for item in BUSINESS_TYPES}
     if data.business_type and data.business_type not in business_type_ids:
         raise HTTPException(status_code=422, detail="Choose a valid supplier business type")
@@ -1670,6 +1682,17 @@ async def create_supplier(
             )
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        for product_id in selected_product_ids:
+            if data.product_variants.get(product_id):
+                try:
+                    await replace_supplier_capability_variants(
+                        session,
+                        supplier.id,
+                        product_id,
+                        data.product_variants[product_id],
+                    )
+                except (LookupError, ValueError) as error:
+                    raise HTTPException(status_code=422, detail=str(error)) from error
     _audit_admin(
         session,
         "supplier.created",
