@@ -10,6 +10,7 @@ def test_agentic_schema_tables_are_clean() -> None:
         "email_campaign_recipients",
         "email_campaigns",
         "email_delivery_events",
+        "in_app_notifications",
         "inquiries",
         "inquiry_attachments",
         "inquiry_supplier_routes",

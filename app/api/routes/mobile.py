@@ -16,6 +16,7 @@ from app.agentic.inquiry_extractor import InquiryExtractionInput
 from app.agentic.spec_templates import ProductSpecCatalog, ProductTemplate, build_spec_prompt
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.inquiry_attachment import InquiryAttachment
+from app.models.in_app_notification import InAppNotification
 from app.models.audit import AuditLog
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.models.quote import Quote
@@ -638,6 +639,19 @@ async def get_mobile_profile(
     }
 
 
+def _notification_dict(notification: InAppNotification) -> dict:
+    return {
+        "id": notification.id,
+        "title": notification.title,
+        "body": notification.body,
+        "category": notification.category,
+        "priority": notification.priority,
+        "data": notification.data_json or {},
+        "read_at": notification.read_at.isoformat() if notification.read_at else None,
+        "created_at": notification.created_at.isoformat() if notification.created_at else None,
+    }
+
+
 @router.patch("/me")
 async def update_mobile_profile(
     payload: UpdateMobileProfilePayload,
@@ -743,12 +757,79 @@ async def test_mobile_push_notification(
         logger.exception("mobile_push_test_failed", user_id=user.id)
         raise HTTPException(status_code=502, detail="Expo could not send the test notification. Check push credentials and try again.") from exc
     await session.commit()
-    if not result:
+    if not result or result.get("status") == "in_app_only":
         raise HTTPException(status_code=409, detail="No valid notification token is registered for this device")
     if result.get("status") == "error":
         error_code = (result.get("details") or {}).get("error") or "Expo delivery error"
         raise HTTPException(status_code=502, detail=f"Notification test failed: {error_code}")
     return {"status": "sent", "ticket_id": result.get("id")}
+
+
+@router.get("/notifications")
+async def list_mobile_notifications(
+    limit: int = 50,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    safe_limit = min(max(limit, 1), 100)
+    notifications = (
+        await session.execute(
+            select(InAppNotification)
+            .where(InAppNotification.user_id == user.id)
+            .order_by(InAppNotification.created_at.desc())
+            .limit(safe_limit)
+        )
+    ).scalars().all()
+    unread_count = (
+        await session.execute(
+            select(func.count(InAppNotification.id)).where(
+                InAppNotification.user_id == user.id,
+                InAppNotification.read_at.is_(None),
+            )
+        )
+    ).scalar_one()
+    return {
+        "notifications": [_notification_dict(item) for item in notifications],
+        "unread_count": int(unread_count or 0),
+    }
+
+
+@router.patch("/notifications/{notification_id}/read")
+async def mark_mobile_notification_read(
+    notification_id: str,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    notification = await session.get(InAppNotification, notification_id)
+    if not notification or notification.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    if notification.read_at is None:
+        notification.read_at = datetime.now(UTC)
+        await session.commit()
+    return {"notification": _notification_dict(notification)}
+
+
+@router.post("/notifications/read-all")
+async def mark_all_mobile_notifications_read(
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    notifications = (
+        await session.execute(
+            select(InAppNotification).where(
+                InAppNotification.user_id == user.id,
+                InAppNotification.read_at.is_(None),
+            )
+        )
+    ).scalars().all()
+    read_at = datetime.now(UTC)
+    for notification in notifications:
+        notification.read_at = read_at
+    await session.commit()
+    return {"updated": len(notifications)}
 
 
 @router.post("/support-requests", status_code=201)

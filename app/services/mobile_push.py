@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.cloud.cloud_tasks_service import CloudTasksService
 from app.core.config import settings
 from app.core.phone import phone_lookup_values
+from app.models.in_app_notification import InAppNotification
 from app.models.user import Buyer, Supplier, User
 
 
@@ -31,6 +32,55 @@ class MobilePushMessage:
     priority: str = "normal"
     event_key: str | None = None
     bypass_quiet_hours: bool = False
+
+
+def notification_path(data: dict[str, Any]) -> str | None:
+    explicit = data.get("path")
+    if isinstance(explicit, str) and explicit.startswith("/"):
+        return explicit
+    persona = data.get("persona") or data.get("role")
+    route_id = data.get("route_id") or data.get("routeId")
+    inquiry_id = data.get("inquiry_id") or data.get("inquiryId")
+    if persona == "supplier":
+        return f"/supplier/lead/{route_id}" if route_id else "/supplier"
+    if inquiry_id:
+        return f"/buyer/request/{inquiry_id}"
+    if data.get("event") == "support_response":
+        return "/support"
+    return None
+
+
+async def persist_in_app_notification(
+    session: AsyncSession,
+    user: User,
+    message: MobilePushMessage,
+) -> InAppNotification:
+    if message.event_key:
+        existing = (
+            await session.execute(
+                select(InAppNotification).where(
+                    InAppNotification.event_key == message.event_key
+                )
+            )
+        ).scalar_one_or_none()
+        if existing:
+            return existing
+    data = dict(message.data)
+    path = notification_path(data)
+    if path:
+        data["path"] = path
+    notification = InAppNotification(
+        user_id=user.id,
+        event_key=message.event_key,
+        title=message.title,
+        body=message.body,
+        category=message.category,
+        priority=message.priority,
+        data_json=data,
+    )
+    session.add(notification)
+    await session.flush()
+    return notification
 
 
 def is_expo_push_token(value: object) -> bool:
@@ -142,11 +192,12 @@ class MobilePushService:
             return None
         profile = await _push_profile(session, user)
         metadata = dict(profile.metadata_json or {}) if profile else {}
-        token = metadata.get("expo_push_token")
-        if not is_expo_push_token(token):
-            return None
         if not retention_push_allowed(metadata, message.category):
             return None
+        notification = await persist_in_app_notification(session, user, message)
+        token = metadata.get("expo_push_token")
+        if not is_expo_push_token(token):
+            return {"status": "in_app_only", "notification_id": notification.id}
         if message.event_key and message.event_key in metadata.get("mobile_push_event_keys", []):
             return None
 
@@ -183,7 +234,7 @@ class MobilePushService:
             "channelId": "work",
             "title": message.title,
             "body": message.body,
-            "data": message.data,
+            "data": notification.data_json,
         }
         async with httpx.AsyncClient(timeout=15) as client:
             response = await client.post(EXPO_PUSH_URL, json=payload, headers=_expo_headers())

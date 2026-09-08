@@ -79,6 +79,8 @@ async def _log_inbound_message(session: AsyncSession, message: dict) -> None:
 
 
 def _schedule_whatsapp_window_reminder(message: dict) -> None:
+    if settings.app_primary_channel:
+        return
     provider_message_id = message.get("provider_message_id")
     phone = message.get("from_phone")
     if not provider_message_id or not phone:
