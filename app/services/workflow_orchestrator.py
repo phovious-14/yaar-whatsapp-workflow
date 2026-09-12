@@ -3269,15 +3269,34 @@ class WorkflowOrchestrator:
 
         try:
             from app.services.whatsapp_client import WhatsAppClient
-            from app.cloud.vertex_ai_service import GeminiService
+            from app.services.sarvam_ai import SarvamAIService, SarvamError
 
             client = WhatsAppClient()
             audio_bytes, resolved_mime, _ = await client.download_media(media_id)
 
             final_mime = resolved_mime or mime_type or "audio/ogg"
+            sarvam = SarvamAIService()
+            if sarvam.is_configured:
+                try:
+                    result = await sarvam.transcribe_audio(
+                        audio_bytes,
+                        filename="whatsapp-voice.ogg",
+                        content_type=final_mime,
+                        language_code="unknown",
+                    )
+                    return result.parser_text
+                except SarvamError as exc:
+                    logger.warning(
+                        "sarvam_audio_transcription_failed_using_fallback",
+                        media_id=media_id,
+                        status_code=exc.status_code,
+                    )
 
-            service = GeminiService()
-            transcription = service.transcribe_audio(audio_bytes, final_mime)
+            # Keep the existing provider as a rollout fallback so an upstream
+            # Sarvam incident does not make voice RFQs unusable.
+            from app.cloud.vertex_ai_service import GeminiService
+
+            transcription = GeminiService().transcribe_audio(audio_bytes, final_mime)
             return transcription.strip() if transcription else None
         except Exception as exc:
             logger.warning("audio_transcription_failed", media_id=media_id, error=str(exc))
