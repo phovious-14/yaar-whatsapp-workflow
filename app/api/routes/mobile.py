@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from dataclasses import asdict
 from hashlib import sha1
 import json
 import math
@@ -16,6 +17,7 @@ from app.agentic.inquiry_extractor import InquiryExtractionInput
 from app.agentic.spec_templates import ProductSpecCatalog, ProductTemplate, build_spec_prompt
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.inquiry_attachment import InquiryAttachment
+from app.models.in_app_notification import InAppNotification
 from app.models.audit import AuditLog
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.models.quote import Quote
@@ -40,6 +42,12 @@ from app.services.workflow_orchestrator import QUOTEABLE_INQUIRY_STATUSES, Outbo
 from app.services.workflow_states import project_inquiry_state
 from app.services.mobile_push import MobilePushMessage, MobilePushService, dispatch_mobile_pushes, is_expo_push_token
 from app.services.mobile_retention import build_buyer_weekly_digest
+from app.services.sarvam_ai import (
+    SUPPORTED_AUDIO_TYPES,
+    SarvamAIService,
+    SarvamError,
+    normalize_language_code,
+)
 from app.services.outbox import deliver_pending_outbox, interaction_payload, queue_outbox_message
 from app.services.supplier_places import supplier_contact_place
 from app.cloud.storage_service import CloudStorageService
@@ -58,6 +66,15 @@ class MobileActor(BaseModel):
     categories: list[str] = Field(default_factory=list)
 
 
+class VoiceInputMetadata(BaseModel):
+    transcript: str = Field(min_length=1, max_length=4000)
+    language_code: str = Field(default="unknown", max_length=16)
+    language_probability: float | None = Field(default=None, ge=0, le=1)
+    request_id: str | None = Field(default=None, max_length=160)
+    model: str = Field(default="saaras:v3", max_length=80)
+    translated_for_parser: bool = False
+
+
 class CreateInquiryPayload(BaseModel):
     message: str = Field(min_length=3, max_length=4000)
     location: str | None = Field(default=None, max_length=180)
@@ -65,6 +82,13 @@ class CreateInquiryPayload(BaseModel):
     urgency: str | None = Field(default=None, max_length=80)
     auto_route: bool = False
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
+    voice_input: VoiceInputMetadata | None = None
+
+
+class TranslateTextPayload(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    source_language_code: str = Field(default="auto", max_length=16)
+    target_language_code: str = Field(max_length=16)
 
 
 class SubmitQuotePayload(BaseModel):
@@ -115,6 +139,7 @@ class UpdateMobileProfilePayload(BaseModel):
     weekly_digest_enabled: bool | None = None
     retention_push_enabled: bool | None = None
     urgent_leads_during_quiet_hours: bool | None = None
+    preferred_language: Literal["en-IN", "hi-IN", "gu-IN"] | None = None
 
 
 class ReorderInquiryPayload(BaseModel):
@@ -563,6 +588,7 @@ def _profile_dict(
         "supplier_id": supplier.id if supplier else None,
         "name": user.display_name or "",
         "mobile": user.phone_e164,
+        "preferred_language": normalize_language_code(user.preferred_language, allow_auto=False),
         "account_type": "business" if supplier else "personal",
         "business_name": supplier.shop_name if supplier else buyer.business_name if buyer else None,
         "business_address": supplier.location if supplier else buyer.location if buyer else None,
@@ -638,6 +664,19 @@ async def get_mobile_profile(
     }
 
 
+def _notification_dict(notification: InAppNotification) -> dict:
+    return {
+        "id": notification.id,
+        "title": notification.title,
+        "body": notification.body,
+        "category": notification.category,
+        "priority": notification.priority,
+        "data": notification.data_json or {},
+        "read_at": notification.read_at.isoformat() if notification.read_at else None,
+        "created_at": notification.created_at.isoformat() if notification.created_at else None,
+    }
+
+
 @router.patch("/me")
 async def update_mobile_profile(
     payload: UpdateMobileProfilePayload,
@@ -671,6 +710,10 @@ async def update_mobile_profile(
             )
     if updates.get("name"):
         user.display_name = updates["name"].strip()
+    if updates.get("preferred_language"):
+        user.preferred_language = normalize_language_code(
+            updates["preferred_language"], allow_auto=False
+        )
 
     profile = supplier or buyer
     if supplier:
@@ -721,6 +764,61 @@ async def update_mobile_profile(
     }
 
 
+@router.post("/language/translate")
+async def translate_mobile_text(
+    payload: TranslateTextPayload,
+    actor: MobileActor = Depends(_actor_from_headers),
+) -> dict:
+    _ = actor
+    try:
+        result = await SarvamAIService().translate_text(
+            payload.text,
+            source_language_code=payload.source_language_code,
+            target_language_code=payload.target_language_code,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except SarvamError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Language translation is temporarily unavailable",
+        ) from error
+    return {"translation": asdict(result)}
+
+
+@router.post("/inquiries/transcribe-audio")
+async def transcribe_mobile_inquiry_audio(
+    file: UploadFile = File(...),
+    language_code: str = "unknown",
+    actor: MobileActor = Depends(_actor_from_headers),
+) -> dict:
+    _require_mobile_role(actor, "buyer")
+    content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+    if content_type not in SUPPORTED_AUDIO_TYPES:
+        raise HTTPException(status_code=415, detail="Use an MP3, M4A, WAV, OGG, or WebM voice note")
+    data = await file.read(settings.sarvam_max_audio_bytes + 1)
+    if not data:
+        raise HTTPException(status_code=422, detail="The selected voice note is empty")
+    if len(data) > settings.sarvam_max_audio_bytes:
+        raise HTTPException(status_code=413, detail="Voice notes must be 10 MB or smaller")
+    filename = _safe_attachment_name(file.filename or "voice-note.ogg")
+    try:
+        result = await SarvamAIService().transcribe_audio(
+            data,
+            filename=filename,
+            content_type=content_type,
+            language_code=language_code,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except SarvamError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Voice transcription is temporarily unavailable. You can type the request instead.",
+        ) from error
+    return {"transcription": asdict(result)}
+
+
 @router.post("/me/push/test")
 async def test_mobile_push_notification(
     actor: MobileActor = Depends(_actor_from_headers),
@@ -743,12 +841,79 @@ async def test_mobile_push_notification(
         logger.exception("mobile_push_test_failed", user_id=user.id)
         raise HTTPException(status_code=502, detail="Expo could not send the test notification. Check push credentials and try again.") from exc
     await session.commit()
-    if not result:
+    if not result or result.get("status") == "in_app_only":
         raise HTTPException(status_code=409, detail="No valid notification token is registered for this device")
     if result.get("status") == "error":
         error_code = (result.get("details") or {}).get("error") or "Expo delivery error"
         raise HTTPException(status_code=502, detail=f"Notification test failed: {error_code}")
     return {"status": "sent", "ticket_id": result.get("id")}
+
+
+@router.get("/notifications")
+async def list_mobile_notifications(
+    limit: int = 50,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    safe_limit = min(max(limit, 1), 100)
+    notifications = (
+        await session.execute(
+            select(InAppNotification)
+            .where(InAppNotification.user_id == user.id)
+            .order_by(InAppNotification.created_at.desc())
+            .limit(safe_limit)
+        )
+    ).scalars().all()
+    unread_count = (
+        await session.execute(
+            select(func.count(InAppNotification.id)).where(
+                InAppNotification.user_id == user.id,
+                InAppNotification.read_at.is_(None),
+            )
+        )
+    ).scalar_one()
+    return {
+        "notifications": [_notification_dict(item) for item in notifications],
+        "unread_count": int(unread_count or 0),
+    }
+
+
+@router.patch("/notifications/{notification_id}/read")
+async def mark_mobile_notification_read(
+    notification_id: str,
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    notification = await session.get(InAppNotification, notification_id)
+    if not notification or notification.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    if notification.read_at is None:
+        notification.read_at = datetime.now(UTC)
+        await session.commit()
+    return {"notification": _notification_dict(notification)}
+
+
+@router.post("/notifications/read-all")
+async def mark_all_mobile_notifications_read(
+    actor: MobileActor = Depends(_actor_from_headers),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    user = await _get_or_create_mobile_user(session, actor)
+    notifications = (
+        await session.execute(
+            select(InAppNotification).where(
+                InAppNotification.user_id == user.id,
+                InAppNotification.read_at.is_(None),
+            )
+        )
+    ).scalars().all()
+    read_at = datetime.now(UTC)
+    for notification in notifications:
+        notification.read_at = read_at
+    await session.commit()
+    return {"updated": len(notifications)}
 
 
 @router.post("/support-requests", status_code=201)
@@ -1308,7 +1473,13 @@ async def create_mobile_inquiry(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     _require_mobile_role(actor, "buyer")
-    if looks_like_out_of_scope_request(payload.message):
+    parser_message = payload.message.strip()
+    original_message = (
+        payload.voice_input.transcript.strip()
+        if payload.voice_input
+        else parser_message
+    )
+    if looks_like_out_of_scope_request(parser_message):
         raise HTTPException(status_code=422, detail=out_of_scope_message(payload.message))
     gps = _clean_gps(payload.gps)
     if not gps:
@@ -1334,11 +1505,11 @@ async def create_mobile_inquiry(
             return {"inquiry": _inquiry_dict(existing), "workflow": None, "idempotent": True}
 
     intake_plan = await orchestrator.inquiry_extractor.build_intake_plan(
-        InquiryExtractionInput(raw_message=payload.message, language=user.language),
+        InquiryExtractionInput(raw_message=parser_message, language=user.language),
         session=session,
     )
     scope = classify_inquiry_scope(
-        payload.message,
+        parser_message,
         product_key=intake_plan.extraction.product_key,
         product_category=intake_plan.extraction.product_category,
         product_name=intake_plan.extraction.product_name,
@@ -1371,7 +1542,7 @@ async def create_mobile_inquiry(
     inquiry = Inquiry(
         buyer_id=buyer.id,
         client_request_id=payload.idempotency_key,
-        raw_message=payload.message,
+        raw_message=original_message,
         structured_json=structured,
         status=(
             InquiryStatus.human_review
@@ -1384,7 +1555,7 @@ async def create_mobile_inquiry(
         urgency=structured.get("urgency"),
         expires_at=orchestrator._expiry_for(structured.get("urgency")),
         metadata_json={
-            "short_code": orchestrator._make_short_code(user.phone_e164, payload.message),
+            "short_code": orchestrator._make_short_code(user.phone_e164, original_message),
             "product_category": intake_plan.extraction.product_category,
             "product_key": intake_plan.extraction.product_key,
             "catalog_product_id": intake_plan.extraction.catalog_product_id,
@@ -1406,6 +1577,8 @@ async def create_mobile_inquiry(
                 else _spec_prompt_dict(intake_plan.missing_spec_plan, missing_fields)
             ),
             "source_channel": "app",
+            "input_mode": "voice" if payload.voice_input else "typed",
+            "voice_input": payload.voice_input.model_dump(mode="json") if payload.voice_input else None,
             "mobile_user_id": actor.user_id,
             "gps": gps,
             "scope_status": scope.status,

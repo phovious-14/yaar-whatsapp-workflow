@@ -38,6 +38,7 @@ from app.models.quote import Quote
 from app.models.supplier_delivery import InquirySupplierRoute, InquirySupplierRouteStatus
 from app.models.user import Buyer, Supplier, User, UserRole
 from app.schemas.interaction import ListRow, OutboundInteraction, ReplyButton
+from app.services.channel_policy import app_cta, app_home_path
 from app.services.inquiry_reorder import REORDERABLE_INQUIRY_STATUSES, create_reorder_draft
 from app.services.inquiry_policy import mark_scope_metadata, routing_block_reason
 from app.services.mobile_push import MobilePushMessage
@@ -152,6 +153,17 @@ class WorkflowOrchestrator:
                 response_text=(
                     "Your Yaar account is currently inactive. You cannot create inquiries or submit quotes. "
                     "Please contact Yaar support if you believe this is a mistake."
+                ),
+            )
+
+        # In app-first deployments WhatsApp is an alert and authentication
+        # surface, never a second copy of the transactional workflow.
+        if settings.app_primary_channel:
+            return WorkflowResult(
+                handled=True,
+                response_interaction=app_cta(
+                    "Continue in Yaar to create requests, answer specifications, compare quotes, and share contacts securely.",
+                    app_home_path(user.role),
                 ),
             )
 
@@ -1160,15 +1172,26 @@ class WorkflowOrchestrator:
             route_messages.append(
                 OutboundMessage(
                     to_phone=supplier_candidate.phone,
-                    body=self._supplier_inquiry_text(inquiry),
+                    body=(
+                        f"New matched request {self._inquiry_code(inquiry)} is ready. "
+                        "Open Yaar to review the complete requirement and respond."
+                    ),
                     route_id=route.id,
-                    interaction=OutboundInteraction(
-                        body=self._supplier_inquiry_text(inquiry),
-                        buttons=[
-                            ReplyButton(id=f"quote_{self._inquiry_code(inquiry)}", title="We Have"),
-                            ReplyButton(id=f"reject_{self._inquiry_code(inquiry)}", title="Pass"),
-                            ReplyButton(id=f"nostock_{self._inquiry_code(inquiry)}", title="No Stock"),
-                        ],
+                    interaction=(
+                        app_cta(
+                            f"New matched request {self._inquiry_code(inquiry)} is ready. Open Yaar to review and respond.",
+                            f"/supplier/lead/{route.id}",
+                            "Review Request",
+                        )
+                        if settings.app_primary_channel
+                        else OutboundInteraction(
+                            body=self._supplier_inquiry_text(inquiry),
+                            buttons=[
+                                ReplyButton(id=f"quote_{self._inquiry_code(inquiry)}", title="We Have"),
+                                ReplyButton(id=f"reject_{self._inquiry_code(inquiry)}", title="Pass"),
+                                ReplyButton(id=f"nostock_{self._inquiry_code(inquiry)}", title="No Stock"),
+                            ],
+                        )
                     ),
                 )
             )
@@ -1650,6 +1673,14 @@ class WorkflowOrchestrator:
         supplier = await session.get(Supplier, quote.supplier_id, with_for_update=True)
         supplier_user = await session.get(User, supplier.user_id) if supplier else None
         place = supplier_contact_place(supplier) if supplier else None
+        accepted_route = (
+            await session.execute(
+                select(InquirySupplierRoute).where(
+                    InquirySupplierRoute.inquiry_id == inquiry.id,
+                    InquirySupplierRoute.supplier_id == quote.supplier_id,
+                )
+            )
+        ).scalar_one_or_none()
         
         inquiry.status = InquiryStatus.supplier_selected
         metadata["accepted_quote_ids"] = [quote.id]
@@ -1676,13 +1707,32 @@ class WorkflowOrchestrator:
                     price_str += f" per {quote.unit}"
                 
                 supplier_body = (
-                    f"✅ *Your quote was accepted · {self._inquiry_code(inquiry)}*\n\n"
-                    f"*Item:* {product}\n"
-                    f"*Your price:* {price_str}\n"
-                    f"*Buyer mobile:* {user.phone_e164 or user.phone}\n\n"
-                    "Contact the buyer to confirm the order, delivery, and payment."
+                    f"Your quote for {self._inquiry_code(inquiry)} was accepted. "
+                    "Open Yaar to view the buyer contact and next steps."
+                    if settings.app_primary_channel
+                    else (
+                        f"✅ *Your quote was accepted · {self._inquiry_code(inquiry)}*\n\n"
+                        f"*Item:* {product}\n"
+                        f"*Your price:* {price_str}\n"
+                        f"*Buyer mobile:* {user.phone_e164 or user.phone}\n\n"
+                        "Contact the buyer to confirm the order, delivery, and payment."
+                    )
                 )
-                extra_messages.append(OutboundMessage(to_phone=supplier_user.phone, body=supplier_body))
+                extra_messages.append(
+                    OutboundMessage(
+                        to_phone=supplier_user.phone,
+                        body=supplier_body,
+                        interaction=(
+                            app_cta(
+                                supplier_body,
+                                f"/supplier/lead/{accepted_route.id}" if accepted_route else "/supplier",
+                                "View Accepted Quote",
+                            )
+                            if settings.app_primary_channel
+                            else None
+                        ),
+                    )
+                )
 
             buyer_map_line = (
                 f"*Shop map:* {place['maps_url']}\n"
@@ -1713,6 +1763,7 @@ class WorkflowOrchestrator:
                             "persona": "supplier",
                             "inquiry_id": inquiry.id,
                             "quote_id": quote.id,
+                            "route_id": accepted_route.id if accepted_route else None,
                         },
                         event_key=f"quote-confirmed:{quote.id}",
                     )
@@ -2557,6 +2608,16 @@ class WorkflowOrchestrator:
         conversation.metadata_json = metadata
         conversation.current_state = "registered"
 
+        if settings.app_primary_channel:
+            return WorkflowResult(
+                handled=True,
+                response_interaction=app_cta(
+                    f"Privacy choices saved for policy version {settings.privacy_policy_version}. Continue in Yaar to finish setup.",
+                    app_home_path(user.role),
+                    "Open Yaar",
+                ),
+            )
+
         if pending_body:
             replay = {
                 "from_phone": user.phone_e164,
@@ -3137,6 +3198,20 @@ class WorkflowOrchestrator:
         )
 
     def _buyer_new_quote_message(self, inquiry: Inquiry, quote: Quote, buyer_phone: str) -> OutboundMessage:
+        if settings.app_primary_channel:
+            body = (
+                f"A new supplier quote is ready for {self._inquiry_code(inquiry)}. "
+                "Open Yaar to compare details and accept a supplier."
+            )
+            return OutboundMessage(
+                to_phone=buyer_phone,
+                body=body,
+                interaction=app_cta(
+                    body,
+                    f"/buyer/request/{inquiry.id}",
+                    "Compare Quotes",
+                ),
+            )
         price_basis = (quote.structured_json or {}).get("price_basis")
         price_label = "per unit" if price_basis == "unit" else "total order"
         body = (
@@ -3194,15 +3269,34 @@ class WorkflowOrchestrator:
 
         try:
             from app.services.whatsapp_client import WhatsAppClient
-            from app.cloud.vertex_ai_service import GeminiService
+            from app.services.sarvam_ai import SarvamAIService, SarvamError
 
             client = WhatsAppClient()
             audio_bytes, resolved_mime, _ = await client.download_media(media_id)
 
             final_mime = resolved_mime or mime_type or "audio/ogg"
+            sarvam = SarvamAIService()
+            if sarvam.is_configured:
+                try:
+                    result = await sarvam.transcribe_audio(
+                        audio_bytes,
+                        filename="whatsapp-voice.ogg",
+                        content_type=final_mime,
+                        language_code="unknown",
+                    )
+                    return result.parser_text
+                except SarvamError as exc:
+                    logger.warning(
+                        "sarvam_audio_transcription_failed_using_fallback",
+                        media_id=media_id,
+                        status_code=exc.status_code,
+                    )
 
-            service = GeminiService()
-            transcription = service.transcribe_audio(audio_bytes, final_mime)
+            # Keep the existing provider as a rollout fallback so an upstream
+            # Sarvam incident does not make voice RFQs unusable.
+            from app.cloud.vertex_ai_service import GeminiService
+
+            transcription = GeminiService().transcribe_audio(audio_bytes, final_mime)
             return transcription.strip() if transcription else None
         except Exception as exc:
             logger.warning("audio_transcription_failed", media_id=media_id, error=str(exc))

@@ -36,6 +36,8 @@ async def handle_whatsapp_window_reminder(
     request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, str]:
+    if settings.app_primary_channel:
+        return {"status": "skipped_app_primary"}
     payload = await request.json()
     raw_phone = payload.get("phone")
     provider_message_id = payload.get("provider_message_id")
@@ -241,17 +243,18 @@ async def handle_supplier_followup(
             or (inquiry.structured_json or {}).get("item")
             or "a hardware item"
         )
-        queue_outbox_message(
-            session,
-            source_message_id=source_id,
-            index=0,
-            to_phone=supplier_user.phone,
-            kind="text",
-            body=(
-                f"🔔 *Quote still needed · {product}*\n\n"
-                "Open the request to send your price and delivery time, or reply *decline* to pass."
-            ),
-        )
+        if not settings.app_primary_channel:
+            queue_outbox_message(
+                session,
+                source_message_id=source_id,
+                index=0,
+                to_phone=supplier_user.phone,
+                kind="text",
+                body=(
+                    f"🔔 *Quote still needed · {product}*\n\n"
+                    "Open the request to send your price and delivery time, or reply *decline* to pass."
+                ),
+            )
         route.retry_count += 1
         CloudTasksService().schedule_supplier_followup(
             inquiry_id=inquiry_id,
@@ -259,6 +262,23 @@ async def handle_supplier_followup(
             delay_minutes=30,
             retry_number=route.retry_count,
             generation=generation,
+        )
+        await dispatch_mobile_pushes(
+            session,
+            [
+                MobilePushMessage(
+                    to_phone=supplier_user.phone,
+                    title="Quote reminder",
+                    body=f"{product} is still waiting for your response.",
+                    data={
+                        "event": "supplier_quote_reminder",
+                        "persona": "supplier",
+                        "inquiry_id": inquiry.id,
+                        "route_id": route.id,
+                    },
+                    event_key=f"supplier-followup:{route.id}:{route.retry_count}",
+                )
+            ],
         )
         await session.commit()
         await deliver_pending_outbox(session, source_id)
@@ -339,7 +359,7 @@ async def handle_inquiry_expiry(
                 )
             )
         ).scalar_one()
-        if buyer_user:
+        if buyer_user and not settings.app_primary_channel:
             product = (
                 (inquiry.metadata_json or {}).get("product_name")
                 or (inquiry.metadata_json or {}).get("product_key")
@@ -367,18 +387,19 @@ async def handle_inquiry_expiry(
                 body=buyer_body,
             )
 
-        for index, (_route, _supplier, supplier_user) in enumerate(open_route_rows, start=1):
-            queue_outbox_message(
-                session,
-                source_message_id=source_id,
-                index=index,
-                to_phone=supplier_user.phone,
-                kind="text",
-                body=(
-                    f"⏳ *Quote window closed · {(inquiry.metadata_json or {}).get('short_code', inquiry.id)}*\n\n"
-                    "No further quote is needed."
-                ),
-            )
+        if not settings.app_primary_channel:
+            for index, (_route, _supplier, supplier_user) in enumerate(open_route_rows, start=1):
+                queue_outbox_message(
+                    session,
+                    source_message_id=source_id,
+                    index=index,
+                    to_phone=supplier_user.phone,
+                    kind="text",
+                    body=(
+                        f"⏳ *Quote window closed · {(inquiry.metadata_json or {}).get('short_code', inquiry.id)}*\n\n"
+                        "No further quote is needed."
+                    ),
+                )
 
         inquiry.status = InquiryStatus.buyer_reviewing if quote_count else InquiryStatus.expired
         await session.commit()

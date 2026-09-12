@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     mobile_otp_template_language: str = "en_US"
     mobile_otp_expiration_minutes: int = 5
     mobile_auth_debug_otp: bool = False
+    # The mobile app owns transactional workflows. WhatsApp remains a narrow
+    # authentication and alert surface that sends users back into the app.
+    app_primary_channel: bool = False
+    mobile_app_base_url: str = "https://www.yaar.buzz"
     db_pool_size: int = 5
     db_max_overflow: int = 5
     db_pool_timeout_seconds: int = 15
@@ -73,6 +77,19 @@ class Settings(BaseSettings):
     gemini_api_key: str = "replace-me"
     gemini_model: str = "gemini-2.5-flash"
     google_places_api_key: str = ""
+
+    # Sarvam handles Indic speech recognition and user-facing translation.
+    # The key is injected from Secret Manager in managed environments.
+    sarvam_enabled: bool = False
+    sarvam_api_key: str = ""
+    sarvam_base_url: str = "https://api.sarvam.ai"
+    sarvam_stt_model: str = "saaras:v3"
+    sarvam_stt_mode: str = "codemix"
+    sarvam_translate_model: str = "mayura:v1"
+    sarvam_translate_mode: str = "code-mixed"
+    sarvam_translate_output_script: str = "roman"
+    sarvam_timeout_seconds: float = 120.0
+    sarvam_max_audio_bytes: int = 10_485_760
 
     # Agent loop guardrails keep one WhatsApp message from running forever.
     max_steps_per_message: int = 5
@@ -131,6 +148,8 @@ class Settings(BaseSettings):
             )
         if self.app_env not in {"staging", "production"}:
             return self
+        if self.app_primary_channel and not self.mobile_app_base_url.startswith("https://"):
+            raise ValueError("MOBILE_APP_BASE_URL must use HTTPS in app-primary deployments")
 
         required = {
             "DATABASE_URL": self.database_url,
@@ -161,6 +180,8 @@ class Settings(BaseSettings):
             raise ValueError("STAGING_RUNTIME_SERVICE_ACCOUNT is required in production")
         if self.app_env == "production" and not self.staging_webhook_url:
             raise ValueError("STAGING_WEBHOOK_URL is required in production")
+        if self.sarvam_enabled and not self.sarvam_api_key:
+            raise ValueError("SARVAM_API_KEY is required when SARVAM_ENABLED=true")
         if len(self.admin_password) < 16:
             raise ValueError("ADMIN_PASSWORD must be at least 16 characters in managed environments")
         if len(self.secret_key) < 32:

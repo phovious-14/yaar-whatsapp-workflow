@@ -267,6 +267,17 @@ def test_whatsapp_window_reminder_reschedules_latest_activity(client) -> None:
     )
 
 
+@patch("app.api.routes.cloud_tasks_handlers.settings.app_primary_channel", True)
+def test_whatsapp_window_reminder_is_disabled_for_app_primary(client) -> None:
+    response = client.post(
+        "/tasks/whatsapp-window-reminder",
+        json={"phone": "919999999999", "provider_message_id": "message-1"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "skipped_app_primary"}
+
+
 def test_late_whatsapp_window_reminder_sends_reactivation_template(client) -> None:
     session = AsyncMock()
     latest = MagicMock(

@@ -2,6 +2,7 @@ from app.models.audit import AuditLog
 from app.models.conversation import Conversation, ConversationState
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.inquiry_attachment import InquiryAttachment
+from app.models.in_app_notification import InAppNotification
 from app.models.message_log import MessageDirection, MessageLog, MessageProviderStatus
 from app.models.product_spec import (
     ProductSpecification,
@@ -37,6 +38,7 @@ __all__ = [
     "ConversationState",
     "Inquiry",
     "InquiryAttachment",
+    "InAppNotification",
     "InquirySupplierRoute",
     "InquirySupplierRouteStatus",
     "InquiryStatus",
