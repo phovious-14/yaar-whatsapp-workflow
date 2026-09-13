@@ -46,9 +46,46 @@ _LANGUAGE_ALIASES = {
 
 
 class SarvamError(RuntimeError):
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        provider_code: str | None = None,
+        provider_message: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.provider_code = provider_code
+        self.provider_message = provider_message
+        self.request_id = request_id
+
+    @property
+    def is_unreadable_audio(self) -> bool:
+        if self.status_code not in {400, 415, 422}:
+            return False
+        message = (self.provider_message or "").casefold()
+        return any(term in message for term in ("audio", "file", "decode", "read", "format"))
+
+
+def _provider_error(response: httpx.Response) -> tuple[str | None, str | None, str | None]:
+    try:
+        payload = response.json()
+    except (ValueError, TypeError):
+        return None, None, response.headers.get("x-request-id")
+    if not isinstance(payload, dict):
+        return None, None, response.headers.get("x-request-id")
+    error = payload.get("error")
+    details = error if isinstance(error, dict) else payload
+    code = details.get("code") or details.get("type") or payload.get("code")
+    message = details.get("message") or details.get("detail") or payload.get("message")
+    request_id = details.get("request_id") or payload.get("request_id") or response.headers.get("x-request-id")
+    return (
+        str(code)[:80] if code else None,
+        str(message)[:240] if message else None,
+        str(request_id)[:120] if request_id else None,
+    )
 
 
 @dataclass(frozen=True)
@@ -273,8 +310,24 @@ class SarvamAIService:
                     )
                     if not retryable or attempt == 2:
                         status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
-                        logger.warning("sarvam_request_failed", path=path, status_code=status)
-                        raise SarvamError("Sarvam request failed", status_code=status) from exc
+                        provider_code = provider_message = request_id = None
+                        if isinstance(exc, httpx.HTTPStatusError):
+                            provider_code, provider_message, request_id = _provider_error(exc.response)
+                        logger.warning(
+                            "sarvam_request_failed",
+                            path=path,
+                            status_code=status,
+                            provider_code=provider_code,
+                            provider_message=provider_message,
+                            request_id=request_id,
+                        )
+                        raise SarvamError(
+                            "Sarvam request failed",
+                            status_code=status,
+                            provider_code=provider_code,
+                            provider_message=provider_message,
+                            request_id=request_id,
+                        ) from exc
                 await asyncio.sleep(0.25 * (2**attempt))
             raise SarvamError("Sarvam request failed")
         finally:
