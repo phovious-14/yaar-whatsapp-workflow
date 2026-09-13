@@ -812,6 +812,11 @@ async def transcribe_mobile_inquiry_audio(
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except SarvamError as error:
+        if error.is_unreadable_audio:
+            raise HTTPException(
+                status_code=422,
+                detail="This recording could not be read. Record clearly for at least 2 seconds and try again.",
+            ) from error
         raise HTTPException(
             status_code=503,
             detail="Voice transcription is temporarily unavailable. You can type the request instead.",

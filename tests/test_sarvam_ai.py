@@ -154,3 +154,44 @@ def test_transcription_rejects_non_audio_content(monkeypatch) -> None:
                 content_type="text/plain",
             )
         )
+
+
+def test_provider_bad_audio_error_is_preserved_without_retry(monkeypatch) -> None:
+    _configured(monkeypatch)
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "invalid_audio",
+                    "message": "Failed to read the uploaded audio file",
+                    "request_id": "sarvam-request-1",
+                }
+            },
+        )
+
+    client = httpx.AsyncClient(
+        base_url="https://api.sarvam.ai",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        with pytest.raises(SarvamError) as captured:
+            asyncio.run(
+                SarvamAIService(client).transcribe_audio(
+                    b"invalid-audio",
+                    filename="voice.m4a",
+                    content_type="audio/mp4",
+                )
+            )
+    finally:
+        asyncio.run(client.aclose())
+
+    assert calls == 1
+    assert captured.value.status_code == 400
+    assert captured.value.provider_code == "invalid_audio"
+    assert captured.value.request_id == "sarvam-request-1"
+    assert captured.value.is_unreadable_audio is True
