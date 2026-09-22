@@ -471,6 +471,7 @@ def _inquiry_dict(
     projection = project_inquiry_state(
         inquiry.status,
         audience=audience,
+        routing_outcome=metadata.get("routing_outcome"),
         route_status=route_status,
         supplier_id=supplier_id,
         confirmed_supplier_id=confirmed_supplier_id or metadata.get("selected_supplier_id"),
