@@ -1213,6 +1213,9 @@ class WorkflowOrchestrator:
 
         if not route_messages:
             if existing_routes:
+                metadata = dict(inquiry.metadata_json or {})
+                metadata["routing_outcome"] = "suppliers_found"
+                inquiry.metadata_json = metadata
                 inquiry.status = InquiryStatus.waiting_for_quotes
                 conversation.current_state = InquiryStatus.waiting_for_quotes.value
                 return WorkflowResult(
@@ -1223,6 +1226,9 @@ class WorkflowOrchestrator:
                         f"{'s' if len(existing_routes) != 1 else ''}. I’ll share quotes here as they arrive."
                     ),
                 )
+            metadata = dict(inquiry.metadata_json or {})
+            metadata["routing_outcome"] = "no_suppliers_found"
+            inquiry.metadata_json = metadata
             inquiry.status = InquiryStatus.human_review
             conversation.current_state = InquiryStatus.human_review.value
             return WorkflowResult(
@@ -1231,7 +1237,24 @@ class WorkflowOrchestrator:
                     f"⏳ *Matching needs a manual check · {self._inquiry_code(inquiry)}*\n\n"
                     "No reachable verified supplier is available right now. The Yaar team will review this request."
                 ),
+                mobile_push_messages=[
+                    MobilePushMessage(
+                        to_phone=user.phone_e164,
+                        title="No supplier found yet",
+                        body=f"Yaar could not find an eligible supplier for {self._inquiry_code(inquiry)}. Your request is saved for review.",
+                        data={
+                            "event": "no_suppliers_found",
+                            "persona": "buyer",
+                            "inquiry_id": inquiry.id,
+                        },
+                        event_key=f"no-suppliers-found:{inquiry.id}",
+                    )
+                ],
             )
+
+        metadata = dict(inquiry.metadata_json or {})
+        metadata["routing_outcome"] = "suppliers_found"
+        inquiry.metadata_json = metadata
 
         expiry_delay = max(
             1,

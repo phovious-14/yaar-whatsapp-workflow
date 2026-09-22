@@ -32,6 +32,7 @@ def project_inquiry_state(
     status: InquiryStatus | str,
     *,
     audience: Literal["buyer", "supplier"],
+    routing_outcome: str | None = None,
     route_status: InquirySupplierRouteStatus | str | None = None,
     supplier_id: str | None = None,
     confirmed_supplier_id: str | None = None,
@@ -40,6 +41,13 @@ def project_inquiry_state(
     route = _value(route_status)
 
     if audience == "buyer":
+        if routing_outcome == "no_suppliers_found":
+            return WorkflowStateProjection(
+                "no_suppliers_found",
+                "No supplier found",
+                "Review request details or delivery area",
+                WorkflowTone.action,
+            )
         if inquiry_status in {InquiryStatus.draft_inquiry, InquiryStatus.missing_specs}:
             return WorkflowStateProjection(
                 "needs_details", "Needs details", "Complete missing specifications", WorkflowTone.action
