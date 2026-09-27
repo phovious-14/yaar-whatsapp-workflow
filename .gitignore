@@ -9,3 +9,9 @@ __pycache__/
 *.py[cod]
 public/downloads/*.csv
 public/uploads/
+
+# Local Codex and generated artifact output
+.codex-build/
+artifacts/
+output/
+tmp/
