@@ -119,6 +119,7 @@ from app.services.supplier_places import (
     supplier_place_dict,
     upsert_primary_supplier_place,
 )
+from app.services.supplier_discovery import discover_supplier_places
 from app.schemas.interaction import ListRow, OutboundInteraction
 from app.agentic.inquiry_extractor import InquiryExtractorAgent, InquiryExtractionInput
 from app.agentic.supplier_matcher import (
@@ -213,6 +214,14 @@ class UpdateQuotePayload(BaseModel):
 
 class ResolveGoogleMapsPlacePayload(BaseModel):
     url: str = Field(min_length=12, max_length=2000)
+
+
+class SupplierDiscoveryPayload(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    radius_km: float = Field(default=10, ge=1, le=50)
+    query: str = Field(default="fastener suppliers", min_length=2, max_length=120)
+    max_results: int = Field(default=20, ge=1, le=20)
 
 
 class SupplierPlacePayload(BaseModel):
@@ -1435,6 +1444,30 @@ async def resolve_supplier_google_maps_place(
         return await resolve_google_maps_place(data.url)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post("/admin/api/places/discover-suppliers")
+async def discover_suppliers_from_google_places(
+    data: SupplierDiscoveryPayload,
+    authenticated: bool = Depends(check_admin_auth),
+):
+    try:
+        result = await discover_supplier_places(
+            latitude=data.latitude,
+            longitude=data.longitude,
+            radius_km=data.radius_km,
+            query=data.query.strip(),
+            max_results=data.max_results,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return JSONResponse(
+        content=result,
+        headers={
+            "Cache-Control": "no-store, max-age=0",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 async def _supplier_phone_routing_state(session: AsyncSession, phone: str) -> str:
